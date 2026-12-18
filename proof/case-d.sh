@@ -194,6 +194,21 @@ TRANSCRIPT_RAW="$(mktemp)"
   openclaw gateway health
   openclaw plugins inspect openshell --runtime --json > "${OUT_DIR}/plugin-inspect.json"
   echo "OPENCLAW_PLUGIN_INSPECT=OK"
+  # Allow any post-startup/inspect plugin hot-reload to drain before sending the agent turn
+  for _ in $(seq 1 30); do
+    if grep -q "config hot reload applied" /tmp/openclaw-gateway.log 2>/dev/null; then
+      for _ in $(seq 1 20); do
+        if grep -q "res ✓ plugins.reload" /tmp/openclaw-gateway.log 2>/dev/null; then
+          break
+        fi
+        sleep 1
+      done
+      sleep 2
+      break
+    fi
+    sleep 1
+  done
+  openclaw gateway health
 
   echo "=== Case D.4: Watch for newly created plugin sandbox and run single OpenClaw turn for R17 ==="
   # Persistent single-process SDK watcher inspects newly created sandbox metadata/annotations (P1-4)
