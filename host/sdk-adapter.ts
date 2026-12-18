@@ -21,9 +21,20 @@ import type {
 
 export const RPC_TIMEOUT_MS = 5_000;
 
+export interface SandboxMetadataSnapshot {
+  id: string;
+  name: string;
+  workspace: string;
+  annotations: Record<string, string>;
+  labels: Record<string, string>;
+  createdAtUtc: string | null;
+  image: string | null;
+}
+
 export interface GatewayAdapter {
   health(): Promise<Health>;
   listSandboxes(workspace: string): Promise<SandboxRef[]>;
+  getSandboxMetadata?(workspace: string, sandboxName: string): Promise<SandboxMetadataSnapshot | null>;
   getSandboxConfig(workspace: string, sandboxName: string): Promise<SandboxConfig>;
   listSandboxProviders(workspace: string, sandboxName: string): Promise<ProviderRef[]>;
   getDraftPolicy(
@@ -117,6 +128,43 @@ export class LiveOpenShellAdapter implements GatewayAdapter {
 
   async listSandboxes(workspace: string): Promise<SandboxRef[]> {
     return this.client.sandbox.listAll({ workspace });
+  }
+
+  async getSandboxMetadata(workspace: string, sandboxName: string): Promise<SandboxMetadataSnapshot | null> {
+    const resp = await this.client.raw.getSandbox(
+      {
+        workspaceScope: makeWorkspaceScope(workspace),
+        name: sandboxName,
+      },
+      { signal: timeoutSignal() },
+    );
+    const sb = resp.sandbox;
+    if (!sb?.metadata) return null;
+    const ct = sb.metadata.createdTime;
+    let createdAtUtc: string | null = null;
+    if (ct && (ct.seconds !== 0n || ct.nanos !== 0)) {
+      const ms = Number(ct.seconds) * 1000 + Math.floor(ct.nanos / 1_000_000);
+      if (Number.isFinite(ms) && ms > 0) {
+        createdAtUtc = new Date(ms).toISOString();
+      }
+    }
+    const annotations: Record<string, string> = {
+      ...(sb.spec?.template?.annotations ?? {}),
+      ...(sb.metadata.annotations ?? {}),
+    };
+    const labels: Record<string, string> = {
+      ...(sb.spec?.template?.labels ?? {}),
+      ...(sb.metadata.labels ?? {}),
+    };
+    return {
+      id: sb.metadata.id || '',
+      name: sb.metadata.name || sandboxName,
+      workspace: sb.metadata.workspace || workspace,
+      annotations,
+      labels,
+      createdAtUtc,
+      image: sb.spec?.template?.image || null,
+    };
   }
 
   async getSandboxConfig(workspace: string, sandboxName: string): Promise<SandboxConfig> {

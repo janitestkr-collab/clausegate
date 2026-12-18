@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { SandboxConfig, SandboxRef } from '@ai-openshell/sdk';
-import { PolicyStatus, type PolicyChunk } from '@ai-openshell/sdk/raw';
+import { NetworkEnforcementMode, PolicyStatus, type PolicyChunk } from '@ai-openshell/sdk/raw';
 import {
   REJECTION_REASONS,
   type ChunkProvenance,
@@ -15,6 +15,7 @@ import type { LogStreamCollector } from './logs.js';
 import {
   compareSandboxPolicies,
   extractSanitizedRules,
+  parseYamlPolicyToPolicyLike,
   projectPolicyToYaml,
   verifyServerCandidateSynthesis,
   type PolicyLike,
@@ -24,6 +25,75 @@ import type { GatewayAdapter, PolicyChunkLike } from './sdk-adapter.js';
 import type { Pseudonymizer } from './sanitizer.js';
 
 export const EXACT_CLEAN_VALIDATION = 'prover: no new findings';
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+
+function isExactNarrowSingleRule(
+  chunk: PolicyChunkLike,
+  boundaryPolicy: PolicyLike,
+): { ok: true } | { ok: false; reason: string } {
+  const rule = chunk.proposedRule;
+  if (!rule || !chunk.ruleName) {
+    return { ok: false, reason: 'Missing ruleName or proposedRule' };
+  }
+  if (rule.name && rule.name !== chunk.ruleName) {
+    return { ok: false, reason: `proposedRule.name (${rule.name}) != chunk.ruleName (${chunk.ruleName})` };
+  }
+  const endpoints = rule.endpoints ?? [];
+  const binaries = rule.binaries ?? [];
+  if (endpoints.length !== 1) {
+    return { ok: false, reason: `Expected single endpoint, got ${endpoints.length}` };
+  }
+  if (binaries.length !== 1 || !binaries[0]?.path?.startsWith('/')) {
+    return { ok: false, reason: 'Expected single absolute executable binary path' };
+  }
+  const ep = endpoints[0];
+  if (ep.protocol !== 'rest') {
+    return { ok: false, reason: `Expected REST protocol, got "${ep.protocol ?? ''}"` };
+  }
+  if (ep.enforcement !== NetworkEnforcementMode.ENFORCE) {
+    return { ok: false, reason: 'Expected explicit ENFORCE mode' };
+  }
+  const l7Rules = ep.rules ?? [];
+  if (l7Rules.length !== 1 || !l7Rules[0]?.allow) {
+    return { ok: false, reason: `Expected single L7 allow rule, got ${l7Rules.length}` };
+  }
+  const allow = l7Rules[0].allow;
+  if (!ep.host || !allow.method || !allow.path) {
+    return { ok: false, reason: 'Missing host, method, or path in narrow rule' };
+  }
+  if (ep.host.includes('*') || allow.method.includes('*') || allow.path.includes('*')) {
+    return { ok: false, reason: 'Wildcards are forbidden in auto-approved narrow rules' };
+  }
+
+  // Match against the team boundary's single allowed rule shape
+  const boundaryRules = Object.values(boundaryPolicy.networkPolicies ?? {});
+  if (boundaryRules.length !== 1) {
+    return { ok: false, reason: `Expected single boundary rule, got ${boundaryRules.length}` };
+  }
+  const bRule = boundaryRules[0];
+  const bEp = bRule.endpoints?.[0];
+  const bAllow = bEp?.rules?.[0]?.allow;
+  const bBinaries = (bRule.binaries ?? []).map((b) => b.path);
+  const resolvedPort = ep.port && ep.port > 0 ? ep.port : (ep.ports?.[0] ?? 0);
+  const bPort = bEp?.port && bEp.port > 0 ? bEp.port : (bEp?.ports?.[0] ?? 0);
+
+  if (
+    !bEp ||
+    !bAllow ||
+    ep.host !== bEp.host ||
+    resolvedPort !== bPort ||
+    allow.method.toUpperCase() !== (bAllow.method ?? '').toUpperCase() ||
+    allow.path !== bAllow.path ||
+    bBinaries.length !== 1 ||
+    binaries[0].path !== bBinaries[0]
+  ) {
+    return {
+      ok: false,
+      reason: 'Proposed rule does not match the narrow single-rule team boundary shape',
+    };
+  }
+  return { ok: true };
+}
 
 export interface EngineOptions {
   gateway: GatewayAdapter;
@@ -172,7 +242,7 @@ export class ClauseGateEngine {
       allowAutoApproveNarrowed: opts.allowAutoApproveNarrowed ?? false,
       requirePriorBroadRejection: opts.requirePriorBroadRejection ?? false,
       requireSupervisorLoadedEvent: opts.requireSupervisorLoadedEvent ?? true,
-      requireBinaryIdentityEvidence: opts.requireBinaryIdentityEvidence ?? false,
+      requireBinaryIdentityEvidence: opts.requireBinaryIdentityEvidence ?? true,
       reloadPollAttempts: opts.reloadPollAttempts ?? 50,
       reloadPollIntervalMs: opts.reloadPollIntervalMs ?? 500,
       validationRetryAttempts: opts.validationRetryAttempts ?? 5,
@@ -231,14 +301,10 @@ export class ClauseGateEngine {
   }
 
   /**
-   * §2.1 Target verification (T01-T05):
-   * - Workspace allowlist (T02)
-   * - Sandbox name <-> immutable ID binding (T01, T03)
-   * - Global manual proposal approval mode (T04)
-   * - Sandbox-scoped policySource (T05)
-   * - Zero attached providers & optional base policy / require_binary_identity check
+   * Discovers and pins sandbox identity without checking supervisor log evidence yet,
+   * allowing the caller to attach watchLogs BEFORE full approval-eligibility checks (P0-1).
    */
-  async verifyTarget(workspace: string, sandboxName: string): Promise<TargetCheckResult> {
+  async discoverTarget(workspace: string, sandboxName: string): Promise<TargetCheckResult> {
     if (!this.opts.allowedWorkspaces.includes(workspace)) {
       return {
         ok: false,
@@ -269,8 +335,30 @@ export class ClauseGateEngine {
     }
 
     this.getOrCreateTracker(workspace, sandboxName, sandbox.id);
-
     const config = await this.opts.gateway.getSandboxConfig(workspace, sandboxName);
+    return {
+      ok: true,
+      disposition: 'READY',
+      reason: 'Target discovered',
+      sandbox,
+      config,
+    };
+  }
+
+  /**
+   * §2.1 Target verification (T01-T05 + P0-1):
+   * - Workspace allowlist (T02)
+   * - Sandbox name <-> immutable ID binding (T01, T03)
+   * - Global manual proposal approval mode AND scope === 'global' (T04, P0-1)
+   * - Sandbox-scoped policySource (T05)
+   * - Zero attached providers & base policy & supervisor require_binary_identity:true check
+   */
+  async verifyTarget(workspace: string, sandboxName: string): Promise<TargetCheckResult> {
+    const discovered = await this.discoverTarget(workspace, sandboxName);
+    if (!discovered.ok || !discovered.sandbox || !discovered.config) {
+      return discovered;
+    }
+    const { sandbox, config } = discovered;
 
     // T05: Global policy source -> HOLD
     if (config.policySource === 'global') {
@@ -292,14 +380,14 @@ export class ClauseGateEngine {
       };
     }
 
-    // T04: Proposal approval mode must be manual for protected runs
+    // T04 + P0-1: Proposal approval mode must be manual AND global scope for protected runs
     const approvalSetting = getEffectiveStringSetting(config, 'proposal_approval_mode');
     if (this.opts.requireManualMode) {
-      if (approvalSetting.value !== 'manual') {
+      if (approvalSetting.value !== 'manual' || approvalSetting.scope !== 'global') {
         return {
           ok: false,
           disposition: 'ABORT',
-          reason: `proposal_approval_mode is "${approvalSetting.value || 'unset'}" (scope=${approvalSetting.scope}); manual required`,
+          reason: `proposal_approval_mode is "${approvalSetting.value || 'unset'}" (scope=${approvalSetting.scope}); global manual required`,
           sandbox,
           config,
         };
@@ -376,6 +464,8 @@ export class ClauseGateEngine {
 
   /**
    * Reviews all currently pending chunks for one verified sandbox, serialized one at a time.
+   * Honors persisted QUARANTINED / INTENT_RECORDED / AMBIGUOUS journal state across cycles
+   * and fresh process restarts without issuing new approve RPCs (P0-2).
    */
   async reviewPendingChunks(workspace: string, sandboxName: string): Promise<ChunkEvaluationResult[]> {
     const target = await this.verifyTarget(workspace, sandboxName);
@@ -386,14 +476,200 @@ export class ClauseGateEngine {
     const tracker = this.getOrCreateTracker(workspace, sandboxName, sandbox.id);
 
     return this.runSerialized(tracker, async () => {
+      // P0-2: Check persisted journal for QUARANTINED or unsettled intents BEFORE any new review/RPC
+      const journalEntries = (await this.opts.journal.listAll()).filter(
+        (e) => e.sandboxId === sandbox.id,
+      );
+      const quarantinedEntry = [...journalEntries]
+        .reverse()
+        .find((e) => e.status === 'QUARANTINED');
+      if (quarantinedEntry) {
+        const placeholderChunk = {
+          $typeName: 'openshell.v1.PolicyChunk',
+          id: quarantinedEntry.chunkId,
+          status: 'unknown',
+          ruleName: '',
+          rationale: '',
+          securityNotes: '',
+          confidence: 0,
+          denialSummaryIds: [],
+          stage: '',
+          supersedesChunkId: '',
+          hitCount: 0,
+          binary: '',
+          validationResult: '',
+          rejectionReason: '',
+          applicationError: '',
+          reviewToken: '',
+          currentEffectivePolicyHash: quarantinedEntry.currentEffectivePolicyHash,
+          candidateEffectivePolicyHash: quarantinedEntry.candidateEffectivePolicyHash,
+        } as PolicyChunk;
+        return [
+          this.buildResult({
+            sandbox,
+            chunk: placeholderChunk,
+            provenance: 'unknown',
+            state: 'QUARANTINED',
+            reason: `Sandbox halted by persisted QUARANTINED journal entry (requestId=${quarantinedEntry.requestId}); 0 new RPCs`,
+            policyVersion: quarantinedEntry.policyVersion ?? null,
+            policyHash: quarantinedEntry.policyHash ?? null,
+          }),
+        ];
+      }
+
+      const unsettledEntry = [...journalEntries]
+        .reverse()
+        .find((e) => e.status === 'INTENT_RECORDED' || e.status === 'AMBIGUOUS');
+      if (unsettledEntry) {
+        const reconciled = await this.reconcilePersistedIntentLocked(
+          workspace,
+          sandbox,
+          tracker,
+          unsettledEntry,
+        );
+        return [reconciled];
+      }
+
       const draft = await this.opts.gateway.getDraftPolicy(workspace, sandboxName, 'pending');
       const results: ChunkEvaluationResult[] = [];
       for (const chunk of draft.chunks) {
         const res = await this.processSingleChunkLocked(workspace, sandbox, tracker, chunk, draft.chunks);
         results.push(res);
+        if (res.state === 'QUARANTINED') {
+          break;
+        }
       }
       return results;
     });
+  }
+
+  /**
+   * P0-2: Reconciles a persisted INTENT_RECORDED / AMBIGUOUS journal entry strictly via
+   * read-only status queries across subsequent review cycles or process restarts.
+   * Never issues a new approveDraftChunk or rejectDraftChunk RPC.
+   */
+  private async reconcilePersistedIntentLocked(
+    workspace: string,
+    sandbox: SandboxRef,
+    tracker: SandboxTracker,
+    entry: import('../contracts/types.js').IntentJournalEntry,
+  ): Promise<ChunkEvaluationResult> {
+    const allChunks = await this.opts.gateway.getDraftPolicy(workspace, sandbox.name, '');
+    const latest = allChunks.chunks.find((c) => c.id === entry.chunkId);
+    const stubChunk =
+      latest ??
+      ({
+        $typeName: 'openshell.v1.PolicyChunk',
+        id: entry.chunkId,
+        status: 'missing',
+        ruleName: '',
+        rationale: '',
+        securityNotes: '',
+        confidence: 0,
+        denialSummaryIds: [],
+        stage: '',
+        supersedesChunkId: '',
+        hitCount: 0,
+        binary: '',
+        validationResult: '',
+        rejectionReason: '',
+        applicationError: '',
+        reviewToken: '',
+        currentEffectivePolicyHash: entry.currentEffectivePolicyHash,
+        candidateEffectivePolicyHash: entry.candidateEffectivePolicyHash,
+      } as PolicyChunk);
+
+    const provenance = this.classifyProvenance(tracker, stubChunk);
+
+    if (entry.action === 'reject') {
+      if (latest?.status === 'rejected') {
+        await this.opts.journal.updateIntent(entry.requestId, { status: 'COMMITTED' });
+        const committed = this.buildResult({
+          sandbox,
+          chunk: stubChunk,
+          provenance,
+          state: 'REJECTED',
+          reason: entry.reason ?? 'Persisted reject intent confirmed committed via status query',
+        });
+        tracker.decidedChunks.set(entry.chunkId, committed);
+        return committed;
+      }
+      if (latest?.status === 'pending') {
+        if (entry.status !== 'AMBIGUOUS') {
+          await this.opts.journal.updateIntent(entry.requestId, { status: 'AMBIGUOUS' });
+        }
+        return this.buildResult({
+          sandbox,
+          chunk: stubChunk,
+          provenance,
+          state: 'HOLD',
+          reason: 'Unsettled reject intent still pending after status reconciliation (0 retries)',
+        });
+      }
+      await this.opts.journal.updateIntent(entry.requestId, { status: 'QUARANTINED' });
+      const q = this.buildResult({
+        sandbox,
+        chunk: stubChunk,
+        provenance,
+        state: 'QUARANTINED',
+        reason: `Unsettled reject intent ambiguous (status=${latest?.status ?? 'missing'}); quarantined`,
+      });
+      tracker.decidedChunks.set(entry.chunkId, q);
+      return q;
+    }
+
+    // entry.action === 'approve'
+    const statusResp = await this.opts.gateway.getSandboxPolicyStatus(workspace, sandbox.name, 0);
+    if (latest?.status === 'approved' && statusResp.revision) {
+      const verified = await this.verifyPostApprovalReloadLocked(
+        workspace,
+        sandbox,
+        tracker,
+        stubChunk,
+        provenance,
+        entry.requestId,
+        {
+          policyVersion: statusResp.revision.version,
+          policyHash: statusResp.revision.policyHash,
+        },
+        null,
+        null,
+        null,
+        false,
+      );
+      if (verified.state === 'VERIFIED') {
+        await this.opts.journal.updateIntent(entry.requestId, {
+          status: 'COMMITTED',
+          policyVersion: statusResp.revision.version,
+          policyHash: statusResp.revision.policyHash,
+        });
+      }
+      return verified;
+    }
+
+    if (latest?.status === 'pending') {
+      if (entry.status !== 'AMBIGUOUS') {
+        await this.opts.journal.updateIntent(entry.requestId, { status: 'AMBIGUOUS' });
+      }
+      return this.buildResult({
+        sandbox,
+        chunk: stubChunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'Persisted approve intent still pending after status reconciliation (0 new approve RPCs)',
+      });
+    }
+
+    await this.opts.journal.updateIntent(entry.requestId, { status: 'QUARANTINED' });
+    const quarantined = this.buildResult({
+      sandbox,
+      chunk: stubChunk,
+      provenance,
+      state: 'QUARANTINED',
+      reason: `Persisted approve intent ambiguous (status=${latest?.status ?? 'missing'}); quarantined`,
+    });
+    tracker.decidedChunks.set(entry.chunkId, quarantined);
+    return quarantined;
   }
 
   /**
@@ -503,11 +779,22 @@ export class ClauseGateEngine {
     }
 
     const pinnedReviewToken = String(chunk.reviewToken);
-    const pinnedCurrentHash = String(chunk.currentEffectivePolicyHash);
-    const pinnedCandidateHash = String(chunk.candidateEffectivePolicyHash);
+    const pinnedCurrentHash = String(chunk.currentEffectivePolicyHash).toLowerCase();
+    const pinnedCandidateHash = String(chunk.candidateEffectivePolicyHash).toLowerCase();
+    const initialPendingIds = allPending.map((c) => c.id).sort().join(',');
+
+    if (!HEX64_RE.test(pinnedCurrentHash) || !HEX64_RE.test(pinnedCandidateHash)) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'Invalid non-64-hex currentEffectivePolicyHash or candidateEffectivePolicyHash',
+      });
+    }
 
     // Current policy & hash must match live sandbox config
-    if (pinnedCurrentHash !== initialConfig.policyHash) {
+    if (pinnedCurrentHash !== initialConfig.policyHash.toLowerCase()) {
       return this.buildResult({
         sandbox,
         chunk,
@@ -705,7 +992,53 @@ export class ClauseGateEngine {
       await this.opts.beforeToctouRecheckHook(chunkId);
     }
 
-    // §2.2 Pre-decision TOCTOU re-check inside lock (T36-T38)
+    // §2.2 Pre-decision TOCTOU re-check inside lock (T36-T38 + P0-1)
+    // 1. Re-verify prover binary SHA-256 digest is non-null 64-hex and unchanged
+    if (!proverEval.proverBinarySha256 || !HEX64_RE.test(proverEval.proverBinarySha256)) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'TOCTOU: missing or invalid 64-hex proverBinarySha256 before approval',
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+    if (this.opts.prover.getBinarySha256) {
+      const liveProverSha = await this.opts.prover.getBinarySha256();
+      if (!liveProverSha || liveProverSha !== proverEval.proverBinarySha256) {
+        return this.buildResult({
+          sandbox,
+          chunk,
+          provenance,
+          state: 'HOLD',
+          reason: 'TOCTOU: openshell-prover binary SHA-256 changed before approval',
+          proverReport: proverEval.report,
+          candidateYaml,
+          candidateYamlSha256,
+        });
+      }
+    }
+
+    // 2. Re-verify immutable sandbox ID & target eligibility (manual global, sandbox policy, 0 providers, rbi)
+    const liveSandboxes = await this.opts.gateway.listSandboxes(workspace);
+    const liveSandbox = liveSandboxes.find((s) => s.name === sandbox.name && s.workspace === workspace);
+    if (!liveSandbox || liveSandbox.id !== sandbox.id) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: `TOCTOU: sandbox identity changed or disappeared before approval (expected ${sandbox.id})`,
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+
+    // 3. Re-verify boundary YAML bytes & narrow single-rule shape against boundary
     const boundaryRecheckBytes = await fs.readFile(this.opts.boundaryPath);
     const boundaryRecheckSha = sha256Hex(boundaryRecheckBytes);
     if (boundaryRecheckSha !== proverEval.boundarySha256) {
@@ -720,12 +1053,28 @@ export class ClauseGateEngine {
         candidateYamlSha256,
       });
     }
+    const boundaryPolicy = parseYamlPolicyToPolicyLike(boundaryRecheckBytes.toString('utf8'));
+    const shapeCheck = isExactNarrowSingleRule(chunk, boundaryPolicy);
+    if (!shapeCheck.ok) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: `Pre-approval narrow single-rule check failed: ${shapeCheck.reason}`,
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
 
+    // 4. Re-verify live config, settings, providers, and binary identity evidence
     const liveConfig = await this.opts.gateway.getSandboxConfig(workspace, sandbox.name);
     if (
       liveConfig.configRevision !== initialConfig.configRevision ||
       liveConfig.providerEnvRevision !== initialConfig.providerEnvRevision ||
-      liveConfig.policyHash !== pinnedCurrentHash
+      liveConfig.policyHash.toLowerCase() !== pinnedCurrentHash ||
+      liveConfig.policySource !== 'sandbox'
     ) {
       return this.buildResult({
         sandbox,
@@ -738,8 +1087,65 @@ export class ClauseGateEngine {
         candidateYamlSha256,
       });
     }
+    if (this.opts.requireManualMode) {
+      const liveApproval = getEffectiveStringSetting(liveConfig, 'proposal_approval_mode');
+      if (liveApproval.value !== 'manual' || liveApproval.scope !== 'global') {
+        return this.buildResult({
+          sandbox,
+          chunk,
+          provenance,
+          state: 'HOLD',
+          reason: `TOCTOU: proposal_approval_mode drifted (${liveApproval.value}/${liveApproval.scope})`,
+          proverReport: proverEval.report,
+          candidateYaml,
+          candidateYamlSha256,
+        });
+      }
+    }
+    const liveProviders = await this.opts.gateway.listSandboxProviders(workspace, sandbox.name);
+    if (liveProviders.length > 0) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: `TOCTOU: ${liveProviders.length} provider(s) attached before approval`,
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+    if (
+      this.opts.requireBinaryIdentityEvidence &&
+      this.opts.logs.requireBinaryIdentityBySandbox.get(sandbox.id) !== true
+    ) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'TOCTOU: supervisor require_binary_identity:true evidence missing before approval',
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
 
+    // 5. Re-verify ENTIRE pending set unchanged + full live chunk re-synthesis & YAML digest
     const livePending = await this.opts.gateway.getDraftPolicy(workspace, sandbox.name, 'pending');
+    const livePendingIds = livePending.chunks.map((c) => c.id).sort().join(',');
+    if (livePendingIds !== initialPendingIds) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'TOCTOU: pending draft chunk set changed before approval; full re-review required',
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
     const liveChunk = livePending.chunks.find((c) => c.id === chunkId);
     if (!liveChunk || liveChunk.status !== 'pending') {
       return this.buildResult({
@@ -756,11 +1162,12 @@ export class ClauseGateEngine {
 
     if (
       liveChunk.reviewToken !== pinnedReviewToken ||
-      liveChunk.currentEffectivePolicyHash !== pinnedCurrentHash ||
-      liveChunk.candidateEffectivePolicyHash !== pinnedCandidateHash ||
+      liveChunk.currentEffectivePolicyHash.toLowerCase() !== pinnedCurrentHash ||
+      liveChunk.candidateEffectivePolicyHash.toLowerCase() !== pinnedCandidateHash ||
       liveChunk.validationResult !== EXACT_CLEAN_VALIDATION ||
       liveChunk.securityNotes !== '' ||
-      liveChunk.applicationError !== ''
+      liveChunk.applicationError !== '' ||
+      liveChunk.ruleName !== chunk.ruleName
     ) {
       return this.buildResult({
         sandbox,
@@ -768,6 +1175,69 @@ export class ClauseGateEngine {
         provenance,
         state: 'HOLD',
         reason: 'TOCTOU: reviewToken, candidateEffectivePolicyHash, or validation changed before approval',
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+
+    if (liveConfig.policy && liveChunk.currentEffectivePolicy) {
+      const liveCfgDiff = compareSandboxPolicies(liveChunk.currentEffectivePolicy, liveConfig.policy);
+      if (liveCfgDiff) {
+        return this.buildResult({
+          sandbox,
+          chunk: liveChunk,
+          provenance,
+          state: 'HOLD',
+          reason: `TOCTOU: live currentEffectivePolicy differs from config.policy: ${liveCfgDiff}`,
+          proverReport: proverEval.report,
+          candidateYaml,
+          candidateYamlSha256,
+        });
+      }
+    }
+    const reSynth = verifyServerCandidateSynthesis(
+      liveChunk.currentEffectivePolicy,
+      liveChunk.candidateEffectivePolicy,
+      liveChunk.ruleName,
+      liveChunk.proposedRule,
+    );
+    if (!reSynth.ok) {
+      return this.buildResult({
+        sandbox,
+        chunk: liveChunk,
+        provenance,
+        state: 'HOLD',
+        reason: `TOCTOU: pre-approval re-synthesis failed (${reSynth.code}): ${reSynth.detail}`,
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+    const liveShapeCheck = isExactNarrowSingleRule(liveChunk, boundaryPolicy);
+    if (!liveShapeCheck.ok) {
+      return this.buildResult({
+        sandbox,
+        chunk: liveChunk,
+        provenance,
+        state: 'HOLD',
+        reason: `TOCTOU: live proposedRule narrow shape invalid: ${liveShapeCheck.reason}`,
+        proverReport: proverEval.report,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+    const reProject = projectPolicyToYaml(liveChunk.candidateEffectivePolicy!, {
+      isMechanisticDraft: false,
+      yamlStringify: this.opts.yamlStringifyOverride,
+    });
+    if (!reProject.ok || sha256Hex(Buffer.from(reProject.yamlText, 'utf8')) !== candidateYamlSha256) {
+      return this.buildResult({
+        sandbox,
+        chunk: liveChunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'TOCTOU: re-projected candidate YAML digest changed before approval',
         proverReport: proverEval.report,
         candidateYaml,
         candidateYamlSha256,
@@ -879,7 +1349,7 @@ export class ClauseGateEngine {
     const statusResp = await this.opts.gateway.getSandboxPolicyStatus(workspace, sandbox.name, 0);
 
     if (latest?.status === 'approved' && statusResp.revision) {
-      return this.verifyPostApprovalReloadLocked(
+      const verified = await this.verifyPostApprovalReloadLocked(
         workspace,
         sandbox,
         tracker,
@@ -893,7 +1363,16 @@ export class ClauseGateEngine {
         proverReport,
         candidateYaml,
         candidateYamlSha256,
+        true,
       );
+      if (verified.state === 'VERIFIED') {
+        await this.opts.journal.updateIntent(requestId, {
+          status: 'COMMITTED',
+          policyVersion: statusResp.revision.version,
+          policyHash: statusResp.revision.policyHash,
+        });
+      }
+      return verified;
     }
 
     if (latest?.status === 'pending') {
@@ -941,11 +1420,17 @@ export class ClauseGateEngine {
     provenance: ChunkProvenance,
     requestId: string,
     approveResp: { policyVersion: number; policyHash: string },
-    proverReport: ProverReport,
-    candidateYaml: string,
-    candidateYamlSha256: string,
+    proverReport: ProverReport | null,
+    candidateYaml: string | null,
+    candidateYamlSha256: string | null,
+    approveRpcCalled = true,
   ): Promise<ChunkEvaluationResult> {
-    if (approveResp.policyHash !== chunk.candidateEffectivePolicyHash) {
+    const expectedCandidateHash = chunk.candidateEffectivePolicyHash.toLowerCase();
+    if (
+      !HEX64_RE.test(expectedCandidateHash) ||
+      !HEX64_RE.test(approveResp.policyHash) ||
+      approveResp.policyHash.toLowerCase() !== expectedCandidateHash
+    ) {
       await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
       const res = this.buildResult({
         sandbox,
@@ -956,7 +1441,7 @@ export class ClauseGateEngine {
         proverReport,
         candidateYaml,
         candidateYamlSha256,
-        approveRpcCalled: true,
+        approveRpcCalled,
         policyVersion: approveResp.policyVersion,
         policyHash: approveResp.policyHash,
       });
@@ -983,7 +1468,7 @@ export class ClauseGateEngine {
           proverReport,
           candidateYaml,
           candidateYamlSha256,
-          approveRpcCalled: true,
+          approveRpcCalled,
           policyVersion: approveResp.policyVersion,
           policyHash: rev.policyHash,
         });
@@ -995,7 +1480,7 @@ export class ClauseGateEngine {
         rev?.status === PolicyStatus.LOADED &&
         statusResp.activeVersion === approveResp.policyVersion
       ) {
-        if (rev.policyHash !== chunk.candidateEffectivePolicyHash) {
+        if (!HEX64_RE.test(rev.policyHash) || rev.policyHash.toLowerCase() !== expectedCandidateHash) {
           await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
           const res = this.buildResult({
             sandbox,
@@ -1006,7 +1491,7 @@ export class ClauseGateEngine {
             proverReport,
             candidateYaml,
             candidateYamlSha256,
-            approveRpcCalled: true,
+            approveRpcCalled,
             policyVersion: approveResp.policyVersion,
             policyHash: rev.policyHash,
           });
@@ -1031,7 +1516,7 @@ export class ClauseGateEngine {
         proverReport,
         candidateYaml,
         candidateYamlSha256,
-        approveRpcCalled: true,
+        approveRpcCalled,
         policyVersion: approveResp.policyVersion,
         policyHash: approveResp.policyHash,
       });
@@ -1041,7 +1526,8 @@ export class ClauseGateEngine {
 
     const postConfig = await this.opts.gateway.getSandboxConfig(workspace, sandbox.name);
     if (
-      postConfig.policyHash !== chunk.candidateEffectivePolicyHash ||
+      !HEX64_RE.test(postConfig.policyHash) ||
+      postConfig.policyHash.toLowerCase() !== expectedCandidateHash ||
       postConfig.version !== approveResp.policyVersion
     ) {
       await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
@@ -1054,7 +1540,7 @@ export class ClauseGateEngine {
         proverReport,
         candidateYaml,
         candidateYamlSha256,
-        approveRpcCalled: true,
+        approveRpcCalled,
         policyVersion: postConfig.version,
         policyHash: postConfig.policyHash,
       });
@@ -1065,14 +1551,14 @@ export class ClauseGateEngine {
     if (this.opts.requireSupervisorLoadedEvent) {
       let loadedEventSeen = this.opts.logs.hasSandboxLoadedHash(
         sandbox.id,
-        chunk.candidateEffectivePolicyHash,
+        expectedCandidateHash,
       );
       const maxEventWaitAttempts = Math.max(1, Math.min(this.opts.reloadPollAttempts, 12));
       for (let attempt = 1; !loadedEventSeen && attempt < maxEventWaitAttempts; attempt += 1) {
         await sleep(this.opts.reloadPollIntervalMs);
         loadedEventSeen = this.opts.logs.hasSandboxLoadedHash(
           sandbox.id,
-          chunk.candidateEffectivePolicyHash,
+          expectedCandidateHash,
         );
       }
       if (!loadedEventSeen) {
@@ -1086,7 +1572,7 @@ export class ClauseGateEngine {
           proverReport,
           candidateYaml,
           candidateYamlSha256,
-          approveRpcCalled: true,
+          approveRpcCalled,
           policyVersion: postConfig.version,
           policyHash: postConfig.policyHash,
         });
@@ -1100,7 +1586,7 @@ export class ClauseGateEngine {
       chunkId: chunk.id,
       kind: 'HOST:VERIFIED',
       policyVersion: approveResp.policyVersion,
-      policyHash: approveResp.policyHash,
+      policyHash: expectedCandidateHash,
       result: 'VERIFIED',
     });
 
@@ -1113,9 +1599,9 @@ export class ClauseGateEngine {
       proverReport,
       candidateYaml,
       candidateYamlSha256,
-      approveRpcCalled: true,
+      approveRpcCalled,
       policyVersion: approveResp.policyVersion,
-      policyHash: approveResp.policyHash,
+      policyHash: expectedCandidateHash,
     });
     tracker.decidedChunks.set(chunk.id, verified);
     return verified;
@@ -1132,16 +1618,40 @@ export class ClauseGateEngine {
     candidateYaml: string | null,
     candidateYamlSha256: string | null,
   ): Promise<ChunkEvaluationResult> {
-    // Re-confirm pending before rejecting (reject RPC has no reviewToken)
-    const livePending = await this.opts.gateway.getDraftPolicy(workspace, sandbox.name, 'pending');
-    const liveChunk = livePending.chunks.find((c) => c.id === chunk.id);
-    if (!liveChunk || liveChunk.status !== 'pending') {
+    // P0-1: Re-confirm immutable sandbox ID, candidateEffectivePolicyHash, and pending state before rejecting
+    const liveSandboxes = await this.opts.gateway.listSandboxes(workspace);
+    const liveSandbox = liveSandboxes.find((s) => s.name === sandbox.name && s.workspace === workspace);
+    if (!liveSandbox || liveSandbox.id !== sandbox.id) {
       return this.buildResult({
         sandbox,
         chunk,
         provenance,
         state: 'HOLD',
-        reason: 'Chunk no longer pending prior to rejection',
+        reason: `Sandbox identity changed or disappeared prior to rejection (expected ${sandbox.id})`,
+        proverReport,
+        candidateYaml,
+        candidateYamlSha256,
+      });
+    }
+
+    const livePending = await this.opts.gateway.getDraftPolicy(workspace, sandbox.name, 'pending');
+    const liveChunk = livePending.chunks.find((c) => c.id === chunk.id);
+    const supersededInPending = livePending.chunks.some(
+      (other) => other.id !== chunk.id && other.supersedesChunkId === chunk.id,
+    );
+    if (
+      !liveChunk ||
+      liveChunk.status !== 'pending' ||
+      supersededInPending ||
+      liveChunk.candidateEffectivePolicyHash.toLowerCase() !== chunk.candidateEffectivePolicyHash.toLowerCase() ||
+      liveChunk.currentEffectivePolicyHash.toLowerCase() !== chunk.currentEffectivePolicyHash.toLowerCase()
+    ) {
+      return this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'HOLD',
+        reason: 'Chunk no longer pending or candidateEffectivePolicyHash changed prior to rejection',
         proverReport,
         candidateYaml,
         candidateYamlSha256,
@@ -1373,11 +1883,15 @@ export function canExecuteRetryLookup(
     return { ok: false, reason: 'policy_reloaded is false; retry GET forbidden' };
   }
   if (
-    expectedCandidateHash &&
-    waitResp.candidate_effective_policy_hash &&
-    waitResp.candidate_effective_policy_hash !== expectedCandidateHash
+    !HEX64_RE.test(expectedCandidateHash) ||
+    typeof waitResp.candidate_effective_policy_hash !== 'string' ||
+    !HEX64_RE.test(waitResp.candidate_effective_policy_hash) ||
+    waitResp.candidate_effective_policy_hash.toLowerCase() !== expectedCandidateHash.toLowerCase()
   ) {
-    return { ok: false, reason: 'candidate_effective_policy_hash mismatch on /wait response' };
+    return {
+      ok: false,
+      reason: 'Missing, invalid, or mismatched 64-hex candidate_effective_policy_hash on /wait response',
+    };
   }
   if (!hostVerified) {
     return { ok: false, reason: 'Independent host reload verification not yet confirmed' };

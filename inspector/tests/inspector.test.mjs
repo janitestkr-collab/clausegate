@@ -273,9 +273,9 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       const stagedRaw = fs.readFileSync(stagedPath, 'utf8');
       const verified = await verifierMod.verifyEvidenceBundle(stagedRaw, {
         origin: 'ci',
-        expectedSha256,
+        expectedPublishedSha256: expectedSha256,
       });
-      assert.equal(verified.ok, true, `Staged bundle failed verification: ${verified.ok ? '' : verified.error}`);
+      assert.equal(verified.ok, true, `Staged bundle failed verification: ${verified.ok ? '' : verified.errors.join('; ')}`);
     }
 
     // Ensure dist/ contains no baked synthetic fixture or sourcemaps
@@ -504,5 +504,128 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     const hashes = replayMod.collectHashInventory(fixtureObj, fixtureObj.sha256);
     assert.ok(hashes.length >= 8);
     assert.equal(hashes[0].value, fixtureObj.sha256);
+  });
+
+  it('R1 P0-4: empty events rejected for COMPLETE/CI bundles, and INCOMPLETE BYO marks steps unverified (never HTTP 200)', async () => {
+    // 1. COMPLETE bundle with empty events must be rejected
+    const completeEmpty = structuredClone(fixtureObj.payload);
+    completeEmpty.events = [];
+    for (const c of Object.values(completeEmpty.cases)) {
+      c.eventSeqs = [];
+    }
+    const completeEmptyBundle = await resealBundle(completeEmpty);
+    const resComplete = await verifierMod.verifyEvidenceBundle(
+      JSON.stringify(completeEmptyBundle),
+      { origin: 'local' },
+    );
+    assert.equal(resComplete.ok, false);
+
+    // 2. INCOMPLETE BYO bundle with empty events/warnings/L07 FAIL: replay must NEVER claim Approved/Reloaded/HTTP 200
+    const incPayload = structuredClone(fixtureObj.payload);
+    incPayload.events = [];
+    for (const c of Object.values(incPayload.cases)) {
+      c.eventSeqs = [];
+    }
+    incPayload.checks.completeness = 'INCOMPLETE';
+    incPayload.checks.warnings = ['watchLogs stream incomplete'];
+    incPayload.checks.liveReceipts = { L07: 'FAIL' };
+    const incBundle = await resealBundle(incPayload);
+
+    const resInc = await verifierMod.verifyEvidenceBundle(
+      JSON.stringify(incBundle),
+      { origin: 'local' },
+    );
+    assert.equal(resInc.ok, true);
+    assert.equal(resInc.state.trustLabel, 'Local file · Source unverified');
+
+    const splitInc = replayMod.deriveSplitGateModel(resInc.state.bundle);
+    assert.equal(splitInc.uncertainBanner, 'Evidence incomplete');
+    assert.notEqual(splitInc.autoOutcome, 'Approved');
+
+    for (const ck of ['B', 'D']) {
+      const steps = replayMod.deriveReplaySteps(resInc.state.bundle, ck);
+      assert.equal(steps[4].outcomeKind, 'uncertain');
+      assert.notEqual(steps[4].outcomeText, 'Approved');
+      assert.equal(steps[6].outcomeKind, 'uncertain');
+      assert.notEqual(steps[6].outcomeText, 'Policy reloaded');
+      assert.equal(steps[7].outcomeKind, 'uncertain');
+      assert.notEqual(steps[7].label, 'HTTP 200');
+      assert.notEqual(steps[7].outcomeText, 'HTTP 200');
+    }
+  });
+
+  it('R1 P0-5: Replay strictly uses selected case (B vs D), picks agent_authored CG_SCOPE over mechanistic CG_SHAPE, and never falls back to B.lookupResult', async () => {
+    const payload = structuredClone(fixtureObj.payload);
+    const mechDecision = {
+      chunkRef: 'chunk-mech-01',
+      provenance: 'mechanistic (inferred)',
+      state: 'REJECTED',
+      gatewayValidationResult: 'prover: no new findings',
+      securityNotesPresent: false,
+      applicationErrorPresent: false,
+      prover: null,
+      rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
+      approveRpcCount: 0,
+      rejectRpcCount: 1,
+      candidateYaml: null,
+      candidateYamlSha256: null,
+      currentEffectivePolicyHash: '1'.repeat(64),
+      candidateEffectivePolicyHash: '5'.repeat(64),
+      appliedPolicyVersion: null,
+      appliedPolicyHash: null,
+      proposedRule: {
+        ruleName: 'allow_api_osv_dev_443',
+        host: 'api.osv.dev',
+        port: 443,
+        protocol: 'tcp',
+        enforcement: 'unspecified',
+        method: '*',
+        path: '*',
+        binaries: ['/usr/bin/curl'],
+      },
+    };
+    // Prepend mechanistic CG_SHAPE rejection ahead of agent_authored CG_SCOPE rejection in BOTH B and D
+    payload.cases.B.decisions.unshift(structuredClone(mechDecision));
+    payload.cases.D.decisions.unshift(structuredClone(mechDecision));
+
+    const bBundle = await resealBundle(payload);
+    const stepsB = replayMod.deriveReplaySteps(bBundle, 'B');
+    assert.equal(stepsB[2].requestAction, 'GET /v1/vulns/*');
+    assert.equal(stepsB[2].sandboxRef, 'sb-03');
+    assert.equal(stepsB[2].chunkRef, 'chunk-03');
+    assert.equal(stepsB[7].label, 'HTTP 200');
+
+    const stepsD = replayMod.deriveReplaySteps(bBundle, 'D');
+    assert.equal(stepsD[2].requestAction, 'GET /v1/vulns/*');
+    assert.equal(stepsD[2].sandboxRef, 'sb-05');
+    assert.equal(stepsD[2].chunkRef, 'chunk-05');
+    assert.equal(stepsD[7].label, 'HTTP 200');
+
+    // Remove D.lookupResult while keeping B.lookupResult -> D step 8 MUST NOT show HTTP 200!
+    const noDLookupPayload = structuredClone(payload);
+    noDLookupPayload.cases.D.lookupResult = null;
+    const noDLookupBundle = await resealBundle(noDLookupPayload);
+    const stepsDNoLookup = replayMod.deriveReplaySteps(noDLookupBundle, 'D');
+    assert.equal(stepsDNoLookup[7].outcomeKind, 'uncertain');
+    assert.notEqual(stepsDNoLookup[7].label, 'HTTP 200');
+    assert.equal(stepsDNoLookup[7].label, 'Evidence incomplete');
+  });
+
+  it('R1 P1-1 & P1-5: Split-Gate checks all 3 egress counters and download distinguishes local unverified bytes', () => {
+    const dnsLeakPayload = structuredClone(fixtureObj.payload);
+    dnsLeakPayload.cases['A-auto'].egressCounter.externalDnsQueries = 1;
+    const split = replayMod.deriveSplitGateModel({
+      schema: 'clausegate.v1',
+      payload: dnsLeakPayload,
+      sha256: fixtureObj.sha256,
+    });
+    assert.equal(
+      split.egressStatement.includes('No request was sent to example.com.'),
+      false,
+      'Must not claim zero outbound when DNS counter > 0',
+    );
+
+    const appSource = fs.readFileSync(path.join(inspectorDir, 'src', 'app.ts'), 'utf8');
+    assert.ok(appSource.includes('original bytes, source unverified'));
   });
 });

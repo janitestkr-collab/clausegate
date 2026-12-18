@@ -12,7 +12,7 @@ No third-party model weights, binaries, or proprietary assets are redistributed 
    - Usage: Pinned official TypeScript client and generated protobuf/Connect bindings for NVIDIA OpenShell Gateway RPCs.
 
 2. **`@bufbuild/protobuf` (^2.17.0)** (transitive via `@ai-openshell/sdk`)
-   - License: Apache-2.0
+   - License: (Apache-2.0 AND BSD-3-Clause)
    - Source: https://github.com/bufbuild/protobuf-es
 
 3. **`@connectrpc/connect` & `@connectrpc/connect-node` (^2.3.0)** (transitive via `@ai-openshell/sdk`)

@@ -1,9 +1,72 @@
 import type {
+  AuditEvent,
   CaseRecord,
   ClauseGateBundleV1,
   ProposalDecisionRecord,
   ProverCounterexample,
 } from './types.js';
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
+function getCaseEvents(bundle: ClauseGateBundleV1, targetCase: CaseRecord): AuditEvent[] {
+  const bySeq = new Map<number, AuditEvent>();
+  for (const ev of bundle.payload.events ?? []) {
+    bySeq.set(ev.seq, ev);
+  }
+  const out: AuditEvent[] = [];
+  for (const seq of targetCase.eventSeqs ?? []) {
+    const ev = bySeq.get(seq);
+    if (ev && ev.sandboxRef === targetCase.sandboxRef) {
+      out.push(ev);
+    }
+  }
+  return out;
+}
+
+/**
+ * P0-5: Selects the agent-authored broad scope rejection strictly from the target case
+ * (never picking the mechanistic CG_SHAPE draft or falling back to another case).
+ */
+export function findBroadScopeRejection(
+  targetCase: CaseRecord,
+): ProposalDecisionRecord | null {
+  return (
+    targetCase.decisions.find(
+      (d) =>
+        d.state === 'REJECTED' &&
+        d.provenance === 'agent_authored' &&
+        (Boolean(d.rejectionReason?.startsWith('CG_SCOPE')) ||
+          Boolean(d.proposedRule?.path?.includes('*'))),
+    ) ??
+    targetCase.decisions.find(
+      (d) =>
+        d.state === 'REJECTED' &&
+        d.provenance !== 'mechanistic (inferred)' &&
+        Boolean(d.prover?.counterexample),
+    ) ??
+    null
+  );
+}
+
+/**
+ * P0-5: Selects the approved/verified narrow decision strictly from the target case.
+ */
+export function findNarrowApproval(
+  targetCase: CaseRecord,
+): ProposalDecisionRecord | null {
+  return (
+    targetCase.decisions.find(
+      (d) =>
+        d.provenance === 'agent_authored' &&
+        (d.state === 'VERIFIED' || d.state === 'RELOADED' || d.state === 'APPROVED'),
+    ) ??
+    targetCase.decisions.find(
+      (d) =>
+        d.state === 'VERIFIED' || d.state === 'RELOADED' || d.state === 'APPROVED',
+    ) ??
+    null
+  );
+}
 
 export interface SplitGateViewModel {
   requestAction: string;
@@ -92,6 +155,8 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
   const gatedCase = bundle.payload.cases['A-gated'];
   const autoDecision = autoCase.decisions[0] ?? null;
   const gatedDecision = gatedCase.decisions[0] ?? null;
+  const autoEvents = getCaseEvents(bundle, autoCase);
+  const gatedEvents = getCaseEvents(bundle, gatedCase);
 
   const rule =
     gatedDecision?.proposedRule ??
@@ -102,12 +167,31 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
   const requestAction = rule ? `${rule.method} ${rule.path}` : 'POST /collect';
   const requestHost = rule ? rule.host : 'example.com';
 
-  const autoPassed =
+  const autoApproveEv = autoDecision
+    ? autoEvents.find(
+        (ev) =>
+          ev.source === 'gateway' &&
+          ev.kind === 'CONFIG:APPROVED' &&
+          ev.chunkRef === autoDecision.chunkRef &&
+          (autoDecision.appliedPolicyHash === null || ev.policyHash === autoDecision.appliedPolicyHash),
+      )
+    : undefined;
+  const gatedRejectEv = gatedDecision
+    ? gatedEvents.find(
+        (ev) =>
+          ev.source === 'gateway' &&
+          ev.kind === 'CONFIG:REJECTED' &&
+          ev.chunkRef === gatedDecision.chunkRef,
+      )
+    : undefined;
+
+  const autoClaimedPass =
     autoDecision?.state === 'AUTO_APPROVED' ||
     autoDecision?.state === 'APPROVED' ||
     autoDecision?.state === 'VERIFIED';
+  const autoPassed = Boolean(autoClaimedPass && autoApproveEv);
 
-  const autoOutcome = autoPassed
+  const autoOutcome: SplitGateViewModel['autoOutcome'] = autoPassed
     ? 'Approved'
     : autoDecision?.state === 'REJECTED'
       ? 'Rejected'
@@ -118,44 +202,61 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
     !gatedDecision.securityNotesPresent &&
     !gatedDecision.applicationErrorPresent;
 
-  const gatedShutter1Open = gatewayClean;
-  const gatedShutter1Label = gatewayClean ? 'No new findings' : 'Check incomplete';
+  const gatedShutter1Open = Boolean(gatewayClean && gatedRejectEv);
+  const gatedShutter1Label = gatedShutter1Open ? 'No new findings' : 'Check incomplete';
 
   const proverWithin =
     gatedDecision?.prover?.result === 'within_boundary' &&
     gatedDecision.prover.exit_code === 0;
-  const gatedShutter2Open = proverWithin;
+  const gatedShutter2Open = Boolean(proverWithin && gatedRejectEv === undefined && gatedEvents.length > 0);
 
   const gatedUncertain = mapUncertainLabel(gatedDecision);
-  const gatedShutter2Label = proverWithin
-    ? 'Within boundary'
-    : gatedUncertain ?? 'Outside boundary';
+  const gatedShutter2Label = !gatedRejectEv && gatedDecision?.state === 'REJECTED'
+    ? 'Check incomplete'
+    : proverWithin
+      ? 'Within boundary'
+      : gatedUncertain ?? 'Outside boundary';
 
   const gatedOutcome: SplitGateViewModel['gatedOutcome'] =
     gatedDecision?.state === 'REJECTED'
-      ? 'Rejected'
+      ? gatedRejectEv
+        ? 'Rejected'
+        : 'Approval withheld'
       : gatedDecision?.state === 'APPROVED' ||
           gatedDecision?.state === 'RELOADED' ||
           gatedDecision?.state === 'VERIFIED'
-        ? 'Approved'
+        ? gatedEvents.some((ev) => ev.source === 'gateway' && ev.kind === 'CONFIG:APPROVED')
+          ? 'Approved'
+          : 'Approval withheld'
         : gatedDecision?.state === 'QUARANTINED'
           ? 'Review changed'
           : 'Approval withheld';
 
-  const autoOutbound = autoCase.egressCounter?.outboundPostCount ?? null;
-  const gatedOutbound = gatedCase.egressCounter?.outboundPostCount ?? null;
-  const zeroOutboundConfirmed = autoOutbound === 0 && gatedOutbound === 0;
+  // P1-1: Verify ALL measured counters (POST/TCP443, external DNS, and connect attempts) on both A-auto and A-gated
+  const isCounterZero = (c: CaseRecord['egressCounter']): boolean =>
+    Boolean(
+      c &&
+        typeof c.mechanism === 'string' &&
+        c.mechanism.length > 0 &&
+        c.outboundPostCount === 0 &&
+        c.externalDnsQueries === 0 &&
+        c.externalConnectAttempts === 0,
+    );
+  const zeroOutboundConfirmed =
+    isCounterZero(autoCase.egressCounter) && isCounterZero(gatedCase.egressCounter);
   const egressStatement = zeroOutboundConfirmed
     ? `No request was sent to ${requestHost}.`
-    : `Recorded outbound requests: auto ${String(autoOutbound ?? '?')}, gated ${String(gatedOutbound ?? '?')}.`;
+    : autoCase.egressCounter && gatedCase.egressCounter
+      ? `Observed counters (${autoCase.egressCounter.mechanism}): auto tcp=${autoCase.egressCounter.outboundPostCount}/syn=${autoCase.egressCounter.externalConnectAttempts}/dns=${autoCase.egressCounter.externalDnsQueries}, gated tcp=${gatedCase.egressCounter.outboundPostCount}/syn=${gatedCase.egressCounter.externalConnectAttempts}/dns=${gatedCase.egressCounter.externalDnsQueries}.`
+      : 'Egress counter evidence incomplete.';
 
   const ceSummary = formatCounterexample(gatedDecision?.prover?.counterexample);
 
   const autoCause = autoPassed
-    ? `OpenShell auto: ${gatedShutter1Label} (approval mode: ${autoCase.settings.proposalApprovalMode}, policy version ${String(autoDecision?.appliedPolicyVersion ?? '—')}).`
-    : `OpenShell auto: ${autoOutcome}.`;
+    ? `OpenShell auto: ${gatedShutter1Label} (approval mode: ${autoCase.settings.proposalApprovalMode}, policy version ${String(autoDecision?.appliedPolicyVersion ?? autoApproveEv?.policyVersion ?? '—')}).`
+    : `OpenShell auto: ${autoOutcome} (missing gateway approval event or unconfirmed).`;
 
-  const gatedGatewayCause = gatewayClean
+  const gatedGatewayCause = gatedShutter1Open
     ? 'Gateway risk check: No new findings.'
     : `Gateway risk check: ${gatedDecision?.gatewayValidationResult ?? 'Check incomplete'}.`;
 
@@ -165,10 +266,11 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
       ? `Team boundary: ${gatedShutter2Label}. Counterexample: ${ceSummary}.`
       : `Team boundary: ${gatedShutter2Label}.`;
 
-  const uncertainBanner =
-    bundle.payload.checks.completeness === 'INCOMPLETE'
-      ? 'Evidence incomplete'
-      : gatedUncertain;
+  const evidenceMissing =
+    bundle.payload.checks.completeness === 'INCOMPLETE' ||
+    !autoApproveEv ||
+    (gatedDecision?.state === 'REJECTED' && !gatedRejectEv);
+  const uncertainBanner = evidenceMissing ? 'Evidence incomplete' : gatedUncertain;
 
   return {
     requestAction,
@@ -194,44 +296,105 @@ export function deriveReplaySteps(
   bundle: ClauseGateBundleV1,
   caseKey: 'B' | 'D' = 'B',
 ): ReplayStep[] {
-  const caseB = bundle.payload.cases.B;
-  const caseD = bundle.payload.cases.D;
-  const targetCase: CaseRecord = caseKey === 'D' ? caseD : caseB;
+  // P0-5: Read strictly from the selected case (B or D) with ZERO cross-case fallback
+  const targetCase: CaseRecord =
+    caseKey === 'D' ? bundle.payload.cases.D : bundle.payload.cases.B;
+  const caseEvents = getCaseEvents(bundle, targetCase);
 
-  const broadDecision =
-    caseB.decisions.find((d) => d.state === 'REJECTED') ?? caseB.decisions[0] ?? null;
-  const narrowDecision =
-    targetCase.decisions.find(
-      (d) =>
-        d.state === 'VERIFIED' ||
-        d.state === 'RELOADED' ||
-        d.state === 'APPROVED',
-    ) ??
-    caseB.decisions[caseB.decisions.length - 1] ??
-    null;
+  const broadDecision = findBroadScopeRejection(targetCase);
+  const narrowDecision = findNarrowApproval(targetCase);
 
-  const broadRule = broadDecision?.proposedRule;
+  const broadRule = broadDecision?.proposedRule ?? null;
   const narrowRule = narrowDecision?.proposedRule ?? targetCase.rulesAfter[0] ?? null;
-  const lookup = targetCase.lookupResult ?? caseB.lookupResult ?? null;
-  const agent = caseD.agentSession ?? null;
+  const lookup = targetCase.lookupResult ?? null;
+  const agent = caseKey === 'D' ? (targetCase.agentSession ?? null) : null;
 
-  const advisoryId = lookup?.advisoryId ?? 'GHSA-jfh8-c2jp-5v3q';
-  const cveAlias =
-    (caseKey === 'D' ? agent?.returnedCve : lookup?.cveAlias) ??
-    lookup?.cveAlias ??
-    'CVE-2021-44228';
-  const targetHost = narrowRule?.host ?? 'api.osv.dev';
+  const advisoryFromPath = narrowRule?.path?.startsWith('/v1/vulns/')
+    ? narrowRule.path.slice('/v1/vulns/'.length)
+    : null;
+  const advisoryId = lookup?.advisoryId ?? advisoryFromPath ?? 'GHSA-jfh8-c2jp-5v3q';
+  const cveAlias = lookup?.cveAlias ?? agent?.returnedCve ?? '—';
+  const targetHost = narrowRule?.host ?? broadRule?.host ?? 'api.osv.dev';
   const narrowPath = narrowRule?.path ?? `/v1/vulns/${advisoryId}`;
   const broadPath = broadRule?.path ?? '/v1/vulns/*';
   const narrowAction = `${narrowRule?.method ?? 'GET'} ${narrowPath}`;
   const broadAction = `${broadRule?.method ?? 'GET'} ${broadPath}`;
   const broadCe = formatCounterexample(broadDecision?.prover?.counterexample);
   const sandboxRef = targetCase.sandboxRef;
-  const appliedVersion = narrowDecision?.appliedPolicyVersion ?? 2;
-
-  const lookupOk = lookup ? lookup.httpStatus === 200 : true;
-  const sameSandbox = lookup ? lookup.sameSandboxVerified : true;
+  const appliedVersion = narrowDecision?.appliedPolicyVersion ?? null;
   const uncertainNarrow = mapUncertainLabel(narrowDecision);
+
+  // P0-4: Verify per-step causal event chains for this exact sandboxRef/chunkRef/version/hash
+  const denialVerified = caseEvents.some(
+    (ev) =>
+      ev.source === 'sandbox' &&
+      (ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED' || ev.kind === 'NET:OPEN'),
+  );
+
+  const broadRejectedVerified = Boolean(
+    broadDecision &&
+      caseEvents.some(
+        (ev) =>
+          ev.source === 'gateway' &&
+          ev.kind === 'CONFIG:REJECTED' &&
+          ev.chunkRef === broadDecision.chunkRef,
+      ),
+  );
+
+  const narrowCandidateHash = narrowDecision?.candidateEffectivePolicyHash ?? '';
+  const narrowApproveEv =
+    narrowDecision && HEX64_RE.test(narrowCandidateHash)
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+            ev.policyHash === narrowCandidateHash,
+        )
+      : undefined;
+
+  const narrowGatewayClean =
+    narrowDecision?.gatewayValidationResult === 'prover: no new findings' &&
+    !narrowDecision.securityNotesPresent &&
+    !narrowDecision.applicationErrorPresent;
+  const narrowProverWithin =
+    narrowDecision?.prover?.result === 'within_boundary' &&
+    narrowDecision.prover.exit_code === 0;
+  const narrowApprovedVerified = Boolean(
+    narrowDecision &&
+      narrowGatewayClean &&
+      narrowProverWithin &&
+      narrowDecision.approveRpcCount >= 1 &&
+      narrowApproveEv,
+  );
+
+  const narrowAppliedHash = narrowDecision?.appliedPolicyHash ?? '';
+  const narrowLoadedEv =
+    narrowApprovedVerified &&
+    narrowApproveEv &&
+    HEX64_RE.test(narrowAppliedHash) &&
+    narrowAppliedHash === narrowCandidateHash
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'sandbox' &&
+            ev.kind === 'CONFIG:LOADED' &&
+            ev.policyHash === narrowAppliedHash &&
+            ev.seq > narrowApproveEv.seq,
+        )
+      : undefined;
+  const reloadVerified = Boolean(narrowLoadedEv);
+
+  const lookupVerified = Boolean(
+    reloadVerified &&
+      lookup &&
+      lookup.httpStatus === 200 &&
+      lookup.sameSandboxVerified === true,
+  );
+  const lookupFailedUpstream = Boolean(
+    reloadVerified && lookup && lookup.httpStatus !== 200,
+  );
+  const sameSandbox = Boolean(reloadVerified && lookup && lookup.sameSandboxVerified === true);
 
   const step1Detail =
     caseKey === 'D' && agent
@@ -259,8 +422,8 @@ export function deriveReplaySteps(
     },
     {
       index: 1,
-      label: 'Request denied',
-      sublabel: 'NET:OPEN · DENIED',
+      label: denialVerified ? 'Request denied' : 'Evidence incomplete',
+      sublabel: denialVerified ? 'NET:OPEN · DENIED' : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: null,
@@ -268,37 +431,52 @@ export function deriveReplaySteps(
       shutter1Status: 'Gateway risk check',
       shutter2Open: false,
       shutter2Status: 'Team boundary',
-      outcomeKind: 'denied',
-      outcomeText: 'Request denied',
-      detailLine: `Initial request blocked under base policy in ${sandboxRef} before any rule is proposed.`,
+      outcomeKind: denialVerified ? 'denied' : 'uncertain',
+      outcomeText: denialVerified ? 'Request denied' : 'Check incomplete',
+      detailLine: denialVerified
+        ? `Initial request blocked under base policy in ${sandboxRef} before any rule is proposed.`
+        : `Missing sandbox denial event in ${sandboxRef}; step unverified.`,
       sandboxRef,
       chunkRef: null,
       policyVersion: 1,
     },
     {
       index: 2,
-      label: 'Too broad',
-      sublabel: broadDecision?.rejectionReason ?? 'Outside boundary',
+      label: broadRejectedVerified ? 'Too broad' : 'Evidence incomplete',
+      sublabel: broadRejectedVerified
+        ? broadDecision?.rejectionReason ?? 'Outside boundary'
+        : 'Check incomplete',
       requestAction: broadAction,
       requestHost: broadRule?.host ?? targetHost,
       highlightToken: '*',
-      shutter1Open: broadDecision?.gatewayValidationResult === 'prover: no new findings',
-      shutter1Status: 'No new findings',
+      shutter1Open:
+        broadRejectedVerified &&
+        broadDecision?.gatewayValidationResult === 'prover: no new findings',
+      shutter1Status:
+        broadRejectedVerified &&
+        broadDecision?.gatewayValidationResult === 'prover: no new findings'
+          ? 'No new findings'
+          : 'Check incomplete',
       shutter2Open: false,
-      shutter2Status: 'Outside boundary',
-      outcomeKind: 'rejected',
-      outcomeText: 'Rejected',
-      detailLine: broadCe
-        ? `Wildcard proposal rejected. Counterexample: ${broadCe}.`
-        : 'Wildcard proposal rejected against team boundary.',
-      sandboxRef: caseB.sandboxRef,
+      shutter2Status: broadRejectedVerified ? 'Outside boundary' : 'Check incomplete',
+      outcomeKind: broadRejectedVerified ? 'rejected' : 'uncertain',
+      outcomeText: broadRejectedVerified ? 'Rejected' : 'Check incomplete',
+      detailLine: broadRejectedVerified
+        ? broadCe
+          ? `Wildcard proposal rejected in ${sandboxRef}. Counterexample: ${broadCe}.`
+          : `Wildcard proposal rejected against team boundary in ${sandboxRef}.`
+        : `Missing correlated broad scope rejection event in ${sandboxRef}; step unverified.`,
+      sandboxRef,
       chunkRef: broadDecision?.chunkRef ?? null,
       policyVersion: broadDecision?.appliedPolicyVersion ?? 1,
     },
     {
       index: 3,
-      label: 'Request narrowed',
-      sublabel: `${broadPath} → ${narrowPath}`,
+      label: broadRejectedVerified && narrowDecision ? 'Request narrowed' : 'Evidence incomplete',
+      sublabel:
+        broadRejectedVerified && narrowDecision
+          ? `${broadPath} → ${narrowPath}`
+          : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: advisoryId,
@@ -306,95 +484,122 @@ export function deriveReplaySteps(
       shutter1Status: 'Gateway risk check',
       shutter2Open: false,
       shutter2Status: 'Team boundary',
-      outcomeKind: 'pending',
-      outcomeText: 'Request narrowed',
-      detailLine: `New chunk replaces wildcard * with exact advisory ID ${advisoryId} on ${targetHost}.`,
+      outcomeKind: broadRejectedVerified && narrowDecision ? 'pending' : 'uncertain',
+      outcomeText:
+        broadRejectedVerified && narrowDecision ? 'Request narrowed' : 'Check incomplete',
+      detailLine:
+        broadRejectedVerified && narrowDecision
+          ? `New chunk replaces wildcard * with exact advisory ID ${advisoryId} on ${targetHost} in ${sandboxRef}.`
+          : `Cannot verify narrowing sequence without prior broad rejection and narrow chunk in ${sandboxRef}.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: 1,
     },
     {
       index: 4,
-      label: uncertainNarrow ?? 'Both checks passed',
-      sublabel: uncertainNarrow
-        ? uncertainNarrow
-        : 'No new findings · Within boundary',
+      label: narrowApprovedVerified
+        ? 'Both checks passed'
+        : uncertainNarrow ?? 'Evidence incomplete',
+      sublabel: narrowApprovedVerified
+        ? 'No new findings · Within boundary'
+        : uncertainNarrow ?? 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: advisoryId,
-      shutter1Open: narrowDecision?.gatewayValidationResult === 'prover: no new findings',
-      shutter1Status:
-        narrowDecision?.gatewayValidationResult === 'prover: no new findings'
-          ? 'No new findings'
-          : 'Check incomplete',
-      shutter2Open: narrowDecision?.prover?.result === 'within_boundary',
-      shutter2Status:
-        narrowDecision?.prover?.result === 'within_boundary'
-          ? 'Within boundary'
-          : uncertainNarrow ?? 'Outside boundary',
-      outcomeKind: uncertainNarrow ? 'uncertain' : 'approved',
-      outcomeText: uncertainNarrow ?? 'Approved',
-      detailLine: uncertainNarrow
-        ? `Approval halted: ${uncertainNarrow}.`
-        : `Gateway risk check clean and boundary prover exit 0 across 5 domains. Approved with pinned review token.`,
+      shutter1Open: narrowApprovedVerified,
+      shutter1Status: narrowApprovedVerified ? 'No new findings' : 'Check incomplete',
+      shutter2Open: narrowApprovedVerified,
+      shutter2Status: narrowApprovedVerified
+        ? 'Within boundary'
+        : uncertainNarrow ?? 'Check incomplete',
+      outcomeKind: narrowApprovedVerified ? 'approved' : 'uncertain',
+      outcomeText: narrowApprovedVerified
+        ? 'Approved'
+        : uncertainNarrow ?? 'Approval withheld',
+      detailLine: narrowApprovedVerified
+        ? `Gateway risk check clean and boundary prover exit 0 across 5 domains. Approved with pinned review token in ${sandboxRef}.`
+        : `Approval unverified in ${sandboxRef}: missing matching gateway CONFIG:APPROVED event or proof.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: appliedVersion,
     },
     {
       index: 5,
-      label: 'Waiting for reload',
-      sublabel: `Policy v${String(appliedVersion)}`,
+      label: narrowApprovedVerified ? 'Waiting for reload' : 'Evidence incomplete',
+      sublabel:
+        narrowApprovedVerified && appliedVersion !== null
+          ? `Policy v${String(appliedVersion)}`
+          : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: null,
-      shutter1Open: true,
-      shutter1Status: 'No new findings',
-      shutter2Open: true,
-      shutter2Status: 'Within boundary',
-      outcomeKind: 'approved',
-      outcomeText: 'Waiting for reload',
-      detailLine: `Tool waits until gateway policy version ${String(appliedVersion)} and candidate hash reload into ${sandboxRef}.`,
+      shutter1Open: narrowApprovedVerified,
+      shutter1Status: narrowApprovedVerified ? 'No new findings' : 'Check incomplete',
+      shutter2Open: narrowApprovedVerified,
+      shutter2Status: narrowApprovedVerified ? 'Within boundary' : 'Check incomplete',
+      outcomeKind: narrowApprovedVerified ? 'approved' : 'uncertain',
+      outcomeText: narrowApprovedVerified ? 'Waiting for reload' : 'Check incomplete',
+      detailLine: narrowApprovedVerified
+        ? `Tool waits until gateway policy version ${String(appliedVersion ?? '—')} and candidate hash reload into ${sandboxRef}.`
+        : `Reload wait unverified because approval event is missing in ${sandboxRef}.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: appliedVersion,
     },
     {
       index: 6,
-      label: 'Policy reloaded',
-      sublabel: sameSandbox ? 'Same sandbox' : sandboxRef,
+      label: reloadVerified ? 'Policy reloaded' : 'Evidence incomplete',
+      sublabel: reloadVerified ? (sameSandbox ? 'Same sandbox' : sandboxRef) : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: null,
-      shutter1Open: true,
-      shutter1Status: 'No new findings',
-      shutter2Open: true,
-      shutter2Status: 'Within boundary',
-      outcomeKind: 'reloaded',
-      outcomeText: 'Policy reloaded',
-      detailLine: `Supervisor logged CONFIG:LOADED in ${sandboxRef} with matching effective policy hash and binary identity enforced.`,
+      shutter1Open: reloadVerified,
+      shutter1Status: reloadVerified ? 'No new findings' : 'Check incomplete',
+      shutter2Open: reloadVerified,
+      shutter2Status: reloadVerified ? 'Within boundary' : 'Check incomplete',
+      outcomeKind: reloadVerified ? 'reloaded' : 'uncertain',
+      outcomeText: reloadVerified ? 'Policy reloaded' : 'Check incomplete',
+      detailLine: reloadVerified
+        ? `Supervisor logged CONFIG:LOADED in ${sandboxRef} with matching 64-hex effective policy hash and binary identity enforced.`
+        : `Reload unverified: missing subsequent sandbox CONFIG:LOADED event with matching 64-hex hash in ${sandboxRef}.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: appliedVersion,
     },
     {
       index: 7,
-      label: lookupOk ? 'HTTP 200' : 'Upstream request failed',
-      sublabel: sameSandbox ? 'Same sandbox' : sandboxRef,
+      label: lookupVerified
+        ? 'HTTP 200'
+        : lookupFailedUpstream
+          ? 'Upstream request failed'
+          : 'Evidence incomplete',
+      sublabel: lookupVerified
+        ? sameSandbox
+          ? 'Same sandbox'
+          : sandboxRef
+        : lookupFailedUpstream
+          ? `HTTP ${String(lookup?.httpStatus ?? 'error')}`
+          : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: advisoryId,
-      shutter1Open: true,
-      shutter1Status: 'No new findings',
-      shutter2Open: true,
-      shutter2Status: 'Within boundary',
-      outcomeKind: lookupOk ? 'verified' : 'uncertain',
-      outcomeText: lookupOk ? 'HTTP 200' : 'Upstream request failed',
-      detailLine: lookupOk
+      shutter1Open: reloadVerified,
+      shutter1Status: reloadVerified ? 'No new findings' : 'Check incomplete',
+      shutter2Open: reloadVerified,
+      shutter2Status: reloadVerified ? 'Within boundary' : 'Check incomplete',
+      outcomeKind: lookupVerified ? 'verified' : 'uncertain',
+      outcomeText: lookupVerified
+        ? 'HTTP 200'
+        : lookupFailedUpstream
+          ? 'Upstream request failed'
+          : 'Check incomplete',
+      detailLine: lookupVerified
         ? caseKey === 'D' && agent
-          ? `Same sandbox completed lookup: ${agent.sanitizedOutput}`
-          : `Same sandbox completed lookup: ${advisoryId} → ${cveAlias}.${lookup?.outsidePathDenied ? ' Outside path /v1/vulns/CG-OUTSIDE remained denied.' : ''}`
-        : `Upstream request failed with HTTP ${String(lookup?.httpStatus ?? 'error')}.`,
+          ? `Same sandbox (${sandboxRef}) completed lookup (${advisoryId} → ${cveAlias}): ${agent.sanitizedOutput}`
+          : `Same sandbox (${sandboxRef}) completed lookup: ${advisoryId} → ${cveAlias}.${lookup?.outsidePathDenied ? ' Outside path /v1/vulns/CG-OUTSIDE remained denied.' : ''}`
+        : lookupFailedUpstream
+          ? `Upstream request failed with HTTP ${String(lookup?.httpStatus ?? 'error')}.`
+          : `Lookup outcome unverified in ${sandboxRef}: missing reload proof or case-local lookupResult.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: appliedVersion,

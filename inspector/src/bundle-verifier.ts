@@ -436,6 +436,7 @@ async function validateCase(
   caseId: CaseId,
   raw: unknown,
   eventsBySeq: Map<number, AuditEvent>,
+  enforceCausalChains: boolean,
   errors: string[],
 ): Promise<void> {
   const path = `$.payload.cases.${caseId}`;
@@ -613,6 +614,7 @@ async function validateCase(
     }
   }
 
+  const caseEvents: AuditEvent[] = [];
   if (!Array.isArray(raw.eventSeqs)) {
     errors.push(`${path}.eventSeqs: must be array`);
   } else {
@@ -629,6 +631,79 @@ async function validateCase(
         errors.push(
           `${path}: contradiction — event seq ${seq} sandboxRef "${ev.sandboxRef}" != "${raw.sandboxRef}"`,
         );
+      } else {
+        caseEvents.push(ev);
+      }
+    }
+  }
+
+  // P0-4: Enforce causal event chains when bundle claims COMPLETE or CI origin
+  if (enforceCausalChains) {
+    if (c.status === 'PASS' && caseEvents.length === 0) {
+      errors.push(`${path}: PASS case in COMPLETE/CI bundle requires at least one audit event`);
+    }
+    for (let i = 0; i < (c.decisions ?? []).length; i += 1) {
+      const d = c.decisions[i];
+      const dPath = `${path}.decisions[${i}]`;
+      if (d.state === 'AUTO_APPROVED') {
+        const autoEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === d.chunkRef &&
+            (d.appliedPolicyHash === null || ev.policyHash === d.appliedPolicyHash),
+        );
+        if (!autoEv) {
+          errors.push(`${dPath}: AUTO_APPROVED missing matching gateway CONFIG:APPROVED event`);
+        }
+      } else if (d.state === 'REJECTED') {
+        const rejEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:REJECTED' &&
+            ev.chunkRef === d.chunkRef,
+        );
+        if (!rejEv) {
+          errors.push(`${dPath}: REJECTED missing matching gateway CONFIG:REJECTED event`);
+        }
+      } else if (d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED') {
+        if (!d.candidateEffectivePolicyHash || !HEX64_RE.test(d.candidateEffectivePolicyHash)) {
+          errors.push(`${dPath}: ${d.state} requires 64-hex candidateEffectivePolicyHash`);
+        }
+        const approveEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === d.chunkRef &&
+            ev.policyVersion === d.appliedPolicyVersion &&
+            ev.policyHash === d.candidateEffectivePolicyHash,
+        );
+        if (!approveEv) {
+          errors.push(
+            `${dPath}: ${d.state} missing matching gateway CONFIG:APPROVED event (chunk/version/hash)`,
+          );
+        }
+        if (d.state === 'RELOADED' || d.state === 'VERIFIED') {
+          if (
+            !d.appliedPolicyHash ||
+            !HEX64_RE.test(d.appliedPolicyHash) ||
+            d.appliedPolicyHash !== d.candidateEffectivePolicyHash
+          ) {
+            errors.push(`${dPath}: ${d.state} appliedPolicyHash must match 64-hex candidateEffectivePolicyHash`);
+          }
+          const loadedEv = caseEvents.find(
+            (ev) =>
+              ev.source === 'sandbox' &&
+              ev.kind === 'CONFIG:LOADED' &&
+              ev.policyHash === d.appliedPolicyHash &&
+              (!approveEv || ev.seq > approveEv.seq),
+          );
+          if (!loadedEv) {
+            errors.push(
+              `${dPath}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash`,
+            );
+          }
+        }
       }
     }
   }
@@ -778,6 +853,7 @@ async function validateCase(
 
 async function validatePayloadSchema(
   payload: unknown,
+  origin: BundleOrigin,
   errors: string[],
 ): Promise<void> {
   const path = '$.payload';
@@ -1054,6 +1130,14 @@ async function validatePayloadSchema(
     }
   }
 
+  const completenessIsComplete =
+    isPlainObject(payload.checks) && payload.checks.completeness === 'COMPLETE';
+  const enforceCausalChains = origin === 'ci' || completenessIsComplete;
+
+  if (enforceCausalChains && Array.isArray(payload.events) && payload.events.length === 0) {
+    errors.push(`${path}.events: COMPLETE/CI bundle cannot have 0 audit events`);
+  }
+
   // cases
   if (!isPlainObject(payload.cases)) {
     errors.push(`${path}.cases: must be object`);
@@ -1061,7 +1145,7 @@ async function validatePayloadSchema(
     checkAllowedKeys(payload.cases, REQUIRED_CASE_IDS, [], `${path}.cases`, errors);
     for (const caseId of REQUIRED_CASE_IDS) {
       if (caseId in payload.cases) {
-        await validateCase(caseId, payload.cases[caseId], eventsBySeq, errors);
+        await validateCase(caseId, payload.cases[caseId], eventsBySeq, enforceCausalChains, errors);
       }
     }
   }
@@ -1081,8 +1165,13 @@ async function validatePayloadSchema(
     if (ch.completeness !== 'COMPLETE' && ch.completeness !== 'INCOMPLETE') {
       errors.push(`${path}.checks.completeness: invalid value`);
     }
+    if (origin === 'ci' && ch.completeness !== 'COMPLETE') {
+      errors.push(`${path}.checks.completeness: published CI bundle must be COMPLETE`);
+    }
     if (!Array.isArray(ch.warnings) || !ch.warnings.every((w) => typeof w === 'string')) {
       errors.push(`${path}.checks.warnings: must be string[]`);
+    } else if (enforceCausalChains && ch.warnings.length > 0) {
+      errors.push(`${path}.checks.warnings: COMPLETE/CI bundle cannot have warnings`);
     }
     if (!isNonNegativeInt(ch.offlinePassed)) {
       errors.push(`${path}.checks.offlinePassed: must be non-negative integer`);
@@ -1104,6 +1193,8 @@ async function validatePayloadSchema(
         for (const [k, v] of Object.entries(ch.liveReceipts)) {
           if (typeof v !== 'string' || !VALID_LIVE_RECEIPTS.has(v)) {
             errors.push(`${path}.checks.liveReceipts.${k}: invalid receipt status`);
+          } else if (origin === 'ci' && v === 'FAIL') {
+            errors.push(`${path}.checks.liveReceipts.${k}: published CI bundle cannot have FAIL receipt`);
           }
         }
       }
@@ -1250,7 +1341,7 @@ export async function verifyEvidenceBundle(
     );
   }
 
-  await validatePayloadSchema(parsed.payload, errors);
+  await validatePayloadSchema(parsed.payload, options.origin, errors);
 
   if (errors.length > 0 || computedSha === null) {
     return {

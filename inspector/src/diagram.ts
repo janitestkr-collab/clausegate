@@ -52,10 +52,15 @@ function buildHorizontalShutter(
   topY: number,
   bottomY: number,
   isOpen: boolean,
+  shutterId?: string,
 ): SVGGElement {
-  const g = svgEl('g', {
+  const attrs: Record<string, string | number> = {
     class: isOpen ? 'cg-shutter is-open' : 'cg-shutter is-closed',
-  });
+  };
+  if (shutterId) {
+    attrs['data-shutter'] = shutterId;
+  }
+  const g = svgEl('g', attrs);
   const midY = (topY + bottomY) / 2;
   const halfSpan = (bottomY - topY) / 2;
   const pocketDepth = 18;
@@ -690,13 +695,14 @@ export function buildMobileSplitGateSvg(
 /**
  * Builds the single-channel Replay-the-Fix SVG cutaway showing the two sequential
  * 2D orthographic shutters opening as the wildcard proposal narrows to one advisory.
+ * Shutter nodes are retained across step updates via `updateReplayChannelSvg` so
+ * CSS `220ms` transform/opacity transitions fire cleanly in normal motion mode (P2-2).
  */
 export function buildReplayChannelSvg(step: ReplayStep): SVGSVGElement {
   const svg = svgEl('svg', {
     class: 'airlock-svg airlock-svg-replay',
     viewBox: '0 0 1120 220',
     role: 'img',
-    'aria-label': `Replay step ${step.index + 1}: ${step.label}. ${step.requestAction} on ${step.requestHost}. Gateway check: ${step.shutter1Status}. Boundary check: ${step.shutter2Status}. Outcome: ${step.outcomeText}.`,
   });
 
   // Recessed single channel
@@ -725,66 +731,118 @@ export function buildReplayChannelSvg(step: ReplayStep): SVGSVGElement {
     svgEl('text', { x: 754, y: 36, 'text-anchor': 'middle', class: 'cg-lane-title' }, 'Team boundary'),
   );
 
-  // Shutters
-  svg.appendChild(buildHorizontalShutter(420, 72, 148, step.shutter1Open));
-  svg.appendChild(buildHorizontalShutter(754, 72, 148, step.shutter2Open));
+  // Persistent shutters (reused in-place by updateReplayChannelSvg)
+  svg.appendChild(buildHorizontalShutter(420, 72, 148, step.shutter1Open, '1'));
+  svg.appendChild(buildHorizontalShutter(754, 72, 148, step.shutter2Open, '2'));
 
   // Shutter status captions below rails
   svg.appendChild(
     svgEl(
       'text',
-      { x: 420, y: 190, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      {
+        x: 420,
+        y: 190,
+        'text-anchor': 'middle',
+        class: 'cg-channel-note-sm',
+        'data-shutter-status': '1',
+      },
       step.shutter1Status,
     ),
   );
   svg.appendChild(
     svgEl(
       'text',
-      { x: 754, y: 190, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      {
+        x: 754,
+        y: 190,
+        'text-anchor': 'middle',
+        class: 'cg-channel-note-sm',
+        'data-shutter-status': '2',
+      },
       step.shutter2Status,
     ),
   );
 
-  // Request tile position slides cleanly via CSS transform class based on step
-  const tileX =
-    step.outcomeKind === 'pending' || step.outcomeKind === 'denied'
-      ? 56
-      : step.outcomeKind === 'rejected'
-        ? 456
-        : 790;
-  const tileWidth = step.requestAction.length > 26 ? 276 : 230;
-  const clampedTileX =
-    tileX + tileWidth > 1072 ? 1072 - tileWidth : tileX;
+  // Persistent containers for tile and outcome marker
+  svg.appendChild(svgEl('g', { 'data-replay-tile': 'true' }));
+  svg.appendChild(svgEl('g', { 'data-replay-outcome': 'true' }));
 
-  svg.appendChild(
-    buildEngravedTile(
-      clampedTileX,
-      86,
-      tileWidth,
-      48,
-      step.requestAction,
-      step.requestHost,
-    ),
+  updateReplayChannelSvg(svg, step);
+  return svg;
+}
+
+/**
+ * Updates an existing Replay-the-Fix SVG in-place so the two shutter `<g>` elements
+ * and their `.cg-leaf` / `.cg-leaf-seam` children remain mounted and run real CSS transitions.
+ */
+export function updateReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): void {
+  svg.setAttribute(
+    'aria-label',
+    `Replay step ${step.index + 1}: ${step.label}. ${step.requestAction} on ${step.requestHost}. Gateway check: ${step.shutter1Status}. Boundary check: ${step.shutter2Status}. Outcome: ${step.outcomeText}.`,
   );
 
-  // Outcome marker right side (or left of shutter 2 if rejected)
-  const outcomeX =
-    step.outcomeKind === 'verified' ||
-    step.outcomeKind === 'reloaded' ||
-    step.outcomeKind === 'approved'
-      ? 456
-      : 786;
+  const shutter1 = svg.querySelector<SVGGElement>('[data-shutter="1"]');
+  if (shutter1) {
+    shutter1.setAttribute(
+      'class',
+      step.shutter1Open ? 'cg-shutter is-open' : 'cg-shutter is-closed',
+    );
+  }
+  const shutter2 = svg.querySelector<SVGGElement>('[data-shutter="2"]');
+  if (shutter2) {
+    shutter2.setAttribute(
+      'class',
+      step.shutter2Open ? 'cg-shutter is-open' : 'cg-shutter is-closed',
+    );
+  }
 
-  const markKind: 'pass' | 'stop' | 'warn' =
-    step.outcomeKind === 'approved' ||
-    step.outcomeKind === 'reloaded' ||
-    step.outcomeKind === 'verified'
-      ? 'pass'
-      : step.outcomeKind === 'rejected' || step.outcomeKind === 'denied'
-        ? 'stop'
-        : 'warn';
+  const st1 = svg.querySelector<SVGTextElement>('[data-shutter-status="1"]');
+  if (st1) st1.textContent = step.shutter1Status;
+  const st2 = svg.querySelector<SVGTextElement>('[data-shutter-status="2"]');
+  if (st2) st2.textContent = step.shutter2Status;
 
-  svg.appendChild(buildOutcomeMark(outcomeX, 111, markKind, step.outcomeText));
+  const tileSlot = svg.querySelector<SVGGElement>('[data-replay-tile="true"]');
+  if (tileSlot) {
+    const tileX =
+      step.outcomeKind === 'pending' || step.outcomeKind === 'denied' || step.outcomeKind === 'uncertain'
+        ? 56
+        : step.outcomeKind === 'rejected'
+          ? 456
+          : 790;
+    const tileWidth = step.requestAction.length > 26 ? 276 : 230;
+    const clampedTileX = tileX + tileWidth > 1072 ? 1072 - tileWidth : tileX;
+    tileSlot.replaceChildren(
+      buildEngravedTile(
+        clampedTileX,
+        86,
+        tileWidth,
+        48,
+        step.requestAction,
+        step.requestHost,
+      ),
+    );
+  }
 
-  return svg;
+  const outcomeSlot = svg.querySelector<SVGGElement>('[data-replay-outcome="true"]');
+  if (outcomeSlot) {
+    const outcomeX =
+      step.outcomeKind === 'verified' ||
+      step.outcomeKind === 'reloaded' ||
+      step.outcomeKind === 'approved'
+        ? 456
+        : 786;
+
+    const markKind: 'pass' | 'stop' | 'warn' =
+      step.outcomeKind === 'approved' ||
+      step.outcomeKind === 'reloaded' ||
+      step.outcomeKind === 'verified'
+        ? 'pass'
+        : step.outcomeKind === 'rejected' || step.outcomeKind === 'denied'
+          ? 'stop'
+          : 'warn';
+
+    outcomeSlot.replaceChildren(
+      buildOutcomeMark(outcomeX, 111, markKind, step.outcomeText),
+    );
+  }
 }

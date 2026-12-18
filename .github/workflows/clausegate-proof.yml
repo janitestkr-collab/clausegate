@@ -27,6 +27,7 @@ jobs:
           set -euo pipefail
           source proof/common.sh
           mkdir -p proof/out/control
+          cg_write_job_provenance proof/out/control/job-meta.json control
           cg_start_disk_monitor proof/out/control/disk.log /tmp/cg-disk-control.pid
           cg_disk_checkpoint proof/out/control/disk-checkpoints.jsonl "start"
           npm ci --no-audit --no-fund
@@ -102,6 +103,7 @@ jobs:
           set -euo pipefail
           source proof/common.sh
           mkdir -p proof/out/agent
+          cg_write_job_provenance proof/out/agent/job-meta.json agent
           cg_start_disk_monitor proof/out/agent/disk.log /tmp/cg-disk-agent.pid
           cg_disk_checkpoint proof/out/agent/disk-checkpoints.jsonl "start"
           npm ci --no-audit --no-fund
@@ -138,7 +140,7 @@ jobs:
           if-no-files-found: error
 
   merge-verify:
-    name: merge-verify (Seal & verify clausegate.v1.json + optional inspector T51-T60)
+    name: merge-verify (Seal & verify clausegate.v1.json + inspector T51-T60 + CDP QA)
     needs: [control, agent]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -165,17 +167,33 @@ jobs:
           name: clausegate-agent
           path: proof/out/agent
 
-      - name: Build, seal, and independently verify clausegate.v1.json
+      - name: Monitor disk, run inspector T51-T60, seal & verify bundle, and run CDP browser QA
         run: |
           set -euo pipefail
+          source proof/common.sh
+          mkdir -p proof/out/merge
+          cg_start_disk_monitor proof/out/merge/disk.log /tmp/cg-disk-merge.pid
+          cg_disk_checkpoint proof/out/merge/disk-checkpoints.jsonl "start"
           npm ci --no-audit --no-fund
           npm run build
+          (cd inspector && npm ci --no-audit --no-fund && npm test)
+          cg_disk_checkpoint proof/out/merge/disk-checkpoints.jsonl "post_inspector_tests"
+          cg_stop_disk_monitor_and_summarize \
+            proof/out/merge/disk.log \
+            /tmp/cg-disk-merge.pid \
+            proof/out/merge/disk-checkpoints.jsonl \
+            proof/out/merge/disk-summary.json
+          rm -f proof/out/merge/disk.log proof/out/merge/disk.log.start
           node proof/merge-verify.mjs \
             --control-dir proof/out/control \
             --agent-dir proof/out/agent \
+            --merge-disk proof/out/merge/disk-summary.json \
+            --offline-passed 60 \
+            --offline-total 60 \
             --out proof/out/clausegate.v1.json \
             --repo-root "$(pwd)"
           node dist/host/cli.js verify-bundle proof/out/clausegate.v1.json
+          (cd inspector && CG_BUNDLE_PATH="$(pwd)/../proof/out/clausegate.v1.json" SKIP_SCREENSHOTS=1 npm run e2e:cdp)
           SHA="$(jq -r '.sha256' proof/out/clausegate.v1.json)"
           {
             echo "## ClauseGate Proof Bundle"
@@ -184,16 +202,6 @@ jobs:
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo "- JCS SHA-256: \`${SHA}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Optional inspector verification (T51-T60 when inspector/ exists)
-        run: |
-          set -euo pipefail
-          if [[ -d inspector && -f inspector/package.json ]]; then
-            echo "inspector/ detected; running inspector verification suite (T51-T60)"
-            (cd inspector && npm ci --no-audit --no-fund && npm test)
-          else
-            echo "inspector/ not present in Stage-3 Core; skipping optional T51-T60"
-          fi
 
       - name: Upload sealed evidence bundle and sanitized transcripts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

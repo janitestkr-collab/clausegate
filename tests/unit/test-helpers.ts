@@ -219,6 +219,7 @@ export function makeProverReport(overrides: Partial<ProverReport> = {}): ProverR
 
 export class MockProverRunner implements ProverRunner {
   calls = 0;
+  binarySha256: string | null = 'e'.repeat(64);
   handler: (candidateYaml: string, boundaryPath: string) => Promise<ProverEvaluation>;
 
   constructor(
@@ -231,14 +232,40 @@ export class MockProverRunner implements ProverRunner {
         report: makeProverReport(),
         candidateSha256: 'c'.repeat(64),
         boundarySha256: 'd'.repeat(64),
-        proverBinarySha256: 'e'.repeat(64),
+        proverBinarySha256: this.binarySha256,
       }));
+  }
+
+  async getBinarySha256(): Promise<string | null> {
+    return this.binarySha256;
   }
 
   async checkBoundary(candidateYaml: string, boundaryPath: string): Promise<ProverEvaluation> {
     this.calls += 1;
     return this.handler(candidateYaml, boundaryPath);
   }
+}
+
+export function ingestConfiguredRbi(
+  logs: { ingest: (ev: WatchEvent, fallbackSandboxId: string) => void },
+  sandboxId = 'sb-uuid-001',
+): void {
+  logs.ingest(
+    {
+      kind: 'log',
+      cursor: `cur-rbi-${sandboxId}`,
+      line: {
+        sandboxId,
+        timestampMs: Date.now(),
+        level: 'INFO',
+        target: 'ocsf',
+        source: 'sandbox',
+        message: 'CONFIG:CONFIGURED [source:proto require_binary_identity:true]',
+        fields: { source: 'proto', require_binary_identity: 'true' },
+      },
+    },
+    sandboxId,
+  );
 }
 
 export class MockGatewayAdapter implements GatewayAdapter {

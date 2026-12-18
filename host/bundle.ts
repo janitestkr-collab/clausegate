@@ -11,6 +11,7 @@ export const MAX_BUNDLE_DEPTH = 20;
 export const MAX_BUNDLE_EVENTS = 2_000;
 
 const REQUIRED_CASE_IDS: readonly CaseId[] = ['A-auto', 'A-gated', 'B', 'C', 'D'];
+const REQUIRED_LIVE_RECEIPTS = ['L01', 'L02', 'L03', 'L04', 'L05', 'L06', 'L07'] as const;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
 const U64_DEC_RE = /^[0-9]+$/;
@@ -32,6 +33,30 @@ export function sealBundle(payload: ClauseGatePayload): ClauseGateBundleV1 {
   }
   if (payload.events.length > MAX_BUNDLE_EVENTS) {
     throw new Error(`Event count ${payload.events.length} exceeds limit ${MAX_BUNDLE_EVENTS}`);
+  }
+  // P0-4: Never seal incomplete, warned, failing-case, disk-breach, or non-PASS live receipt bundles
+  if (payload.checks?.completeness !== 'COMPLETE') {
+    throw new Error(`Refusing to seal bundle with completeness=${String(payload.checks?.completeness)}`);
+  }
+  if (Array.isArray(payload.checks?.warnings) && payload.checks.warnings.length > 0) {
+    throw new Error(`Refusing to seal bundle with ${payload.checks.warnings.length} warning(s)`);
+  }
+  if (!payload.run?.disk?.withinBudget) {
+    throw new Error('Refusing to seal bundle with disk budget breach');
+  }
+  for (const caseId of REQUIRED_CASE_IDS) {
+    const c = payload.cases?.[caseId];
+    if (!c || c.status !== 'PASS') {
+      throw new Error(`Refusing to seal bundle: case ${caseId} status=${String(c?.status ?? 'missing')}`);
+    }
+  }
+  if (payload.run.source === 'Recorded in CI') {
+    const receipts = payload.checks.liveReceipts ?? {};
+    for (const lid of REQUIRED_LIVE_RECEIPTS) {
+      if (receipts[lid] !== 'PASS') {
+        throw new Error(`Refusing to seal CI bundle: live receipt ${lid}=${String(receipts[lid] ?? 'missing')}`);
+      }
+    }
   }
 
   assertCleanForPublication(payload);
@@ -90,6 +115,16 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
     eventsBySeq.set(ev.seq, ev);
   }
 
+  const isComplete = payload.checks?.completeness === 'COMPLETE';
+  if (isComplete) {
+    if (payload.events.length === 0) {
+      errors.push('COMPLETE bundle cannot have 0 audit events');
+    }
+    if (Array.isArray(payload.checks?.warnings) && payload.checks.warnings.length > 0) {
+      errors.push('COMPLETE bundle cannot have non-empty warnings');
+    }
+  }
+
   for (const caseId of REQUIRED_CASE_IDS) {
     const c = payload.cases?.[caseId];
     if (!c) {
@@ -109,6 +144,25 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
         `Case ${caseId}: boundaryYamlSha256 mismatch (${boundarySha} !== ${c.boundaryYamlSha256})`,
       );
     }
+
+    const caseEvents: ClauseGatePayload['events'][number][] = [];
+    for (const seq of c.eventSeqs ?? []) {
+      const ev = eventsBySeq.get(seq);
+      if (!ev) {
+        errors.push(`Case ${caseId}: references missing event seq ${seq}`);
+      } else if (ev.sandboxRef !== c.sandboxRef) {
+        errors.push(
+          `Case ${caseId}: event seq ${seq} sandboxRef (${ev.sandboxRef}) != case sandboxRef (${c.sandboxRef})`,
+        );
+      } else {
+        caseEvents.push(ev);
+      }
+    }
+
+    if ((c.status === 'PASS' || isComplete) && caseEvents.length === 0) {
+      errors.push(`Case ${caseId}: PASS/COMPLETE case must reference at least one audit event`);
+    }
+
     for (const d of c.decisions ?? []) {
       if (d.candidateYaml !== null && d.candidateYamlSha256 !== null) {
         const candSha = sha256Hex(Buffer.from(d.candidateYaml, 'utf8'));
@@ -118,15 +172,104 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
           );
         }
       }
-    }
-    for (const seq of c.eventSeqs ?? []) {
-      const ev = eventsBySeq.get(seq);
-      if (!ev) {
-        errors.push(`Case ${caseId}: references missing event seq ${seq}`);
-      } else if (ev.sandboxRef !== c.sandboxRef) {
-        errors.push(
-          `Case ${caseId}: event seq ${seq} sandboxRef (${ev.sandboxRef}) != case sandboxRef (${c.sandboxRef})`,
+
+      // P0-4: Enforce causal event chains for every claimed decision outcome
+      if (d.state === 'AUTO_APPROVED') {
+        const autoEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === d.chunkRef &&
+            (d.appliedPolicyHash === null || ev.policyHash === d.appliedPolicyHash),
         );
+        if (!autoEv) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: AUTO_APPROVED missing matching gateway CONFIG:APPROVED event`,
+          );
+        }
+      } else if (d.state === 'REJECTED') {
+        const rejEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:REJECTED' &&
+            ev.chunkRef === d.chunkRef,
+        );
+        if (!rejEv) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: REJECTED missing matching gateway CONFIG:REJECTED event`,
+          );
+        }
+      } else if (d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED') {
+        if (!d.candidateEffectivePolicyHash || !HEX64_RE.test(d.candidateEffectivePolicyHash)) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} requires 64-hex candidateEffectivePolicyHash`,
+          );
+        }
+        const approveEv = caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === d.chunkRef &&
+            ev.policyVersion === d.appliedPolicyVersion &&
+            ev.policyHash === d.candidateEffectivePolicyHash,
+        );
+        if (!approveEv) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} missing matching gateway CONFIG:APPROVED event (chunk/version/hash)`,
+          );
+        }
+        if (d.state === 'RELOADED' || d.state === 'VERIFIED') {
+          if (
+            !d.appliedPolicyHash ||
+            !HEX64_RE.test(d.appliedPolicyHash) ||
+            d.appliedPolicyHash !== d.candidateEffectivePolicyHash
+          ) {
+            errors.push(
+              `Case ${caseId} decision ${d.chunkRef}: ${d.state} appliedPolicyHash must equal 64-hex candidateEffectivePolicyHash`,
+            );
+          }
+          const loadedEv = caseEvents.find(
+            (ev) =>
+              ev.source === 'sandbox' &&
+              ev.kind === 'CONFIG:LOADED' &&
+              ev.policyHash === d.appliedPolicyHash &&
+              (!approveEv || ev.seq > approveEv.seq),
+          );
+          if (!loadedEv) {
+            errors.push(
+              `Case ${caseId} decision ${d.chunkRef}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash`,
+            );
+          }
+          if (d.state === 'VERIFIED' && payload.run.source === 'Recorded in CI') {
+            const intentEv = caseEvents.find(
+              (ev) =>
+                ev.source === 'host' &&
+                ev.kind === 'HOST:APPROVE_INTENT' &&
+                ev.chunkRef === d.chunkRef &&
+                ev.policyHash === d.candidateEffectivePolicyHash &&
+                (!approveEv || ev.seq < approveEv.seq),
+            );
+            const verifiedEv = caseEvents.find(
+              (ev) =>
+                ev.source === 'host' &&
+                ev.kind === 'HOST:VERIFIED' &&
+                ev.chunkRef === d.chunkRef &&
+                ev.policyVersion === d.appliedPolicyVersion &&
+                ev.policyHash === d.appliedPolicyHash &&
+                (!loadedEv || ev.seq > loadedEv.seq),
+            );
+            if (!intentEv) {
+              errors.push(
+                `Case ${caseId} decision ${d.chunkRef}: CI VERIFIED missing prior HOST:APPROVE_INTENT event`,
+              );
+            }
+            if (!verifiedEv) {
+              errors.push(
+                `Case ${caseId} decision ${d.chunkRef}: CI VERIFIED missing subsequent HOST:VERIFIED event`,
+              );
+            }
+          }
+        }
       }
     }
   }

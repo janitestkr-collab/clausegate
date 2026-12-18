@@ -8,6 +8,7 @@ import {
   buildDesktopSplitGateSvg,
   buildMobileSplitGateSvg,
   buildReplayChannelSvg,
+  updateReplayChannelSvg,
   type GateSelectionId,
 } from './diagram.js';
 import {
@@ -15,6 +16,8 @@ import {
   computeLineDiff,
   deriveReplaySteps,
   deriveSplitGateModel,
+  findBroadScopeRejection,
+  findNarrowApproval,
 } from './replay-model.js';
 import type { VerifiedBundleState } from './types.js';
 
@@ -30,7 +33,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 type ViewMode = 'compare' | 'replay';
-type DiffTab = 'case-a' | 'case-b-narrow' | 'case-b-boundary';
+type DiffTab = 'case-a' | 'case-b-narrow' | 'case-d-narrow' | 'case-b-boundary';
 
 export interface InspectorOptions {
   manifest?: PublishedBundleManifest;
@@ -62,6 +65,7 @@ export class ClauseGateInspector {
 
   private liveAnnouncement = '';
   private fileInput: HTMLInputElement;
+  private mountedReplayBundle: VerifiedBundleState | null = null;
 
   constructor(root: HTMLElement, options: InspectorOptions = {}) {
     this.root = root;
@@ -318,7 +322,7 @@ export class ClauseGateInspector {
     void this.loadDefaultBundle();
   }
 
-  private downloadSanitizedJson(): void {
+  private downloadBundleJson(): void {
     if (!this.activeBundle) return;
     const blob = new Blob([this.activeBundle.rawJson], {
       type: 'application/json;charset=utf-8',
@@ -331,7 +335,11 @@ export class ClauseGateInspector {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.announce('Downloaded sanitized JSON evidence bundle.');
+    if (this.activeBundle.origin === 'ci' && this.activeBundle.matchesPublishedDigest) {
+      this.announce('Downloaded verified CI JSON evidence bundle.');
+    } else {
+      this.announce('Downloaded loaded local JSON file (original bytes, source unverified).');
+    }
   }
 
   private async copyHash(hash: string): Promise<void> {
@@ -528,13 +536,13 @@ export class ClauseGateInspector {
     const topBar = el('div', 'replay-head');
     const titleGroup = el('div', 'replay-title-group');
     titleGroup.appendChild(el('h1', 'display-headline', 'Replay the fix'));
-    titleGroup.appendChild(
-      el(
-        'p',
-        'replay-step-summary',
-        `Step ${step.index + 1} of ${steps.length} — ${step.label}`,
-      ),
+    const summaryP = el(
+      'p',
+      'replay-step-summary',
+      `Step ${step.index + 1} of ${steps.length} — ${step.label}`,
     );
+    summaryP.setAttribute('data-replay-summary', 'true');
+    titleGroup.appendChild(summaryP);
     topBar.appendChild(titleGroup);
 
     const caseToggle = el('div', 'replay-case-toggle');
@@ -547,6 +555,7 @@ export class ClauseGateInspector {
       'Case B · Bounded lookup',
     );
     btnB.type = 'button';
+    btnB.setAttribute('data-action', 'replay-case-B');
     btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
     btnB.addEventListener('click', () => {
       this.stopReplayTimer();
@@ -561,6 +570,7 @@ export class ClauseGateInspector {
       'Case D · OpenClaw turn',
     );
     btnD.type = 'button';
+    btnD.setAttribute('data-action', 'replay-case-D');
     btnD.setAttribute('aria-pressed', this.replayCase === 'D' ? 'true' : 'false');
     btnD.addEventListener('click', () => {
       this.stopReplayTimer();
@@ -580,6 +590,7 @@ export class ClauseGateInspector {
 
     // Step indicator strip
     const stepList = el('ol', 'step-strip');
+    stepList.setAttribute('data-replay-steps', 'true');
     for (const s of steps) {
       const li = el('li', 'step-strip-item');
       const btn = el(
@@ -588,13 +599,18 @@ export class ClauseGateInspector {
         s.label,
       );
       btn.type = 'button';
+      btn.setAttribute('data-action', `replay-step-${s.index}`);
+      btn.setAttribute('data-step-index', String(s.index));
       if (s.index === step.index) {
         btn.setAttribute('aria-current', 'step');
       }
       btn.addEventListener('click', () => {
+        if (!this.activeBundle) return;
         this.stopReplayTimer();
         this.replayStepIndex = s.index;
-        this.announce(`Step ${s.index + 1} of ${steps.length}: ${s.label}`);
+        const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
+        const cur = currentSteps[Math.min(this.replayStepIndex, currentSteps.length - 1)];
+        this.announce(`Step ${cur.index + 1} of ${currentSteps.length}: ${cur.label}`);
         this.render();
       });
       li.appendChild(btn);
@@ -604,26 +620,32 @@ export class ClauseGateInspector {
 
     // Step detail bar
     const detailBar = el('div', 'replay-detail-bar');
-    detailBar.appendChild(el('p', 'replay-detail-copy', step.detailLine));
+    const detailCopy = el('p', 'replay-detail-copy', step.detailLine);
+    detailCopy.setAttribute('data-replay-detail', 'true');
+    detailBar.appendChild(detailCopy);
     const metaLine = el(
       'p',
       'replay-meta-mono',
       `Sandbox: ${step.sandboxRef}   Policy version: v${String(step.policyVersion ?? '—')}${step.chunkRef ? `   Chunk: ${step.chunkRef}` : ''}`,
     );
+    metaLine.setAttribute('data-replay-meta', 'true');
     detailBar.appendChild(metaLine);
     section.appendChild(detailBar);
 
-    // Stepper controls (exact spec labels)
+    // Stepper controls (exact spec labels + stable data-action for focus preservation P2-1)
     const controls = el('div', 'replay-controls');
 
     const prevBtn = el('button', 'control-btn', 'Previous');
     prevBtn.type = 'button';
+    prevBtn.setAttribute('data-action', 'replay-prev');
     prevBtn.disabled = this.replayStepIndex === 0;
     prevBtn.addEventListener('click', () => {
+      if (!this.activeBundle) return;
       this.stopReplayTimer();
+      const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
       this.replayStepIndex = Math.max(0, this.replayStepIndex - 1);
       this.announce(
-        `Step ${this.replayStepIndex + 1} of ${steps.length}: ${steps[this.replayStepIndex].label}`,
+        `Step ${this.replayStepIndex + 1} of ${currentSteps.length}: ${currentSteps[this.replayStepIndex].label}`,
       );
       this.render();
     });
@@ -631,16 +653,19 @@ export class ClauseGateInspector {
 
     const nextBtn = el('button', 'primary-cta');
     nextBtn.type = 'button';
+    nextBtn.setAttribute('data-action', 'replay-next');
     nextBtn.disabled = this.replayStepIndex >= steps.length - 1;
     const sq = el('span', 'cta-accent-square');
     sq.setAttribute('aria-hidden', 'true');
     nextBtn.appendChild(sq);
     nextBtn.appendChild(el('span', 'cta-label', 'Next'));
     nextBtn.addEventListener('click', () => {
+      if (!this.activeBundle) return;
       this.stopReplayTimer();
-      this.replayStepIndex = Math.min(steps.length - 1, this.replayStepIndex + 1);
+      const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
+      this.replayStepIndex = Math.min(currentSteps.length - 1, this.replayStepIndex + 1);
       this.announce(
-        `Step ${this.replayStepIndex + 1} of ${steps.length}: ${steps[this.replayStepIndex].label}`,
+        `Step ${this.replayStepIndex + 1} of ${currentSteps.length}: ${currentSteps[this.replayStepIndex].label}`,
       );
       this.render();
     });
@@ -652,6 +677,7 @@ export class ClauseGateInspector {
       this.replayPlaying ? 'Pause' : 'Resume',
     );
     playPauseBtn.type = 'button';
+    playPauseBtn.setAttribute('data-action', 'replay-play-pause');
     playPauseBtn.addEventListener('click', () => {
       if (this.replayPlaying) {
         this.stopReplayTimer();
@@ -666,6 +692,7 @@ export class ClauseGateInspector {
 
     const startOverBtn = el('button', 'control-btn', 'Start over');
     startOverBtn.type = 'button';
+    startOverBtn.setAttribute('data-action', 'replay-start-over');
     startOverBtn.addEventListener('click', () => {
       this.stopReplayTimer();
       this.replayStepIndex = 0;
@@ -676,6 +703,7 @@ export class ClauseGateInspector {
 
     const returnBtn = el('button', 'quiet-link', 'Return to CI replay');
     returnBtn.type = 'button';
+    returnBtn.setAttribute('data-action', 'replay-return');
     returnBtn.addEventListener('click', () => this.returnToCiReplay());
     controls.appendChild(returnBtn);
 
@@ -700,6 +728,101 @@ export class ClauseGateInspector {
     section.appendChild(secondaryRow);
 
     return section;
+  }
+
+  /**
+   * Updates the mounted Replay stage DOM in-place so:
+   * 1. SVG shutter nodes remain mounted and trigger real 220ms CSS transitions (P2-2).
+   * 2. Keyboard focus remains on Next/Prev (or shifts cleanly to the enabled sibling when
+   *    reaching step 1 or step 8) instead of dropping to document.body (P2-1).
+   */
+  private updateReplayStageInPlace(state: VerifiedBundleState): void {
+    const section = this.root.querySelector<HTMLElement>('.replay-stage');
+    if (!section) return;
+
+    const steps = deriveReplaySteps(state.bundle, this.replayCase);
+    const step = steps[Math.min(this.replayStepIndex, steps.length - 1)];
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const activeAction = activeEl?.getAttribute('data-action') ?? null;
+
+    const summaryP = section.querySelector<HTMLElement>('[data-replay-summary]');
+    if (summaryP) {
+      summaryP.textContent = `Step ${step.index + 1} of ${steps.length} — ${step.label}`;
+    }
+
+    const btnB = section.querySelector<HTMLButtonElement>('[data-action="replay-case-B"]');
+    if (btnB) {
+      btnB.className = this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn';
+      btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
+    }
+    const btnD = section.querySelector<HTMLButtonElement>('[data-action="replay-case-D"]');
+    if (btnD) {
+      btnD.className = this.replayCase === 'D' ? 'segment-btn is-active' : 'segment-btn';
+      btnD.setAttribute('aria-pressed', this.replayCase === 'D' ? 'true' : 'false');
+    }
+
+    const svg = section.querySelector<SVGSVGElement>('.airlock-svg-replay');
+    if (svg) {
+      updateReplayChannelSvg(svg, step);
+    }
+
+    const pills = section.querySelectorAll<HTMLButtonElement>('[data-step-index]');
+    pills.forEach((pill, idx) => {
+      const s = steps[idx];
+      if (!s) return;
+      pill.textContent = s.label;
+      if (s.index === step.index) {
+        pill.className = 'step-pill is-current';
+        pill.setAttribute('aria-current', 'step');
+      } else {
+        pill.className = 'step-pill';
+        pill.removeAttribute('aria-current');
+      }
+    });
+
+    const detailCopy = section.querySelector<HTMLElement>('[data-replay-detail]');
+    if (detailCopy) {
+      detailCopy.textContent = step.detailLine;
+    }
+    const metaLine = section.querySelector<HTMLElement>('[data-replay-meta]');
+    if (metaLine) {
+      metaLine.textContent = `Sandbox: ${step.sandboxRef}   Policy version: v${String(step.policyVersion ?? '—')}${step.chunkRef ? `   Chunk: ${step.chunkRef}` : ''}`;
+    }
+
+    const prevBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-prev"]');
+    const nextBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-next"]');
+    if (prevBtn) prevBtn.disabled = this.replayStepIndex === 0;
+    if (nextBtn) nextBtn.disabled = this.replayStepIndex >= steps.length - 1;
+
+    const playPauseBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-play-pause"]');
+    if (playPauseBtn) {
+      playPauseBtn.textContent = this.replayPlaying ? 'Pause' : 'Resume';
+    }
+
+    const inspectBtn = section.querySelector<HTMLButtonElement>('[data-action="toggle-evidence"]');
+    if (inspectBtn) {
+      inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
+    }
+
+    // Update evidence drawer in-place without disturbing the replay stage or SVG
+    const oldDrawer = this.root.querySelector<HTMLElement>('#evidence-drawer');
+    if (oldDrawer) {
+      const newDrawer = this.buildEvidenceDrawer(state);
+      oldDrawer.replaceWith(newDrawer);
+    }
+
+    // P2-1: If the previously focused button just became disabled, shift focus to its enabled sibling
+    if (activeAction === 'replay-next' && nextBtn?.disabled && prevBtn && !prevBtn.disabled) {
+      prevBtn.focus();
+    } else if (activeAction === 'replay-prev' && prevBtn?.disabled && nextBtn && !nextBtn.disabled) {
+      nextBtn.focus();
+    } else if (activeAction) {
+      const target = this.root.querySelector<HTMLButtonElement>(`[data-action="${activeAction}"]`);
+      if (target && !target.disabled && document.activeElement !== target) {
+        target.focus();
+      }
+    }
   }
 
   private buildEvidenceDrawer(state: VerifiedBundleState): HTMLElement {
@@ -742,7 +865,7 @@ export class ClauseGateInspector {
 
     const dlBtn = el('button', 'control-btn', 'Download JSON');
     dlBtn.type = 'button';
-    dlBtn.addEventListener('click', () => this.downloadSanitizedJson());
+    dlBtn.addEventListener('click', () => this.downloadBundleJson());
     trustActions.appendChild(dlBtn);
 
     // Never open URLs from BYO local files; only render View run for verified published CI bundles.
@@ -836,6 +959,7 @@ export class ClauseGateInspector {
 
     const tabs: Array<{ id: DiffTab; label: string }> = [
       { id: 'case-b-narrow', label: 'Broad → Narrow (Case B)' },
+      { id: 'case-d-narrow', label: 'Broad → Narrow (Case D)' },
       { id: 'case-a', label: 'Base → POST /collect (Case A)' },
       { id: 'case-b-boundary', label: 'Team boundary YAML' },
     ];
@@ -847,6 +971,7 @@ export class ClauseGateInspector {
         tab.label,
       );
       btn.type = 'button';
+      btn.setAttribute('data-action', `diff-tab-${tab.id}`);
       btn.setAttribute('aria-pressed', this.activeDiffTab === tab.id ? 'true' : 'false');
       btn.addEventListener('click', () => {
         this.activeDiffTab = tab.id;
@@ -857,17 +982,21 @@ export class ClauseGateInspector {
     diffTop.appendChild(diffTabs);
     diffSection.appendChild(diffTop);
 
-    const caseBRejected = cases.B.decisions.find((d) => d.state === 'REJECTED');
-    const caseBApproved = cases.B.decisions.find(
-      (d) => d.state === 'VERIFIED' || d.state === 'RELOADED' || d.state === 'APPROVED',
-    );
+    // P0-5: Select agent-authored CG_SCOPE broad rejection strictly from the chosen case
+    const caseBBroad = findBroadScopeRejection(cases.B);
+    const caseBNarrow = findNarrowApproval(cases.B);
+    const caseDBroad = findBroadScopeRejection(cases.D);
+    const caseDNarrow = findNarrowApproval(cases.D);
     const caseAGatedDecision = cases['A-gated'].decisions[0];
 
     let beforeYaml = cases.B.baseYaml;
     let afterYaml = cases.B.boundaryYaml;
     if (this.activeDiffTab === 'case-b-narrow') {
-      beforeYaml = caseBRejected?.candidateYaml ?? cases.B.baseYaml;
-      afterYaml = caseBApproved?.candidateYaml ?? cases.B.boundaryYaml;
+      beforeYaml = caseBBroad?.candidateYaml ?? cases.B.baseYaml;
+      afterYaml = caseBNarrow?.candidateYaml ?? cases.B.boundaryYaml;
+    } else if (this.activeDiffTab === 'case-d-narrow') {
+      beforeYaml = caseDBroad?.candidateYaml ?? cases.D.baseYaml;
+      afterYaml = caseDNarrow?.candidateYaml ?? cases.D.boundaryYaml;
     } else if (this.activeDiffTab === 'case-a') {
       beforeYaml = cases['A-gated'].baseYaml;
       afterYaml = caseAGatedDecision?.candidateYaml ?? cases['A-gated'].baseYaml;
@@ -925,7 +1054,11 @@ export class ClauseGateInspector {
               : dec.prover.result === 'unsupported'
                 ? 'Unsupported policy'
                 : 'Check incomplete'
-          : 'Not run (auto mode)';
+          : cid === 'A-auto'
+            ? 'Not run (auto mode)'
+            : dec.rejectionReason?.startsWith('CG_SHAPE')
+              ? 'Rejected (shape)'
+              : 'Not run';
         tr.appendChild(el('td', '', boundaryText));
         tr.appendChild(
           el('td', 'kv-mono', dec.prover ? String(dec.prover.exit_code) : '—'),
@@ -1059,11 +1192,29 @@ export class ClauseGateInspector {
   }
 
   public render(): void {
+    // P2-1 & P2-2: When staying in Replay mode on the same bundle with no overlays/errors,
+    // patch the Replay stage in-place to preserve SVG shutter nodes (real CSS transitions)
+    // and keyboard focus across Next/Previous/step clicks.
+    if (
+      this.mode === 'replay' &&
+      !this.loading &&
+      !this.loadFailed &&
+      this.activeBundle &&
+      !this.localError &&
+      !this.dragActive &&
+      this.mountedReplayBundle === this.activeBundle &&
+      this.root.querySelector('.replay-stage')
+    ) {
+      this.updateReplayStageInPlace(this.activeBundle);
+      return;
+    }
+
     const activeEl = document.activeElement as HTMLElement | null;
     const focusGate = activeEl?.getAttribute('data-gate') ?? null;
     const focusAction = activeEl?.getAttribute('data-action') ?? null;
 
     this.root.replaceChildren();
+    this.mountedReplayBundle = null;
 
     const liveRegion = el('div', 'sr-only', this.liveAnnouncement);
     liveRegion.setAttribute('aria-live', 'polite');
@@ -1110,6 +1261,7 @@ export class ClauseGateInspector {
         main.appendChild(this.buildCompareStage(this.activeBundle));
       } else {
         main.appendChild(this.buildReplayStage(this.activeBundle));
+        this.mountedReplayBundle = this.activeBundle;
       }
       main.appendChild(this.buildEvidenceDrawer(this.activeBundle));
       this.root.appendChild(main);
@@ -1130,7 +1282,14 @@ export class ClauseGateInspector {
     if (focusGate) {
       this.root.querySelector<HTMLElement>(`[data-gate="${focusGate}"]`)?.focus();
     } else if (focusAction) {
-      this.root.querySelector<HTMLElement>(`[data-action="${focusAction}"]`)?.focus();
+      const elFocus = this.root.querySelector<HTMLButtonElement>(`[data-action="${focusAction}"]`);
+      if (elFocus && !elFocus.disabled) {
+        elFocus.focus();
+      } else if (focusAction === 'replay-next') {
+        this.root.querySelector<HTMLButtonElement>('[data-action="replay-prev"]')?.focus();
+      } else if (focusAction === 'replay-prev') {
+        this.root.querySelector<HTMLButtonElement>('[data-action="replay-next"]')?.focus();
+      }
     }
   }
 }

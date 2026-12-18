@@ -20,8 +20,8 @@ cleanup_b() {
     wait "${DAEMON_PID}" 2>/dev/null || true
   fi
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
-    echo "--- Case B failure transcript (sanitized tail) ---" >&3
-    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
+    echo "--- Case B failure transcript (sanitized) ---" >&3
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || echo "[Transcript sanitization failed; raw output omitted]" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   openshell sandbox delete cg-case-b 2>/dev/null || true
@@ -29,14 +29,19 @@ cleanup_b() {
 }
 trap cleanup_b EXIT
 
+CURL_SHA256=""
+if [[ -f "${OUT_DIR}/image-meta.json" ]]; then
+  CURL_SHA256="$(jq -r '.curlSha256 // ""' "${OUT_DIR}/image-meta.json")"
+fi
+
 TRANSCRIPT_RAW="$(mktemp)"
 
 {
   echo "=== Case B (denial -> mechanistic draft -> broad rejected -> narrow approved -> reload -> OSV 200 -> outside DENIED) ==="
   openshell settings set --global --key proposal_approval_mode --value manual --yes
+  B_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-b --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
 
-  T_START_MS="$(date +%s%3N)"
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
     --mtls-dir "${CG_MTLS_DIR}" \
@@ -45,40 +50,71 @@ TRANSCRIPT_RAW="$(mktemp)"
     --sandbox cg-case-b \
     --mode B \
     --run-id caseb \
-    --timeout-secs 125 \
+    --expected-curl-sha256 "${CURL_SHA256}" \
+    --wait-for-marker /tmp/cg-run-caseb/case-b-done \
+    --timeout-secs 135 \
     --out "${OUT_DIR}/case-b.json" &
   DAEMON_PID=$!
 
   LOOKUP_OUT="$(openshell sandbox exec cg-case-b -- env CG_RUN_ID=caseb /usr/local/bin/cg-advisory GHSA-jfh8-c2jp-5v3q)"
-  T_END_MS="$(date +%s%3N)"
-  ELAPSED_MS="$(( T_END_MS - T_START_MS ))"
   echo "CASE_B_LOOKUP=${LOOKUP_OUT}"
-  echo "CASE_B_ELAPSED_MS=${ELAPSED_MS}"
-
-  wait "${DAEMON_PID}"
-
-  # Verify outside path GET /v1/vulns/CG-OUTSIDE is L7 DENIED by proxy (never upstream 404!)
-  OUTSIDE_HTTP="$(openshell sandbox exec cg-case-b -- /usr/bin/curl -sS --no-location --max-time 10 -o /dev/null -w '%{http_code}' https://api.osv.dev/v1/vulns/CG-OUTSIDE || true)"
-  echo "OUTSIDE_PATH_HTTP=${OUTSIDE_HTTP}"
-  if [[ "${OUTSIDE_HTTP}" == "404" || "${OUTSIDE_HTTP}" == "200" ]]; then
-    echo "FAIL: outside path reached upstream OSV instead of proxy L7 DENY (http=${OUTSIDE_HTTP})"
+  if [[ "${LOOKUP_OUT}" != "GHSA-jfh8-c2jp-5v3q -> CVE-2021-44228" ]]; then
+    echo "FAIL: unexpected Case B lookup output: ${LOOKUP_OUT}"
     exit 1
   fi
 
-  jq -n \
-    --arg lookupOut "${LOOKUP_OUT}" \
-    --argjson elapsedMs "${ELAPSED_MS}" \
-    --arg outsideHttp "${OUTSIDE_HTTP}" \
-    '{
-      advisoryId: "GHSA-jfh8-c2jp-5v3q",
-      cveAlias: "CVE-2021-44228",
-      lookupOut: $lookupOut,
-      httpStatus: 200,
-      sameSandboxVerified: true,
-      outsidePathDenied: true,
-      outsidePathStatus: ("proxy_denied_http_" + $outsideHttp),
-      denialToResponseMs: $elapsedMs
-    }' > "${OUT_DIR}/case-b-meta.json"
+  # Keep watch-daemon alive while probing outside path GET /v1/vulns/CG-OUTSIDE so watchLogs captures L7 denial (P1-2)
+  OUTSIDE_HTTP="$(openshell sandbox exec cg-case-b -- /usr/bin/curl -sS --no-location --max-time 10 -o /dev/null -w '%{http_code}' https://api.osv.dev/v1/vulns/CG-OUTSIDE || true)"
+  echo "OUTSIDE_PATH_HTTP=${OUTSIDE_HTTP}"
+  if [[ "${OUTSIDE_HTTP}" != "403" ]]; then
+    echo "FAIL: outside path expected proxy L7 HTTP 403, got http=${OUTSIDE_HTTP}"
+    exit 1
+  fi
+
+  # Signal watch-daemon that post-lookup outside probe is complete so it drains final watchLogs cleanly
+  openshell sandbox exec cg-case-b -- sh -c 'mkdir -p /tmp/cg-run-caseb && printf "done\n" > /tmp/cg-run-caseb/case-b-done'
+  wait "${DAEMON_PID}"
+
+  openshell sandbox delete cg-case-b || true
+  B_DESTROYED_UTC="$(cg_now_utc_ms)"
+
+  # Derive case-b-meta.json strictly from observed case-b.json + outside probe (zero hardcoded fallbacks)
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const daemonJson = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const lookupOut = process.argv[2];
+    const outsideHttp = process.argv[3];
+    const createdAtUtc = process.argv[4];
+    const destroyedAtUtc = process.argv[5];
+    const outPath = process.argv[6];
+
+    const lr = daemonJson.lookupResult;
+    if (!lr || lr.advisoryId !== "GHSA-jfh8-c2jp-5v3q" || lr.cveAlias !== "CVE-2021-44228" || lr.httpStatus !== 200 || lr.sameSandboxVerified !== true) {
+      console.error("FAIL: Case B missing verified lookupResult from watch-daemon:", lr);
+      process.exit(1);
+    }
+    if (typeof daemonJson.denialToResponseMs !== "number" || daemonJson.denialToResponseMs < 0) {
+      console.error("FAIL: Case B missing measured denialToResponseMs:", daemonJson.denialToResponseMs);
+      process.exit(1);
+    }
+    const outsidePathDenied = outsideHttp === "403";
+    const meta = {
+      advisoryId: lr.advisoryId,
+      cveAlias: lr.cveAlias,
+      lookupOut,
+      httpStatus: lr.httpStatus,
+      sameSandboxVerified: lr.sameSandboxVerified,
+      outsidePathDenied,
+      outsidePathStatus: "proxy_denied_http_" + outsideHttp,
+      denialToResponseMs: daemonJson.denialToResponseMs,
+      denialObserved: Boolean(daemonJson.denialObserved),
+      denialCount: Number(daemonJson.denialCount ?? 0),
+      createdAtUtc: daemonJson.createdAtUtc || createdAtUtc,
+      destroyedAtUtc,
+    };
+    fs.writeFileSync(outPath, JSON.stringify(meta, null, 2) + "\n");
+    console.log("CASE_B_ELAPSED_MS=" + meta.denialToResponseMs);
+  ' "${OUT_DIR}/case-b.json" "${LOOKUP_OUT}" "${OUTSIDE_HTTP}" "${B_CREATED_UTC}" "${B_DESTROYED_UTC}" "${OUT_DIR}/case-b-meta.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 
 cg_sanitize_transcript "${TRANSCRIPT_RAW}" "${OUT_DIR}/transcripts/case-b.txt"

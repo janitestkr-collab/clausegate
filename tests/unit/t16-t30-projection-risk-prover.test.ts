@@ -14,6 +14,7 @@ import {
   BOUNDARY_FILE_PATH,
   MockGatewayAdapter,
   MockProverRunner,
+  ingestConfiguredRbi,
   makeBasePolicy,
   makeChunk,
   makeProverReport,
@@ -33,6 +34,7 @@ function setupAgentChunk(
   const gw = new MockGatewayAdapter({ chunks: [chunk] });
   const p = new Pseudonymizer();
   const logs = new LogStreamCollector(p);
+  ingestConfiguredRbi(logs, 'sb-uuid-001');
   logs.ingest(
     {
       kind: 'log',

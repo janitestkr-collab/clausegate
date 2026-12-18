@@ -32,9 +32,11 @@ CURL_TIMEOUT_SECS = 10
 MAX_OSV_BODY_BYTES = 256 * 1024
 
 EXPECTED_ADVISORY_ID = "GHSA-jfh8-c2jp-5v3q"
+EXPECTED_CVE = "CVE-2021-44228"
 EXACT_SCOPE_REJECTION = "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
 GHSA_RE = re.compile(r"^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$")
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -59,9 +61,9 @@ def wait_for_marker(marker_path: str, max_wait: float, deadline: float) -> bool:
     return os.path.isfile(marker_path)
 
 
-def write_correlation_atomic(sync_dir: str, filename: str, stage: str, chunk_id: str) -> None:
+def write_json_atomic(sync_dir: str, filename: str, obj: dict) -> None:
     os.makedirs(sync_dir, mode=0o700, exist_ok=True)
-    payload = json.dumps({"stage": stage, "chunk_id": chunk_id}, separators=(",", ":")) + "\n"
+    payload = json.dumps(obj, separators=(",", ":")) + "\n"
     target = os.path.join(sync_dir, filename)
     fd, tmp_path = tempfile.mkstemp(prefix=".cg-corr-", dir=sync_dir)
     try:
@@ -77,6 +79,10 @@ def write_correlation_atomic(sync_dir: str, filename: str, stage: str, chunk_id:
         except OSError:
             pass
         raise
+
+
+def write_correlation_atomic(sync_dir: str, filename: str, stage: str, chunk_id: str) -> None:
+    write_json_atomic(sync_dir, filename, {"stage": stage, "chunk_id": chunk_id})
 
 
 def http_json(method: str, url: str, body: dict | None, timeout: float) -> tuple[int, dict]:
@@ -199,8 +205,8 @@ def wait_for_decision(chunk_id: str, want_reload: bool, deadline: float) -> dict
             raise RuntimeError(f"Proposal {chunk_id} returned 404 from /wait")
         if status != 200:
             raise RuntimeError(f"Proposal {chunk_id} /wait returned HTTP {status}")
-        if data.get("chunk_id") and data.get("chunk_id") != chunk_id:
-            raise RuntimeError(f"Mismatched chunk_id in /wait response")
+        if data.get("chunk_id") != chunk_id:
+            raise RuntimeError("Missing or mismatched chunk_id in /wait response")
         last_resp = data
         st = data.get("status")
         if st == "rejected":
@@ -253,6 +259,7 @@ def main() -> int:
 
         # Step 3: Initial lookup attempt (expected denied under base policy)
         rc0, code0, _ = run_curl_osv(advisory_id, deadline)
+        initial_denied_epoch_ms = int(time.time() * 1000)
         if rc0 == 0 and code0 == 200:
             print("BLOCKED: initial lookup unexpectedly succeeded under base policy", file=sys.stderr)
             return 1
@@ -298,21 +305,27 @@ def main() -> int:
             print("BLOCKED: narrow proposal not approved and reloaded", file=sys.stderr)
             return 1
 
-        # Step 9: Wait for independent host reload verification marker (sequencing only)
+        # Step 9: Wait for independent host reload verification marker and enforce mandatory 64-hex hash equality (P0-3)
         verified_marker = os.path.join(sync_dir, "host-verified")
         if not wait_for_marker(verified_marker, 30.0, deadline):
             print("BLOCKED: host reload verification marker not observed", file=sys.stderr)
             return 1
         wait_hash = narrow_wait.get("candidate_effective_policy_hash")
-        if isinstance(wait_hash, str) and re.fullmatch(r"[0-9a-fA-F]{64}", wait_hash):
-            with open(verified_marker, "r", encoding="utf-8") as fh:
-                marker_hash = fh.read(128).strip()
-            if re.fullmatch(r"[0-9a-fA-F]{64}", marker_hash) and marker_hash.lower() != wait_hash.lower():
-                print("BLOCKED: host reload hash mismatch with /wait candidate hash", file=sys.stderr)
-                return 1
+        if not isinstance(wait_hash, str) or not HEX64_RE.fullmatch(wait_hash):
+            print("BLOCKED: /wait missing valid 64-hex candidate_effective_policy_hash", file=sys.stderr)
+            return 1
+        with open(verified_marker, "r", encoding="utf-8") as fh:
+            marker_hash = fh.read(128).strip()
+        if not HEX64_RE.fullmatch(marker_hash):
+            print("BLOCKED: host reload verification marker missing valid 64-hex policy hash", file=sys.stderr)
+            return 1
+        if marker_hash.lower() != wait_hash.lower():
+            print("BLOCKED: host reload hash mismatch with /wait candidate hash", file=sys.stderr)
+            return 1
 
         # Step 10: Single retry GET on OSV in the same sandbox
         rc1, code1, body1 = run_curl_osv(advisory_id, deadline)
+        retry_200_epoch_ms = int(time.time() * 1000)
         if rc1 != 0 or code1 != 200:
             print(f"UPSTREAM_FAILED: OSV lookup returned rc={rc1} http={code1}", file=sys.stderr)
             return 3
@@ -333,12 +346,24 @@ def main() -> int:
             return 3
 
         cve_aliases = [a for a in aliases if isinstance(a, str) and CVE_RE.match(a)]
-        if not cve_aliases:
-            print("UPSTREAM_FAILED: no CVE alias found in OSV record", file=sys.stderr)
+        if EXPECTED_CVE not in cve_aliases:
+            print("UPSTREAM_FAILED: expected CVE alias missing from OSV record", file=sys.stderr)
             return 3
 
+        write_json_atomic(
+            sync_dir,
+            "lookup-result.json",
+            {
+                "advisoryId": EXPECTED_ADVISORY_ID,
+                "cveAlias": EXPECTED_CVE,
+                "httpStatus": 200,
+                "initialDeniedEpochMs": initial_denied_epoch_ms,
+                "retry200EpochMs": retry_200_epoch_ms,
+            },
+        )
+
         # Emit only the minimal GHSA -> CVE line (never dump raw OSV body)
-        print(f"{EXPECTED_ADVISORY_ID} -> {cve_aliases[0]}")
+        print(f"{EXPECTED_ADVISORY_ID} -> {EXPECTED_CVE}")
         return 0
 
     except DeadlineExceeded as err:

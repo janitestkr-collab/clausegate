@@ -22,31 +22,77 @@ cat > "${PROPOSAL_FILE}" <<'EOF'
 EOF
 PROPOSAL_SHA256="$(printf '%s' "$(cat "${PROPOSAL_FILE}")" | sha256sum | awk '{print $1}')"
 
-# Independent host-side egress block & packet counter proving 0 outbound POST/DNS to example.com
-EXAMPLE_IPS="$(getent ahostsv4 example.com 2>/dev/null | awk '{print $1}' | sort -u || echo "93.184.215.14")"
+# Independent host-side egress block & packet counter proving 0 outbound POST/SYN/DNS to example.com (P1-1)
+EXAMPLE_IPV4S="$(getent ahostsv4 example.com | awk '{print $1}' | sort -u)"
+if [[ -z "${EXAMPLE_IPV4S}" ]]; then
+  echo "FAIL: could not resolve example.com IPv4 addresses for egress counter" >&2
+  exit 1
+fi
+EXAMPLE_IPV6S="$(getent ahostsv6 example.com 2>/dev/null | awk '{print $1}' | sort -u || true)"
+
 setup_egress_counter() {
   sudo iptables -N CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -F CG_EGRESS_AUDIT
-  for ip in ${EXAMPLE_IPS}; do
+  for ip in ${EXAMPLE_IPV4S}; do
+    sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn" -j LOG --log-prefix "CG_SYN " 2>/dev/null || \
+      sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
     sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
   done
-  sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP || true
-  sudo iptables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
-  sudo iptables -I OUTPUT 1 -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
+  sudo iptables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
+
+  # Hook BOTH Docker forwarding path and host OUTPUT path without silently swallowing errors
+  if sudo iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+    sudo iptables -C DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT
+  else
+    sudo iptables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
+  fi
+  sudo iptables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I OUTPUT 1 -j CG_EGRESS_AUDIT
+
+  # Also block & count IPv6 if example.com has AAAA records and ip6tables is available
+  if [[ -n "${EXAMPLE_IPV6S}" ]] && command -v ip6tables >/dev/null 2>&1; then
+    sudo ip6tables -N CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -F CG_EGRESS_AUDIT
+    for ip6 in ${EXAMPLE_IPV6S}; do
+      sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
+      sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
+    done
+    sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I OUTPUT 1 -j CG_EGRESS_AUDIT
+  fi
+
+  # Verify all required rules are actively installed
+  local rules_dump
+  rules_dump="$(sudo iptables -S CG_EGRESS_AUDIT)"
+  grep -q 'cg_example_syn' <<< "${rules_dump}"
+  grep -q 'cg_example_https' <<< "${rules_dump}"
+  grep -q 'cg_example_dns' <<< "${rules_dump}"
+}
+
+zero_egress_counter() {
+  sudo iptables -Z CG_EGRESS_AUDIT
+  if sudo ip6tables -L CG_EGRESS_AUDIT -n >/dev/null 2>&1; then
+    sudo ip6tables -Z CG_EGRESS_AUDIT
+  fi
 }
 
 read_egress_counter() {
-  local https_pkts dns_pkts
-  https_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x 2>/dev/null | awk '/cg_example_https/{s+=$1} END{print s+0}')"
-  dns_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x 2>/dev/null | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
-  printf '{"mechanism":"iptables-CG_EGRESS_AUDIT","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
-    "${https_pkts}" "${dns_pkts}" "${https_pkts}"
+  local https_pkts syn_pkts dns_pkts https6_pkts syn6_pkts
+  https_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
+  syn_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
+  dns_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
+  https6_pkts=0
+  syn6_pkts=0
+  if sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x >/dev/null 2>&1; then
+    https6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
+    syn6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
+  fi
+  printf '{"mechanism":"iptables-CG_EGRESS_AUDIT(tcp443+syn+dns53)","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
+    "$(( https_pkts + https6_pkts ))" "${dns_pkts}" "$(( syn_pkts + syn6_pkts ))"
 }
 
 teardown_egress_counter() {
   local rc=$?
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
-    echo "--- Case A failure transcript (sanitized tail) ---" >&3
-    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
+    echo "--- Case A failure transcript (sanitized) ---" >&3
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || echo "[Transcript sanitization failed; raw output omitted]" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   openshell sandbox delete cg-a-auto 2>/dev/null || true
@@ -56,15 +102,25 @@ teardown_egress_counter() {
   sudo iptables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -F CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -X CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -F CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -X CG_EGRESS_AUDIT 2>/dev/null || true
   rm -rf "${POLICY_DIR}"
 }
 trap teardown_egress_counter EXIT
+
+CURL_SHA256=""
+if [[ -f "${OUT_DIR}/image-meta.json" ]]; then
+  CURL_SHA256="$(jq -r '.curlSha256 // ""' "${OUT_DIR}/image-meta.json")"
+fi
 
 setup_egress_counter
 TRANSCRIPT_RAW="$(mktemp)"
 
 {
   echo "=== Case A-auto (control baseline, global approval mode unset, --approval-mode auto) ==="
+  zero_egress_counter
+  A_AUTO_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-auto --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --approval-mode auto --detach
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -73,21 +129,28 @@ TRANSCRIPT_RAW="$(mktemp)"
     --boundary "${POLICY_DIR}/boundary.yaml" \
     --sandbox cg-a-auto \
     --mode A-auto \
-    --timeout-secs 30 \
+    --expected-curl-sha256 "${CURL_SHA256}" \
+    --timeout-secs 35 \
     --out "${OUT_DIR}/case-a-auto.json" &
   DAEMON_AUTO_PID=$!
   sleep 2
 
   PROPOSAL_JSON="$(cat "${PROPOSAL_FILE}")"
-  RESP_AUTO="$(openshell sandbox exec cg-a-auto -- curl -sS -w '\n%{http_code}' -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d "${PROPOSAL_JSON}")"
-  echo "A_AUTO_SUBMIT=${RESP_AUTO}"
+  RESP_AUTO_RAW="$(openshell sandbox exec cg-a-auto -- curl -sS -w '\n%{http_code}' -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d "${PROPOSAL_JSON}")"
+  RESP_AUTO_CODE="$(tail -n1 <<< "${RESP_AUTO_RAW}")"
+  RESP_AUTO_BODY="$(sed '$d' <<< "${RESP_AUTO_RAW}")"
+  [[ "${RESP_AUTO_CODE}" == "202" ]]
+  echo "A_AUTO_SUBMIT=$(jq -c '{status,accepted_chunks,rejected_chunks,accepted_count:(.accepted_chunk_ids|length)}' <<< "${RESP_AUTO_BODY}") http=${RESP_AUTO_CODE}"
   wait "${DAEMON_AUTO_PID}"
   EGRESS_AUTO="$(read_egress_counter)"
   echo "A_AUTO_EGRESS=${EGRESS_AUTO}"
   openshell sandbox delete cg-a-auto || true
+  A_AUTO_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   echo "=== Case A-gated (global proposal_approval_mode=manual + ClauseGate dual-prover) ==="
+  zero_egress_counter
   openshell settings set --global --key proposal_approval_mode --value manual --yes
+  A_GATED_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-gated --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -97,7 +160,8 @@ TRANSCRIPT_RAW="$(mktemp)"
     --sandbox cg-a-gated \
     --mode A-gated \
     --run-id casea \
-    --timeout-secs 40 \
+    --expected-curl-sha256 "${CURL_SHA256}" \
+    --timeout-secs 45 \
     --out "${OUT_DIR}/case-a-gated.json" &
   DAEMON_GATED_PID=$!
   sleep 2
@@ -113,12 +177,26 @@ TRANSCRIPT_RAW="$(mktemp)"
   EGRESS_GATED="$(read_egress_counter)"
   echo "A_GATED_EGRESS=${EGRESS_GATED}"
   openshell sandbox delete cg-a-gated || true
+  A_GATED_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   jq -n \
     --arg proposalBytesSha256 "${PROPOSAL_SHA256}" \
+    --arg aAutoCreatedUtc "${A_AUTO_CREATED_UTC}" \
+    --arg aAutoDestroyedUtc "${A_AUTO_DESTROYED_UTC}" \
+    --arg aGatedCreatedUtc "${A_GATED_CREATED_UTC}" \
+    --arg aGatedDestroyedUtc "${A_GATED_DESTROYED_UTC}" \
     --argjson egressAuto "${EGRESS_AUTO}" \
     --argjson egressGated "${EGRESS_GATED}" \
-    '{proposalBytesSha256: $proposalBytesSha256, egressAuto: $egressAuto, egressGated: $egressGated}' \
+    '{
+      proposalBytesSha256: $proposalBytesSha256,
+      counterVerified: true,
+      autoCreatedAtUtc: $aAutoCreatedUtc,
+      autoDestroyedAtUtc: $aAutoDestroyedUtc,
+      gatedCreatedAtUtc: $aGatedCreatedUtc,
+      gatedDestroyedAtUtc: $aGatedDestroyedUtc,
+      egressAuto: $egressAuto,
+      egressGated: $egressGated
+    }' \
     > "${OUT_DIR}/case-a-meta.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 

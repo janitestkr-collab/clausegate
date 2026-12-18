@@ -60,6 +60,7 @@ const SECRET_AND_PII_PATTERNS: SecretPattern[] = [
   { name: 'cg_demo_token_value', regex: /\bCG_DEMO_TOKEN\s*=\s*\S+/ },
   { name: 'windows_drive_path', regex: /(?:^|[\s"'(=`])[A-Za-z]:\\/ },
   { name: 'unix_home_username', regex: /\/(?:home|Users)\/[A-Za-z0-9._-]+\// },
+  { name: 'runner_temp_path', regex: /\/(?:var\/tmp|tmp)\/cg-[A-Za-z0-9._-]+/ },
   { name: 'email_address', regex: /\b[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com\b)(?!example\.(?:com|org|net|invalid)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
   { name: 'stack_trace', regex: /\n\s+at\s+(?:async\s+)?[^\n]+\([^)]+:\d+:\d+\)/ },
   { name: 'query_secret_param', regex: /[?&](?:token|key|secret|password|auth|signature|api_key)=[^&\s]+/i },
@@ -150,10 +151,14 @@ export function assertCleanForPublication(value: unknown): void {
   }
 }
 
+const RAW_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const PLUGIN_SANDBOX_NAME_RE = /\boc-[a-z0-9]{8,}\b/g;
+
 /**
  * Allowlist sanitizer for terminal transcripts or short diagnostic text before
- * saving to CI proof artifacts. Redacts known secret/PII/path patterns and
- * truncates to a bounded size.
+ * saving to CI proof artifacts. Redacts known secret/PII/path patterns,
+ * pseudonymizes raw UUIDs and OpenClaw plugin sandbox names, strips runner temp
+ * paths, and truncates to a bounded size.
  */
 export function sanitizeTranscriptText(input: string, maxChars = 32_768): string {
   let out = input.replace(/\r\n/g, '\n');
@@ -163,16 +168,70 @@ export function sanitizeTranscriptText(input: string, maxChars = 32_768): string
   out = out.replace(/(\bauthorization\s*:\s*(?:bearer|basic|token)\s+)\S+/gi, '$1[REDACTED]');
   out = out.replace(/(\b(?:set-)?cookie\s*:\s*)[^\n]+/gi, '$1[REDACTED]');
   out = out.replace(/\bCG_DEMO_TOKEN\s*=\s*\S+/g, 'CG_DEMO_TOKEN=[REDACTED]');
+  out = out.replace(/\bopenshell[_-](?:placeholder|cred|secret)[A-Za-z0-9_-]{6,}\b/gi, '[REDACTED_PLACEHOLDER]');
   out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[REDACTED_TOKEN]');
   out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED_TOKEN]');
   out = out.replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_KEY]');
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]');
-  out = out.replace(/\/(?:home|Users)\/[A-Za-z0-9._-]+\//g, '/home/runner/');
+  out = out.replace(/\/var\/tmp\/[^\s"'`,)…]+/g, '[REDACTED_TEMP_PATH]');
+  out = out.replace(/\/tmp\/[^\s"'`,)…]+/g, '[REDACTED_TEMP_PATH]');
+  out = out.replace(/\/opt\/hostedtoolcache\/[^\s"'`,)…]+/g, '[REDACTED_TOOLCACHE_PATH]');
+  out = out.replace(/\/(?:home|Users)\/[A-Za-z0-9._-]+\/[^\s"'`,)…]*|\/(?:home|Users)\/[A-Za-z0-9._-]+\//g, '[REDACTED_HOME_PATH]');
   out = out.replace(/[A-Za-z]:\\[^\s"'`]+/g, '[REDACTED_LOCAL_PATH]');
+
+  const uuidMap = new Map<string, string>();
+  out = out.replace(RAW_UUID_RE, (raw) => {
+    const key = raw.toLowerCase();
+    let ref = uuidMap.get(key);
+    if (!ref) {
+      ref = `id-${String(uuidMap.size + 1).padStart(2, '0')}`;
+      uuidMap.set(key, ref);
+    }
+    return ref;
+  });
+
+  const sbMap = new Map<string, string>();
+  out = out.replace(PLUGIN_SANDBOX_NAME_RE, (raw) => {
+    let ref = sbMap.get(raw);
+    if (!ref) {
+      ref = `sb-plugin-${String(sbMap.size + 1).padStart(2, '0')}`;
+      sbMap.set(raw, ref);
+    }
+    return ref;
+  });
+
   if (out.length > maxChars) {
     out = `${out.slice(0, maxChars)}\n[TRUNCATED]\n`;
   }
   return out;
+}
+
+/**
+ * Strict fail-closed transcript sanitizer for CI publication (P1-5).
+ * Sanitizes input and verifies zero residual secrets, PII, raw UUIDs, runner temp paths,
+ * or raw plugin sandbox names remain; throws SanitizationBlockedError otherwise.
+ */
+export function sanitizeTranscriptStrict(input: string, maxChars = 32_768): string {
+  const sanitized = sanitizeTranscriptText(input, maxChars);
+  const findings = scanForSensitiveContent(sanitized, '$.transcript');
+  if (RAW_UUID_RE.test(sanitized)) {
+    findings.push('$.transcript: residual raw UUID detected');
+  }
+  RAW_UUID_RE.lastIndex = 0;
+  if (PLUGIN_SANDBOX_NAME_RE.test(sanitized)) {
+    findings.push('$.transcript: residual raw plugin sandbox name detected');
+  }
+  PLUGIN_SANDBOX_NAME_RE.lastIndex = 0;
+  if (/\/var\/tmp\/|\/tmp\/cg-/.test(sanitized)) {
+    findings.push('$.transcript: residual temp path detected');
+  }
+  if (findings.length > 0) {
+    throw new SanitizationBlockedError(
+      `Transcript sanitization failed: ${findings.length} residual finding(s)`,
+      findings,
+    );
+  }
+  return sanitized;
 }
 
 /**

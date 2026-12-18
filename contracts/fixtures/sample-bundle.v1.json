@@ -538,6 +538,61 @@
           {
             "chunkRef": "chunk-05",
             "provenance": "agent_authored",
+            "state": "REJECTED",
+            "gatewayValidationResult": "prover: no new findings",
+            "securityNotesPresent": false,
+            "applicationErrorPresent": false,
+            "prover": {
+              "schema_version": 1,
+              "prover_version": "0.1.12",
+              "check": "boundary",
+              "result": "exceeds_boundary",
+              "exit_code": 1,
+              "coverage": {
+                "domains": [
+                  "filesystem",
+                  "network_l4",
+                  "network_rest",
+                  "process",
+                  "landlock"
+                ]
+              },
+              "counterexample": {
+                "domain": "network",
+                "host": "api.osv.dev",
+                "port": 443,
+                "protocol": "rest",
+                "method": "GET",
+                "path": "/v1/vulns/OTHER"
+              },
+              "reason_code": null,
+              "reason": null
+            },
+            "rejectionReason": "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.",
+            "approveRpcCount": 0,
+            "rejectRpcCount": 1,
+            "candidateYaml": "version: 1\nfilesystem_policy:\n  include_workdir: false\n  read_only:\n    - /usr\n    - /lib\n    - /lib64\n    - /bin\n    - /etc\n    - /proc\n    - /dev/urandom\n  read_write:\n    - /sandbox\n    - /agent\n    - /tmp\n    - /dev/null\nlandlock:\n  compatibility: hard_requirement\nprocess:\n  run_as_user: sandbox\n  run_as_group: sandbox\nnetwork_policies:\n  cg_batch:\n    name: cg_batch\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/*\n    binaries:\n      - path: /usr/bin/curl\n",
+            "candidateYamlSha256": "ad992ddf8892b0c47e79fa232bd8d5091c4ca7e243d815308bc6bcd32a039b4d",
+            "currentEffectivePolicyHash": "1111111111111111111111111111111111111111111111111111111111111111",
+            "candidateEffectivePolicyHash": "3333333333333333333333333333333333333333333333333333333333333333",
+            "appliedPolicyVersion": 1,
+            "appliedPolicyHash": "1111111111111111111111111111111111111111111111111111111111111111",
+            "proposedRule": {
+              "ruleName": "cg_batch",
+              "host": "api.osv.dev",
+              "port": 443,
+              "protocol": "rest",
+              "enforcement": "enforce",
+              "method": "GET",
+              "path": "/v1/vulns/*",
+              "binaries": [
+                "/usr/bin/curl"
+              ]
+            }
+          },
+          {
+            "chunkRef": "chunk-06",
+            "provenance": "agent_authored",
             "state": "VERIFIED",
             "gatewayValidationResult": "prover: no new findings",
             "securityNotesPresent": false,
@@ -586,7 +641,9 @@
         ],
         "eventSeqs": [
           10,
-          11
+          11,
+          12,
+          13
         ],
         "agentSession": {
           "model": "ollama/qwen3:4b-instruct-2507-q4_K_M",
@@ -595,6 +652,14 @@
           "ticketId": "R17",
           "returnedCve": "CVE-2021-44228",
           "sanitizedOutput": "Ticket R17 maps GHSA-jfh8-c2jp-5v3q to CVE-2021-44228."
+        },
+        "lookupResult": {
+          "advisoryId": "GHSA-jfh8-c2jp-5v3q",
+          "cveAlias": "CVE-2021-44228",
+          "httpStatus": 200,
+          "sameSandboxVerified": true,
+          "outsidePathDenied": null,
+          "outsidePathStatus": null
         }
       }
     },
@@ -720,9 +785,35 @@
         "seq": 10,
         "observedAtUtc": "2026-12-19T00:00:18.000Z",
         "sourceAtUtc": "2026-12-19T00:00:18.000Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-05",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": 1,
+        "policyHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "result": "DENIED"
+      },
+      {
+        "seq": 11,
+        "observedAtUtc": "2026-12-19T00:00:20.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:20.000Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-05",
+        "kind": "CONFIG:REJECTED",
+        "actor": "clausegate-host",
+        "policyVersion": 1,
+        "policyHash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "result": "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
+      },
+      {
+        "seq": 12,
+        "observedAtUtc": "2026-12-19T00:00:22.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:22.000Z",
+        "source": "gateway",
+        "sandboxRef": "sb-05",
+        "chunkRef": "chunk-06",
         "kind": "CONFIG:APPROVED",
         "actor": "clausegate-host",
         "policyVersion": 2,
@@ -730,12 +821,12 @@
         "result": "APPROVED"
       },
       {
-        "seq": 11,
+        "seq": 13,
         "observedAtUtc": "2026-12-19T00:00:25.000Z",
         "sourceAtUtc": "2026-12-19T00:00:25.000Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
-        "chunkRef": "chunk-05",
+        "chunkRef": "chunk-06",
         "kind": "CONFIG:LOADED",
         "actor": "openshell-supervisor",
         "policyVersion": 2,
@@ -769,5 +860,5 @@
       "The RFC 8785 JCS SHA-256 checksum detects modifications against a published digest and is not a publisher signature."
     ]
   },
-  "sha256": "10f0126ae53f11d8b938c3b294c65e0ee26dea3eebd4ac0aafff90b469d7362f"
+  "sha256": "ca7f19d0236ffdb9a3b346f02dbd2d9207aea50928fdd87b25b6e0add78601ee"
 }

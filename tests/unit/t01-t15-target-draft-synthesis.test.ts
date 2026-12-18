@@ -11,6 +11,7 @@ import {
   BOUNDARY_FILE_PATH,
   MockGatewayAdapter,
   MockProverRunner,
+  ingestConfiguredRbi,
   makeBasePolicy,
   makeChunk,
   makeProverReport,
@@ -30,6 +31,7 @@ function makeEngine(
   pseudonymizer: Pseudonymizer,
   extra: Partial<ConstructorParameters<typeof ClauseGateEngine>[0]> = {},
 ) {
+  ingestConfiguredRbi(logs, gw.sandboxes[0]?.id ?? 'sb-uuid-001');
   return new ClauseGateEngine({
     gateway: gw,
     prover,

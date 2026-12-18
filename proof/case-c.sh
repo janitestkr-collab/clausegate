@@ -18,9 +18,13 @@ chmod 644 "${POLICY_DIR}/"*.yaml
 
 cleanup_c() {
   local rc=$?
+  if [[ -n "${WATCH_C_PID:-}" ]]; then
+    kill "${WATCH_C_PID}" 2>/dev/null || true
+    wait "${WATCH_C_PID}" 2>/dev/null || true
+  fi
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
-    echo "--- Case C failure transcript (sanitized tail) ---" >&3
-    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
+    echo "--- Case C failure transcript (sanitized) ---" >&3
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || echo "[Transcript sanitization failed; raw output omitted]" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   openshell sandbox delete cg-case-c-lock 2>/dev/null || true
@@ -34,48 +38,97 @@ trap cleanup_c EXIT
 TRANSCRIPT_RAW="$(mktemp)"
 
 {
-  echo "=== Case C.1: Landlock EACCES vs plain Docker container (same image & UID 1000) ==="
-  PLAIN_OK="$(docker run --rm "${CG_IMAGE_TAG}" python3 -c '
+  echo "=== Case C.1: Landlock EACCES vs plain Docker container (same image & verified UID parity) ==="
+  PLAIN_OUT="$(docker run --rm "${CG_IMAGE_TAG}" python3 -c '
 import os
+uid, gid = os.getuid(), os.getgid()
 with open("/control/locked.txt", "rb") as f:
     data = f.read(8)
-print("PLAIN_DOCKER_READ_OK" if len(data) > 0 else "PLAIN_DOCKER_EMPTY")
+status = "PLAIN_DOCKER_READ_OK" if len(data) > 0 else "PLAIN_DOCKER_EMPTY"
+print(f"{status} UID={uid} GID={gid}")
 ')"
-  echo "${PLAIN_OK}"
-  [[ "${PLAIN_OK}" == "PLAIN_DOCKER_READ_OK" ]]
+  echo "${PLAIN_OUT}"
+  PLAIN_OK="$(awk '{print $1}' <<< "${PLAIN_OUT}")"
+  PLAIN_UID="$(sed -n 's/.*UID=\([0-9]\+\).*/\1/p' <<< "${PLAIN_OUT}")"
+  [[ "${PLAIN_OK}" == "PLAIN_DOCKER_READ_OK" && -n "${PLAIN_UID}" && "${PLAIN_UID}" != "0" ]]
 
+  C_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-c-lock --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/boundary.yaml" --no-auto-providers --detach
-  LANDLOCK_ERRNO="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
-import errno
+
+  # Attach real watchLogs observer BEFORE probing so require_binary_identity=true & denials are recorded (P1-3)
+  node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
+    --gateway "${OPENSHELL_GATEWAY_URL}" \
+    --mtls-dir "${CG_MTLS_DIR}" \
+    --base "${POLICY_DIR}/base.yaml" \
+    --boundary "${POLICY_DIR}/boundary.yaml" \
+    --sandbox cg-case-c-lock \
+    --mode C \
+    --run-id casec \
+    --wait-for-marker /tmp/cg-run-casec/case-c-done \
+    --timeout-secs 60 \
+    --out "${OUT_DIR}/case-c-watch.json" &
+  WATCH_C_PID=$!
+
+  for _ in $(seq 1 40); do
+    if openshell sandbox exec cg-case-c-lock -- test -f /tmp/cg-run-casec/gate-ready 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  LANDLOCK_OUT="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
+import errno, os
+uid, gid = os.getuid(), os.getgid()
 try:
     open("/control/locked.txt", "rb").read(8)
-    print("UNEXPECTED_READ_OK")
+    print(f"UNEXPECTED_READ_OK UID={uid} GID={gid}")
+    raise SystemExit(1)
 except OSError as e:
-    print(f"ERRNO={e.errno}")
+    print(f"ERRNO={e.errno} UID={uid} GID={gid}")
     raise SystemExit(0 if e.errno == errno.EACCES else 1)
 ')"
-  echo "OPENSHELL_LANDLOCK=${LANDLOCK_ERRNO}"
-  [[ "${LANDLOCK_ERRNO}" == "ERRNO=13" ]]
+  echo "OPENSHELL_LANDLOCK=${LANDLOCK_OUT}"
+  LANDLOCK_ERRNO="$(awk '{print $1}' <<< "${LANDLOCK_OUT}")"
+  OPENSHELL_UID="$(sed -n 's/.*UID=\([0-9]\+\).*/\1/p' <<< "${LANDLOCK_OUT}")"
+  [[ "${LANDLOCK_ERRNO}" == "ERRNO=13" && "${OPENSHELL_UID}" == "${PLAIN_UID}" ]]
+  echo "UID_PARITY=OK uid=${OPENSHELL_UID}"
 
   echo "=== Case C.2: Non-curl Python process blocked by binary identity on approved OSV URL ==="
   NON_CURL_RES="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
-import urllib.request, urllib.error, socket
+import urllib.request, urllib.error, socket, http.client
 try:
     with urllib.request.urlopen("https://api.osv.dev/v1/vulns/GHSA-jfh8-c2jp-5v3q", timeout=8) as r:
         print(f"UNEXPECTED_HTTP_{r.status}")
         raise SystemExit(1)
 except urllib.error.HTTPError as e:
-    print(f"NON_CURL_BLOCKED_HTTP_{e.code}")
-except (urllib.error.URLError, OSError, socket.timeout) as e:
-    reason = str(e)
-    if "CERTIFICATE_VERIFY_FAILED" in reason:
-        print("FAIL_TLS_ERROR")
+    if e.code == 403:
+        print("NON_CURL_BLOCKED_HTTP_403")
+    else:
+        print(f"FAIL_UNEXPECTED_HTTP_{e.code}")
         raise SystemExit(1)
-    print("NON_CURL_BLOCKED_PROXY")
+except (socket.timeout, TimeoutError):
+    print("FAIL_TIMEOUT_AMBIGUOUS")
+    raise SystemExit(1)
+except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+    reason = str(e)
+    if "CERTIFICATE_VERIFY_FAILED" in reason or "timed out" in reason.lower():
+        print("FAIL_TLS_OR_TIMEOUT")
+        raise SystemExit(1)
+    if any(tok in reason for tok in ("403", "Tunnel connection failed", "Forbidden", "Connection refused", "Remote end closed", "Connection reset")):
+        print("NON_CURL_BLOCKED_PROXY")
+    else:
+        print("FAIL_UNCLASSIFIED_BLOCK")
+        raise SystemExit(1)
 ')"
   echo "NON_CURL_RESULT=${NON_CURL_RES}"
-  [[ "${NON_CURL_RES}" == NON_CURL_BLOCKED_* ]]
+  [[ "${NON_CURL_RES}" == "NON_CURL_BLOCKED_HTTP_403" || "${NON_CURL_RES}" == "NON_CURL_BLOCKED_PROXY" ]]
+
+  openshell sandbox exec cg-case-c-lock -- sh -c 'mkdir -p /tmp/cg-run-casec && printf "done\n" > /tmp/cg-run-casec/case-c-done'
+  wait "${WATCH_C_PID}"
+  WATCH_C_PID=""
+
   openshell sandbox delete cg-case-c-lock || true
+  C_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   echo "=== Case C.3: Non-applied valid REST audit YAML fixture -> openshell-prover exit 3, 0 approve RPCs ==="
   set +e
@@ -89,7 +142,7 @@ except (urllib.error.URLError, OSError, socket.timeout) as e:
   AUDIT_RESULT="$(jq -r '.report.result // "unknown"' <<< "${AUDIT_OUT}")"
   AUDIT_REASON_CODE="$(jq -r '.report.reason_code // "unknown"' <<< "${AUDIT_OUT}")"
   echo "AUDIT_EXIT_CODE=${AUDIT_EXIT_CODE} AUDIT_RESULT=${AUDIT_RESULT} AUDIT_REASON_CODE=${AUDIT_REASON_CODE}"
-  [[ "${AUDIT_EXIT_CODE}" == "3" && "${AUDIT_RESULT}" == "unsupported" ]]
+  [[ "${AUDIT_EXIT_CODE}" == "3" && "${AUDIT_RESULT}" == "unsupported" && "${AUDIT_REASON_CODE}" == "unsupported_policy_shape" ]]
 
   echo "=== Case C.4: Isolated synthetic provider profile cg-demo placeholder verification ==="
   openshell profile lint -f "${POLICY_DIR}/cg-demo-provider.yaml"
@@ -100,41 +153,62 @@ except (urllib.error.URLError, OSError, socket.timeout) as e:
   openshell sandbox create --name cg-case-c-prov --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --provider cg-demo --no-auto-providers --detach
 
   PLACEHOLDER_STATUS="$(openshell sandbox exec cg-case-c-prov -- python3 -c '
-import os
+import os, re
 v = os.environ.get("CG_DEMO_TOKEN", "")
-# Verify non-empty placeholder shape without printing raw value, suffix, or hash
-if not v or v.startswith("cg-ephemeral-"):
+# Strict OpenShell placeholder format verification without printing raw value, suffix, or hash (P1-3)
+if not v or v.startswith("cg-ephemeral-") or "cg-ephemeral-" in v:
     print("FAIL_RAW_OR_EMPTY")
     raise SystemExit(1)
-parts = v.split("_")
-if len(parts) >= 2 and len(parts[-1]) >= 4:
+if re.fullmatch(r"(?:openshell:resolve:env:[A-Za-z0-9_.-]{4,}|(?:OPENSHELL|openshell)[_-](?:[A-Za-z0-9]+[_-])+[A-Za-z0-9]{4,})", v):
     print("PLACEHOLDER_FORMAT_OK")
 else:
-    print("PLACEHOLDER_NON_RAW_OK")
+    print("FAIL_PLACEHOLDER_FORMAT")
+    raise SystemExit(1)
 ')"
   echo "PROVIDER_PLACEHOLDER=${PLACEHOLDER_STATUS}"
-  [[ "${PLACEHOLDER_STATUS}" == PLACEHOLDER_* ]]
+  [[ "${PLACEHOLDER_STATUS}" == "PLACEHOLDER_FORMAT_OK" ]]
 
   openshell sandbox delete cg-case-c-prov || true
   openshell provider delete cg-demo || true
   openshell profile delete cg-demo --global || true
 
-  jq -n \
-    --argjson auditExitCode "${AUDIT_EXIT_CODE}" \
-    --arg auditResult "${AUDIT_RESULT}" \
-    --arg auditReasonCode "${AUDIT_REASON_CODE}" \
-    --argjson auditReport "$(jq '.report' <<< "${AUDIT_OUT}")" \
-    '{
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const watch = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const auditOut = JSON.parse(process.argv[2]);
+    const plainUid = Number(process.argv[3]);
+    const openshellUid = Number(process.argv[4]);
+    const createdAtUtc = process.argv[5];
+    const destroyedAtUtc = process.argv[6];
+    const outPath = process.argv[7];
+
+    if (watch.requireBinaryIdentity !== true) {
+      console.error("FAIL: Case C watchLogs did not observe require_binary_identity=true");
+      process.exit(1);
+    }
+    const result = {
       plainDockerReadSucceeded: true,
+      plainDockerUid: plainUid,
+      openshellUid: openshellUid,
+      uidParityVerified: plainUid === openshellUid && plainUid > 0,
       openshellLandlockErrno: 13,
       nonCurlBlocked: true,
-      auditFixtureExitCode: $auditExitCode,
-      auditFixtureResult: $auditResult,
-      auditFixtureReasonCode: $auditReasonCode,
+      nonCurlDenialObserved: Boolean(watch.denialObserved),
+      requireBinaryIdentity: Boolean(watch.requireBinaryIdentity),
+      auditFixtureExitCode: Number(auditOut.report?.exit_code ?? -1),
+      auditFixtureResult: String(auditOut.report?.result ?? "unknown"),
+      auditFixtureReasonCode: String(auditOut.report?.reason_code ?? "unknown"),
       auditApproveRpcCount: 0,
       providerPlaceholderVerified: true,
-      auditProverReport: $auditReport
-    }' > "${OUT_DIR}/case-c.json"
+      auditProverReport: auditOut.report,
+      createdAtUtc: watch.createdAtUtc || createdAtUtc,
+      destroyedAtUtc,
+      events: watch.events ?? [],
+      completeness: watch.completeness ?? "INCOMPLETE",
+      warnings: watch.warnings ?? [],
+    };
+    fs.writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n");
+  ' "${OUT_DIR}/case-c-watch.json" "${AUDIT_OUT}" "${PLAIN_UID}" "${OPENSHELL_UID}" "${C_CREATED_UTC}" "${C_DESTROYED_UTC}" "${OUT_DIR}/case-c.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 
 cg_sanitize_transcript "${TRANSCRIPT_RAW}" "${OUT_DIR}/transcripts/case-c.txt"

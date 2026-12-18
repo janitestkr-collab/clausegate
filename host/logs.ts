@@ -12,8 +12,14 @@ export interface ParsedOcsfRecord {
   sourceTag: string | null;
   proverDelta: string | null;
   requireBinaryIdentity: boolean | null;
+  verdict: 'DENIED' | 'ALLOWED' | null;
+  host: string | null;
+  path: string | null;
+  httpStatus: string | null;
   result: string;
 }
+
+const HEX64_RE = /^[0-9a-f]{64}$/i;
 
 const KNOWN_OCSF_KINDS = [
   'CONFIG:PROPOSED',
@@ -42,16 +48,31 @@ const ALLOWED_LOG_FIELD_KEYS = new Set([
   'require_binary_identity',
   'decision',
   'status',
+  'status_id',
+  'disposition',
+  'disposition_id',
+  'verdict',
   'action',
+  'action_id',
   'http_status',
+  'status_code',
   'method',
   'host',
   'path',
+  'binary',
+  'process',
 ]);
 
+const DENIED_VERDICT_RE = /^(?:denied|deny|blocked|block|rejected|reject|failure|failed)$/i;
+const ALLOWED_VERDICT_RE = /^(?:allowed|allow|permitted|permit|success|succeeded)$/i;
+
+function sanitizeToken(raw: string, maxLen = 64): string {
+  return raw.replace(/[\r\n\t]/g, ' ').trim().slice(0, maxLen);
+}
+
 /**
- * Extracts structured OCSF metadata strictly from allowlisted `fields` or verified
- * OpenShell OCSF shorthand prefixes (`CONFIG:APPROVED ... [key:val ...]`).
+ * Extracts structured OCSF metadata strictly from allowlisted `fields`, structured OCSF JSON,
+ * or verified OpenShell OCSF shorthand prefixes (`CONFIG:APPROVED ... [key:val ...]`).
  * Never guesses verdicts from arbitrary free text.
  */
 export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null {
@@ -79,6 +100,55 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
     }
   }
 
+  // Also parse explicit allowlisted key=value tokens on structured shorthand lines
+  const kvMeta: Record<string, string> = {};
+  const kvMatches = line.message.matchAll(/\b([a-z_]+)=([^\s,\]]+)/gi);
+  for (const m of kvMatches) {
+    const k = m[1].toLowerCase();
+    if (ALLOWED_LOG_FIELD_KEYS.has(k)) {
+      kvMeta[k] = m[2];
+    }
+  }
+
+  // Optional structured OCSF JSON line support (when ocsf_json_enabled=true emits JSON)
+  const ocsfJsonMeta: Record<string, string> = {};
+  const trimmedMsg = line.message.trim();
+  if (trimmedMsg.startsWith('{') && trimmedMsg.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmedMsg) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed.disposition === 'string') ocsfJsonMeta.disposition = parsed.disposition;
+        if (typeof parsed.disposition_id === 'number') ocsfJsonMeta.disposition_id = String(parsed.disposition_id);
+        if (typeof parsed.status === 'string') ocsfJsonMeta.status = parsed.status;
+        if (typeof parsed.status_id === 'number') ocsfJsonMeta.status_id = String(parsed.status_id);
+        if (typeof parsed.action === 'string') ocsfJsonMeta.action = parsed.action;
+        if (typeof parsed.action_id === 'number') ocsfJsonMeta.action_id = String(parsed.action_id);
+        if (typeof parsed.activity_name === 'string') ocsfJsonMeta.activity_name = parsed.activity_name;
+        if (typeof parsed.class_name === 'string') ocsfJsonMeta.class_name = parsed.class_name;
+        const httpReq = parsed.http_request as Record<string, unknown> | undefined;
+        if (httpReq && typeof httpReq === 'object') {
+          if (typeof httpReq.http_method === 'string') ocsfJsonMeta.method = httpReq.http_method;
+          const urlObj = httpReq.url as Record<string, unknown> | undefined;
+          if (urlObj && typeof urlObj.path === 'string') ocsfJsonMeta.path = urlObj.path;
+          if (urlObj && typeof urlObj.hostname === 'string') ocsfJsonMeta.host = urlObj.hostname;
+        }
+        const httpResp = parsed.http_response as Record<string, unknown> | undefined;
+        if (httpResp && typeof httpResp.code === 'number') {
+          ocsfJsonMeta.http_status = String(httpResp.code);
+        }
+        const dstEp = parsed.dst_endpoint as Record<string, unknown> | undefined;
+        if (dstEp && typeof dstEp.hostname === 'string' && !ocsfJsonMeta.host) {
+          ocsfJsonMeta.host = dstEp.hostname;
+        }
+      }
+    } catch {
+      // Not valid JSON; treat as shorthand text
+    }
+  }
+
+  const getMeta = (key: string): string | undefined =>
+    fields[key] ?? bracketMeta[key] ?? kvMeta[key] ?? ocsfJsonMeta[key];
+
   let eventKind = fields.event_kind || fields.ocsf_kind || '';
   if (!eventKind) {
     for (const known of KNOWN_OCSF_KINDS) {
@@ -91,47 +161,116 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
   }
 
   // Handle shorthand HTTP DENIED in sandbox logs (`HTTP ... DENIED` or `NET:OPEN ... DENIED`)
-  if (!eventKind && /\bHTTP\b.*\bDENIED\b/.test(line.message)) {
+  if (!eventKind && /\bHTTP\b.*\b(?:DENIED|BLOCKED)\b/.test(line.message)) {
     eventKind = 'HTTP:DENIED';
+  }
+  if (!eventKind && ocsfJsonMeta.class_name) {
+    if (/HTTP/i.test(ocsfJsonMeta.class_name)) {
+      const disp = ocsfJsonMeta.disposition || ocsfJsonMeta.status || ocsfJsonMeta.action || '';
+      if (DENIED_VERDICT_RE.test(disp) || ocsfJsonMeta.http_status === '403') {
+        eventKind = 'HTTP:DENIED';
+      }
+    } else if (/Network/i.test(ocsfJsonMeta.class_name)) {
+      const disp = ocsfJsonMeta.disposition || ocsfJsonMeta.status || ocsfJsonMeta.action || '';
+      eventKind = DENIED_VERDICT_RE.test(disp) ? 'NET:DENIED' : 'NET:OPEN';
+    }
   }
 
   if (!eventKind) {
     return null;
   }
 
-  let chunkId = fields.chunk_id || bracketMeta.chunk_id || null;
+  let chunkId = getMeta('chunk_id') ?? null;
   if (!chunkId) {
     const cm = line.message.match(/\bchunk(?:_id)?[=\s:]+([0-9a-f-]{8,36})\b/i);
     if (cm) chunkId = cm[1];
   }
 
-  const rawVer = fields.policy_version || fields.version || bracketMeta.version || '';
+  const rawVer = getMeta('policy_version') || getMeta('version') || '';
   const verMatch = rawVer.match(/^v?(\d+)$/);
   const policyVersion = verMatch ? Number(verMatch[1]) : null;
 
-  const rawHash = fields.policy_hash || fields.hash || bracketMeta.policy_hash || bracketMeta.hash || '';
-  const policyHash = /^[0-9a-f]{12,64}$/i.test(rawHash) ? rawHash.toLowerCase() : null;
+  // P0-3: Require exact 64-char hex SHA-256 policy hash (no prefix acceptance)
+  const rawHash = getMeta('policy_hash') || getMeta('hash') || '';
+  const policyHash = HEX64_RE.test(rawHash) ? rawHash.toLowerCase() : null;
 
-  const autoRaw = fields.auto ?? bracketMeta.auto;
+  const autoRaw = getMeta('auto');
   const auto = autoRaw === 'true' ? true : autoRaw === 'false' ? false : null;
 
-  const rbiRaw = fields.require_binary_identity ?? bracketMeta.require_binary_identity;
+  const rbiRaw = getMeta('require_binary_identity');
   const requireBinaryIdentity = rbiRaw === 'true' ? true : rbiRaw === 'false' ? false : null;
 
-  const sourceTag = fields.source ?? bracketMeta.source ?? null;
-  const proverDelta = fields.prover_delta ?? bracketMeta.prover_delta ?? null;
+  const sourceTag = getMeta('source') ?? null;
+  const proverDelta = getMeta('prover_delta') ?? null;
+  const host = getMeta('host') ? sanitizeToken(getMeta('host')!, 80) : null;
+  const reqPath = getMeta('path') ? sanitizeToken(getMeta('path')!, 80) : null;
+  const httpStatus = getMeta('http_status') || getMeta('status_code') || null;
+
+  // P1-2: Determine explicit denial vs allow verdict; never infer denial from bare NET:OPEN
+  let verdict: 'DENIED' | 'ALLOWED' | null = null;
+  if (eventKind === 'HTTP:DENIED' || eventKind === 'NET:DENIED') {
+    verdict = 'DENIED';
+  } else {
+    const verdictCandidates = [
+      getMeta('decision'),
+      getMeta('verdict'),
+      getMeta('disposition'),
+      getMeta('action'),
+      getMeta('status'),
+    ].filter((v): v is string => typeof v === 'string' && v.length > 0);
+    for (const cand of verdictCandidates) {
+      if (DENIED_VERDICT_RE.test(cand)) {
+        verdict = 'DENIED';
+        break;
+      }
+      if (ALLOWED_VERDICT_RE.test(cand)) {
+        verdict = 'ALLOWED';
+        break;
+      }
+    }
+    if (verdict === null) {
+      const dispId = getMeta('disposition_id');
+      const actId = getMeta('action_id');
+      const stId = getMeta('status_id');
+      if (dispId === '2' || dispId === '15' || actId === '2' || stId === '2') {
+        verdict = 'DENIED';
+      } else if (dispId === '1' || actId === '1' || stId === '1') {
+        verdict = 'ALLOWED';
+      }
+    }
+    if (verdict === null && httpStatus === '403') {
+      verdict = 'DENIED';
+    }
+    if (
+      verdict === null &&
+      eventKind === 'NET:OPEN' &&
+      /(?:^|[\s\[|])(?:DENIED|BLOCKED|REJECTED)(?:$|[\s\]|,:])/i.test(line.message) &&
+      !/\bnot\s+(?:denied|blocked|rejected)\b/i.test(line.message)
+    ) {
+      verdict = 'DENIED';
+    } else if (
+      verdict === null &&
+      eventKind === 'NET:OPEN' &&
+      /(?:^|[\s\[|])(?:ALLOWED|PERMITTED)(?:$|[\s\]|,:])/i.test(line.message)
+    ) {
+      verdict = 'ALLOWED';
+    }
+  }
 
   const actor =
-    fields.actor ||
-    bracketMeta.actor ||
+    getMeta('actor') ||
     (auto === true ? 'openshell-auto' : line.source === 'sandbox' ? 'openshell-supervisor' : 'openshell-gateway');
 
   const resultParts: string[] = [];
-  if (fields.decision) resultParts.push(`decision=${fields.decision}`);
-  if (fields.status) resultParts.push(`status=${fields.status}`);
+  if (verdict) resultParts.push(verdict);
+  if (fields.decision) resultParts.push(`decision=${sanitizeToken(fields.decision, 32)}`);
+  if (fields.status) resultParts.push(`status=${sanitizeToken(fields.status, 32)}`);
+  if (httpStatus && /^\d{3}$/.test(httpStatus)) resultParts.push(`http_status=${httpStatus}`);
+  if (host) resultParts.push(`host=${host}`);
+  if (reqPath) resultParts.push(`path=${reqPath}`);
   if (auto !== null) resultParts.push(`auto=${String(auto)}`);
-  if (sourceTag) resultParts.push(`source=${sourceTag}`);
-  if (proverDelta) resultParts.push(`prover_delta=${proverDelta}`);
+  if (sourceTag) resultParts.push(`source=${sanitizeToken(sourceTag, 32)}`);
+  if (proverDelta) resultParts.push(`prover_delta=${sanitizeToken(proverDelta, 32)}`);
   if (requireBinaryIdentity !== null) {
     resultParts.push(`require_binary_identity=${String(requireBinaryIdentity)}`);
   }
@@ -144,12 +283,16 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
     chunkId,
     policyVersion,
     policyHash,
-    actor,
+    actor: sanitizeToken(actor, 80),
     auto,
     sourceTag,
     proverDelta,
     requireBinaryIdentity,
-    result: resultParts.join(' '),
+    verdict,
+    host,
+    path: reqPath,
+    httpStatus,
+    result: resultParts.join(' ').slice(0, 200),
   };
 }
 
@@ -186,6 +329,8 @@ export class LogStreamCollector {
   readonly loadedHashesBySandbox = new Map<string, Set<string>>();
   readonly requireBinaryIdentityBySandbox = new Map<string, boolean>();
   readonly denialObservedBySandbox = new Map<string, boolean>();
+  readonly firstDenialTimestampMsBySandbox = new Map<string, number>();
+  readonly denialCountBySandbox = new Map<string, number>();
   readonly autoApprovedChunks = new Map<string, ParsedOcsfRecord>();
 
   constructor(pseudonymizer: Pseudonymizer) {
@@ -281,11 +426,18 @@ export class LogStreamCollector {
     }
     if (
       normalizedSource === 'sandbox' &&
-      (parsed.eventKind === 'NET:OPEN' ||
-        parsed.eventKind === 'HTTP:DENIED' ||
-        parsed.eventKind === 'NET:DENIED')
+      (parsed.eventKind === 'HTTP:DENIED' ||
+        parsed.eventKind === 'NET:DENIED' ||
+        (parsed.eventKind === 'NET:OPEN' && parsed.verdict === 'DENIED'))
     ) {
       this.denialObservedBySandbox.set(rawSandboxId, true);
+      this.denialCountBySandbox.set(
+        rawSandboxId,
+        (this.denialCountBySandbox.get(rawSandboxId) ?? 0) + 1,
+      );
+      if (line.timestampMs > 0 && !this.firstDenialTimestampMsBySandbox.has(rawSandboxId)) {
+        this.firstDenialTimestampMsBySandbox.set(rawSandboxId, line.timestampMs);
+      }
     }
 
     this.seq += 1;
@@ -334,11 +486,14 @@ export class LogStreamCollector {
   }
 
   hasSandboxLoadedHash(sandboxId: string, expectedHash: string): boolean {
+    if (!HEX64_RE.test(expectedHash)) {
+      return false;
+    }
     const set = this.loadedHashesBySandbox.get(sandboxId);
     if (!set) return false;
     const lower = expectedHash.toLowerCase();
     for (const h of set) {
-      if (h === lower || lower.startsWith(h) || h.startsWith(lower)) {
+      if (HEX64_RE.test(h) && h === lower) {
         return true;
       }
     }

@@ -20,6 +20,7 @@ import {
   BOUNDARY_FILE_PATH,
   MockGatewayAdapter,
   MockProverRunner,
+  ingestConfiguredRbi,
   makeChunk,
   makeProverReport,
 } from './test-helpers.js';
@@ -37,6 +38,7 @@ function makePinnedSetup(opts: {
   const p = new Pseudonymizer();
   const logs = new LogStreamCollector(p);
   const journal = new MemoryIntentJournal();
+  ingestConfiguredRbi(logs, 'sb-uuid-001');
   logs.ingest(
     {
       kind: 'log',
@@ -135,7 +137,7 @@ test('T34: missing required coverage domain holds (not within_boundary)', () => 
 });
 
 test('T35: input file mutation during prover execution discards result (pre/post SHA-256 mismatch)', async () => {
-  const runner = new OpenShellProverRunner('/nonexistent/openshell-prover', {
+  const runner = new OpenShellProverRunner(process.execPath, {
     execProver: async () => ({
       exitCode: 0,
       signal: null,

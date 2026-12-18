@@ -14,6 +14,26 @@ export const PROVER_EXPECTED_VERSION = '0.1.12';
 export const PROVER_TIMEOUT_MS = 15_000;
 export const PROVER_MAX_STDOUT_BYTES = 256 * 1024;
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const VALID_PROVER_RESULTS = new Set<ProverResultName>([
+  'within_boundary',
+  'exceeds_boundary',
+  'unsupported',
+  'inconclusive',
+  'error',
+]);
+const REQUIRED_PROVER_KEYS = [
+  'schema_version',
+  'prover_version',
+  'check',
+  'result',
+  'exit_code',
+  'coverage',
+  'counterexample',
+  'reason_code',
+  'reason',
+] as const;
+
 export type ProverEvaluation =
   | {
       status: 'WITHIN_BOUNDARY';
@@ -60,6 +80,7 @@ export interface ProverExecHooks {
 
 export interface ProverRunner {
   checkBoundary(candidateYaml: string, boundaryPath: string): Promise<ProverEvaluation>;
+  getBinarySha256?(): Promise<string | null>;
 }
 
 /**
@@ -151,6 +172,18 @@ export function parseAndValidateProverOutput(
   }
 
   const obj = parsed as Record<string, unknown>;
+  for (const key of REQUIRED_PROVER_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      return {
+        status: 'ABORTED',
+        report: null,
+        reason: `Prover JSON missing required field "${key}"`,
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+  }
   if (obj.schema_version !== 1) {
     return {
       status: 'ABORTED',
@@ -181,7 +214,11 @@ export function parseAndValidateProverOutput(
       proverBinarySha256,
     };
   }
-  if (typeof obj.exit_code !== 'number' || obj.exit_code !== execRes.exitCode) {
+  if (
+    typeof obj.exit_code !== 'number' ||
+    !Number.isInteger(obj.exit_code) ||
+    obj.exit_code !== execRes.exitCode
+  ) {
     return {
       status: 'ABORTED',
       report: null,
@@ -191,30 +228,88 @@ export function parseAndValidateProverOutput(
       proverBinarySha256,
     };
   }
+  if (typeof obj.result !== 'string' || !VALID_PROVER_RESULTS.has(obj.result as ProverResultName)) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Invalid prover result type/value: ${String(obj.result)}`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  let domains: string[] | null = null;
+  if (obj.coverage !== null) {
+    if (typeof obj.coverage !== 'object' || Array.isArray(obj.coverage)) {
+      return {
+        status: 'ABORTED',
+        report: null,
+        reason: 'Prover JSON coverage must be an object or null',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    const covObj = obj.coverage as Record<string, unknown>;
+    if (!Array.isArray(covObj.domains) || !covObj.domains.every((d) => typeof d === 'string')) {
+      return {
+        status: 'ABORTED',
+        report: null,
+        reason: 'Prover JSON coverage.domains must be an array of strings',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    domains = [...covObj.domains];
+  }
+
+  if (
+    obj.counterexample !== null &&
+    (typeof obj.counterexample !== 'object' || Array.isArray(obj.counterexample))
+  ) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover JSON counterexample must be an object or null',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (obj.reason_code !== null && typeof obj.reason_code !== 'string') {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover JSON reason_code must be a string or null',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (obj.reason !== null && typeof obj.reason !== 'string') {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover JSON reason must be a string or null',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
 
   const resultName = obj.result as ProverResultName;
-  const coverageObj =
-    obj.coverage && typeof obj.coverage === 'object' && !Array.isArray(obj.coverage)
-      ? (obj.coverage as { domains?: unknown })
-      : null;
-  const domains =
-    coverageObj && Array.isArray(coverageObj.domains)
-      ? coverageObj.domains.filter((d): d is string => typeof d === 'string')
-      : null;
-
   const report: ProverReport = {
     schema_version: 1,
-    prover_version: String(obj.prover_version),
+    prover_version: obj.prover_version,
     check: 'boundary',
     result: resultName,
     exit_code: obj.exit_code,
     coverage: domains ? { domains } : null,
-    counterexample:
-      obj.counterexample && typeof obj.counterexample === 'object' && !Array.isArray(obj.counterexample)
-        ? (obj.counterexample as ProverReport['counterexample'])
-        : null,
-    reason_code: typeof obj.reason_code === 'string' ? obj.reason_code : null,
-    reason: typeof obj.reason === 'string' ? obj.reason : null,
+    counterexample: obj.counterexample as ProverReport['counterexample'],
+    reason_code: obj.reason_code,
+    reason: obj.reason,
   };
 
   if (execRes.exitCode === 0) {
@@ -243,6 +338,16 @@ export function parseAndValidateProverOutput(
         status: 'INCONCLUSIVE',
         report,
         reason: `Incomplete prover domain coverage: [${(domains ?? []).join(', ')}]`,
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    if (proverBinarySha256 === null || !HEX64_RE.test(proverBinarySha256)) {
+      return {
+        status: 'ABORTED',
+        report,
+        reason: 'Missing or invalid 64-hex openshell-prover binary SHA-256 digest',
         candidateSha256,
         boundarySha256,
         proverBinarySha256,
@@ -389,6 +494,16 @@ export class OpenShellProverRunner implements ProverRunner {
     this.hooks = hooks;
   }
 
+  async getBinarySha256(): Promise<string | null> {
+    try {
+      const binBytes = await fs.readFile(this.proverPath);
+      const digest = sha256Hex(binBytes);
+      return HEX64_RE.test(digest) ? digest : null;
+    } catch {
+      return null;
+    }
+  }
+
   async checkBoundary(candidateYaml: string, boundaryPath: string): Promise<ProverEvaluation> {
     const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'clausegate-prover-'));
     try {
@@ -404,11 +519,16 @@ export class OpenShellProverRunner implements ProverRunner {
     let proverBinarySha: string | null = null;
 
     try {
-      try {
-        const binBytes = await fs.readFile(this.proverPath);
-        proverBinarySha = sha256Hex(binBytes);
-      } catch {
-        proverBinarySha = null;
+      proverBinarySha = await this.getBinarySha256();
+      if (!proverBinarySha || !HEX64_RE.test(proverBinarySha)) {
+        return {
+          status: 'ABORTED',
+          report: null,
+          reason: `Could not compute valid 64-hex SHA-256 for prover binary at ${this.proverPath}`,
+          candidateSha256: '',
+          boundarySha256: '',
+          proverBinarySha256: null,
+        };
       }
 
       const boundaryPreBytes = await fs.readFile(boundaryPath);
@@ -437,10 +557,11 @@ export class OpenShellProverRunner implements ProverRunner {
         await this.hooks.afterExecHook(candidatePath, boundaryPath);
       }
 
-      // Post-exec input byte integrity check (T35)
-      const [candidatePostBytes, boundaryPostBytes] = await Promise.all([
+      // Post-exec input & prover binary byte integrity check (T35 + P0-1)
+      const [candidatePostBytes, boundaryPostBytes, proverPostSha] = await Promise.all([
         fs.readFile(candidatePath),
         fs.readFile(boundaryPath),
+        this.getBinarySha256(),
       ]);
       const candidatePostSha = sha256Hex(candidatePostBytes);
       const boundaryPostSha = sha256Hex(boundaryPostBytes);
@@ -449,6 +570,16 @@ export class OpenShellProverRunner implements ProverRunner {
           status: 'ABORTED',
           report: null,
           reason: 'Input file bytes mutated during prover execution (pre/post SHA-256 mismatch)',
+          candidateSha256: candidatePreSha,
+          boundarySha256: boundaryPreSha,
+          proverBinarySha256: proverBinarySha,
+        };
+      }
+      if (proverPostSha !== proverBinarySha) {
+        return {
+          status: 'ABORTED',
+          report: null,
+          reason: 'Prover binary SHA-256 changed during execution',
           candidateSha256: candidatePreSha,
           boundarySha256: boundaryPreSha,
           proverBinarySha256: proverBinarySha,

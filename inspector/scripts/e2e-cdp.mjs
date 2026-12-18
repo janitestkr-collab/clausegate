@@ -548,26 +548,85 @@ async function run() {
     // Collapse evidence again
     await cdp.evalJs(`document.querySelector('[data-action="toggle-evidence"]').click()`);
 
-    // 3c. Replay the fix stepper (all 8 steps, Pause/Resume, Previous, Start over, Return to CI replay)
+    // 3c. Replay the fix stepper (all 8 steps, real 220ms shutter transitionrun P2-2, keyboard focus preservation P2-1, Case D P0-5)
     await cdp.evalJs(`document.querySelector('[data-action="replay-fix"]').click()`);
     await waitForSelector(cdp, '.replay-stage');
-    for (let step = 0; step < 7; step += 1) {
-      await cdp.evalJs(`(() => {
-        const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Next');
-        btn.click();
-      })()`);
-    }
-    const finalReplayText = await cdp.evalJs(
-      `document.querySelector('.replay-stage').innerText`,
+
+    // P2-2: Verify normal-mode shutter duration is 0.22s and attach transitionrun listener + record initial SVG element identity
+    const normalMotionSetup = await cdp.evalJs(`(() => {
+      const svg = document.querySelector('.airlock-svg-replay');
+      const leaf = svg?.querySelector('.cg-leaf');
+      window.__cgReplaySvgRef = svg;
+      window.__cgTransitionRuns = 0;
+      svg?.addEventListener('transitionrun', (ev) => {
+        if (ev.target && ev.target.classList && (ev.target.classList.contains('cg-leaf') || ev.target.classList.contains('cg-leaf-seam'))) {
+          window.__cgTransitionRuns += 1;
+        }
+      });
+      return {
+        leafDur: leaf ? getComputedStyle(leaf).transitionDuration : '',
+      };
+    })()`);
+    const leafDurs = normalMotionSetup.leafDur.split(',').map((s) => s.trim()).filter(Boolean);
+    assert.ok(
+      leafDurs.length > 0 && leafDurs.every((d) => d === '0.22s'),
+      `P2-2: normal-mode shutter transitionDuration must be 0.22s (220ms), got: ${normalMotionSetup.leafDur}`,
     );
-    assert.ok(finalReplayText.includes('HTTP 200'));
-    assert.ok(finalReplayText.includes('CVE-2021-44228'));
+
+    // P2-1: Focus Next button and trigger Enter via CDP Input.dispatchKeyEvent from step 1 -> step 2
+    await cdp.evalJs(`document.querySelector('[data-action="replay-next"]').focus()`);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await sleep(80);
+    const focusAfterStep2 = await cdp.evalJs(`(() => ({
+      tag: document.activeElement?.tagName || '',
+      action: document.activeElement?.getAttribute?.('data-action') || '',
+      summary: document.querySelector('[data-replay-summary]')?.textContent || '',
+      sameSvg: document.querySelector('.airlock-svg-replay') === window.__cgReplaySvgRef,
+    }))()`);
+    assert.equal(focusAfterStep2.tag, 'BUTTON', 'P2-1: focus must stay on BUTTON after Enter on Next (not BODY)');
+    assert.equal(focusAfterStep2.action, 'replay-next', 'P2-1: focus must stay on Next button at step 2');
+    assert.ok(focusAfterStep2.summary.includes('Step 2 of 8'), `Expected Step 2 of 8, got: ${focusAfterStep2.summary}`);
+    assert.equal(focusAfterStep2.sameSvg, true, 'P2-2: Replay SVG must be updated in-place');
+
+    // Step through remaining steps 2 -> 8 via keyboard Enter (allowing transitions to fire)
+    for (let step = 1; step < 7; step += 1) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await sleep(60);
+    }
+    await sleep(260);
+    const replayEndCheck = await cdp.evalJs(`(() => ({
+      text: document.querySelector('.replay-stage')?.innerText || '',
+      activeTag: document.activeElement?.tagName || '',
+      activeAction: document.activeElement?.getAttribute?.('data-action') || '',
+      transitionRuns: window.__cgTransitionRuns || 0,
+      sameSvg: document.querySelector('.airlock-svg-replay') === window.__cgReplaySvgRef,
+    }))()`);
+    assert.ok(replayEndCheck.text.includes('HTTP 200'));
+    assert.ok(replayEndCheck.text.includes('CVE-2021-44228'));
+    assert.equal(replayEndCheck.activeTag, 'BUTTON', 'P2-1: focus must shift to valid enabled BUTTON when Next disables at step 8');
+    assert.equal(replayEndCheck.activeAction, 'replay-prev', 'P2-1: focus should shift to Previous when Next disables at step 8');
+    assert.equal(replayEndCheck.sameSvg, true, 'P2-2: SVG node must remain mounted across all 8 replay steps');
+    assert.ok(replayEndCheck.transitionRuns >= 1, `P2-2: expected real shutter transitionrun >= 1 in normal mode, got ${replayEndCheck.transitionRuns}`);
+
+    // P0-5: Switch to Case D and verify Step 3 uses sb-05 and GET /v1/vulns/* (not Case B sb-03 or * *)
+    await cdp.evalJs(`document.querySelector('[data-action="replay-case-D"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.querySelector('[data-action="replay-step-2"]').click()`);
+    await sleep(40);
+    const caseDStep3 = await cdp.evalJs(`(() => ({
+      meta: document.querySelector('[data-replay-meta]')?.textContent || '',
+      svgText: document.querySelector('.airlock-svg-replay')?.textContent || '',
+    }))()`);
+    assert.ok(caseDStep3.meta.includes('sb-05'), `P0-5: Case D Step 3 must show sb-05, got: ${caseDStep3.meta}`);
+    assert.ok(caseDStep3.svgText.includes('GET /v1/vulns/*'), `P0-5: Case D Step 3 must show GET /v1/vulns/*, got: ${caseDStep3.svgText}`);
 
     // Previous, Start over, Return to CI replay
     await cdp.evalJs(`(() => {
-      [...document.querySelectorAll('button')].find(b => b.textContent === 'Previous').click();
-      [...document.querySelectorAll('button')].find(b => b.textContent === 'Start over').click();
-      [...document.querySelectorAll('button')].find(b => b.textContent === 'Return to CI replay').click();
+      document.querySelector('[data-action="replay-prev"]').click();
+      document.querySelector('[data-action="replay-start-over"]').click();
+      document.querySelector('[data-action="replay-return"]').click();
     })()`);
     await waitForSelector(cdp, '.hero-stage');
 

@@ -19,6 +19,33 @@ cg_free_bytes() {
   fi
 }
 
+cg_dev_id() {
+  local target="$1"
+  if [[ -d "$target" ]]; then
+    stat -c %d "$target" | tr -d '[:space:]'
+  else
+    stat -c %d / | tr -d '[:space:]'
+  fi
+}
+
+cg_now_utc_ms() {
+  date -u +%Y-%m-%dT%H:%M:%S.%3NZ
+}
+
+cg_write_job_provenance() {
+  local out_file="$1"
+  local job_name="$2"
+  mkdir -p "$(dirname "$out_file")"
+  jq -n \
+    --arg job "$job_name" \
+    --arg runId "${GITHUB_RUN_ID:-local-merge}" \
+    --arg attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+    --arg commit "${GITHUB_SHA:-0000000000000000000000000000000000000000}" \
+    --arg recordedAtUtc "$(cg_now_utc_ms)" \
+    '{job: $job, runId: $runId, attempt: $attempt, commit: ($commit | ascii_downcase), recordedAtUtc: $recordedAtUtc}' \
+    > "$out_file"
+}
+
 cg_disk_checkpoint() {
   local out_file="$1"
   local stage="$2"
@@ -36,17 +63,26 @@ cg_start_disk_monitor() {
   local log_file="$1"
   local pid_file="$2"
   mkdir -p "$(dirname "$log_file")"
-  local start_root
+  local start_root start_docker start_tmp dev_root dev_docker dev_tmp
   start_root="$(cg_free_bytes /)"
-  printf '%s\n' "$start_root" > "${log_file}.start"
+  start_docker="$(cg_free_bytes /var/lib/docker)"
+  start_tmp="$(cg_free_bytes /tmp)"
+  dev_root="$(cg_dev_id /)"
+  dev_docker="$(cg_dev_id /var/lib/docker)"
+  dev_tmp="$(cg_dev_id /tmp)"
+  printf '{"root":{"dev":"%s","startFree":"%s"},"docker":{"dev":"%s","startFree":"%s"},"tmp":{"dev":"%s","startFree":"%s"}}\n' \
+    "$dev_root" "$start_root" "$dev_docker" "$start_docker" "$dev_tmp" "$start_tmp" > "${log_file}.start"
   (
     while true; do
-      local now_utc root_b docker_b tmp_b
+      local now_utc root_b docker_b tmp_b d_root d_docker d_tmp
       now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       root_b="$(cg_free_bytes /)"
       docker_b="$(cg_free_bytes /var/lib/docker)"
       tmp_b="$(cg_free_bytes /tmp)"
-      printf '%s %s %s %s\n' "$now_utc" "$root_b" "$docker_b" "$tmp_b" >> "$log_file"
+      d_root="$(cg_dev_id /)"
+      d_docker="$(cg_dev_id /var/lib/docker)"
+      d_tmp="$(cg_dev_id /tmp)"
+      printf '%s %s %s %s %s %s %s\n' "$now_utc" "$root_b" "$docker_b" "$tmp_b" "$d_root" "$d_docker" "$d_tmp" >> "$log_file"
       sleep 2
     done
   ) &
@@ -69,23 +105,60 @@ cg_stop_disk_monitor_and_summarize() {
     const outFile = process.argv[3];
     const budgetDelta = BigInt(process.env.CG_DISK_BUDGET_DELTA_BYTES || "12000000000");
     const minHeadroom = BigInt(process.env.CG_DISK_MIN_HEADROOM_BYTES || "1000000000");
-    const startRoot = BigInt(fs.readFileSync(logFile + ".start", "utf8").trim());
-    let minFree = startRoot;
+    const startRaw = fs.readFileSync(logFile + ".start", "utf8").trim();
+    const startMeta = JSON.parse(startRaw);
+    // Deduplicate the 3 volumes (/, /var/lib/docker, /tmp) by stat -c %d device ID (P1-6)
+    const devices = new Map();
+    const registerSample = (devId, freeBytes) => {
+      if (freeBytes <= 0n) return;
+      const cur = devices.get(devId);
+      if (!cur) {
+        devices.set(devId, { startFree: freeBytes, minFree: freeBytes });
+      } else if (freeBytes < cur.minFree) {
+        cur.minFree = freeBytes;
+      }
+    };
+    registerSample(String(startMeta.root.dev), BigInt(startMeta.root.startFree));
+    registerSample(String(startMeta.docker.dev), BigInt(startMeta.docker.startFree));
+    registerSample(String(startMeta.tmp.dev), BigInt(startMeta.tmp.startFree));
+
     if (fs.existsSync(logFile)) {
       for (const line of fs.readFileSync(logFile, "utf8").trim().split("\n")) {
         if (!line) continue;
         const parts = line.split(/\s+/);
         const rootB = BigInt(parts[1] || "0");
-        if (rootB > 0n && rootB < minFree) minFree = rootB;
+        const dockerB = BigInt(parts[2] || "0");
+        const tmpB = BigInt(parts[3] || "0");
+        const dRoot = parts[4] || String(startMeta.root.dev);
+        const dDocker = parts[5] || String(startMeta.docker.dev);
+        const dTmp = parts[6] || String(startMeta.tmp.dev);
+        registerSample(dRoot, rootB);
+        registerSample(dDocker, dockerB);
+        registerSample(dTmp, tmpB);
       }
     }
-    const peakDelta = startRoot > minFree ? startRoot - minFree : 0n;
-    const withinBudget = peakDelta <= budgetDelta && minFree >= minHeadroom;
     const checkpoints = fs.existsSync(cpFile)
       ? fs.readFileSync(cpFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
       : [];
+    for (const cp of checkpoints) {
+      if (cp.rootFreeBytes) registerSample(String(startMeta.root.dev), BigInt(cp.rootFreeBytes));
+      if (cp.dockerFreeBytes) registerSample(String(startMeta.docker.dev), BigInt(cp.dockerFreeBytes));
+      if (cp.tmpFreeBytes) registerSample(String(startMeta.tmp.dev), BigInt(cp.tmpFreeBytes));
+    }
+
+    let totalPeakDelta = 0n;
+    let globalMinFree = null;
+    for (const [, info] of devices) {
+      const delta = info.startFree > info.minFree ? info.startFree - info.minFree : 0n;
+      totalPeakDelta += delta;
+      if (globalMinFree === null || info.minFree < globalMinFree) {
+        globalMinFree = info.minFree;
+      }
+    }
+    const minFree = globalMinFree ?? 0n;
+    const withinBudget = totalPeakDelta <= budgetDelta && minFree >= minHeadroom;
     const summary = {
-      peakDeltaBytes: peakDelta.toString(),
+      peakDeltaBytes: totalPeakDelta.toString(),
       minFreeBytes: minFree.toString(),
       withinBudget,
       checkpoints,
@@ -198,8 +271,9 @@ cg_sanitize_transcript() {
   local out_file="$2"
   node --input-type=module -e '
     import fs from "node:fs";
-    import { sanitizeTranscriptText } from "./dist/host/sanitizer.js";
+    import { sanitizeTranscriptStrict } from "./dist/host/sanitizer.js";
     const raw = fs.readFileSync(process.argv[1], "utf8");
-    fs.writeFileSync(process.argv[2], sanitizeTranscriptText(raw), "utf8");
+    const clean = sanitizeTranscriptStrict(raw);
+    fs.writeFileSync(process.argv[2], clean, "utf8");
   ' "$in_file" "$out_file"
 }

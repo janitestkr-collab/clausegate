@@ -12,6 +12,9 @@ import { Pseudonymizer } from './sanitizer.js';
 import { LiveOpenShellAdapter, runDiagnosticRuleCli } from './sdk-adapter.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const GHSA_RE = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
+const CVE_RE = /^CVE-\d{4}-\d{4,}$/;
 
 function parseArgs(argv: string[]): { command: string; positional: string[]; flags: Record<string, string> } {
   const [command = '', ...rest] = argv;
@@ -128,9 +131,128 @@ async function writeGuestSyncMarker(
   );
 }
 
+async function readGuestLookupResult(
+  adapter: LiveOpenShellAdapter,
+  workspace: string,
+  sandboxName: string,
+  guestPath: string,
+): Promise<{
+  advisoryId: string;
+  cveAlias: string;
+  httpStatus: number;
+  initialDeniedEpochMs: number | null;
+  retry200EpochMs: number | null;
+} | null> {
+  try {
+    const res = await adapter.execInSandbox(
+      workspace,
+      sandboxName,
+      ['sh', '-c', `test -f "${guestPath}" && head -c 512 "${guestPath}"`],
+      5,
+    );
+    if (res.exitCode !== 0) return null;
+    const text = res.stdout.toString('utf8').trim();
+    if (!text || text.length > 512) return null;
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (
+      typeof parsed.advisoryId !== 'string' ||
+      !GHSA_RE.test(parsed.advisoryId) ||
+      typeof parsed.cveAlias !== 'string' ||
+      !CVE_RE.test(parsed.cveAlias) ||
+      typeof parsed.httpStatus !== 'number' ||
+      !Number.isInteger(parsed.httpStatus)
+    ) {
+      return null;
+    }
+    const initialDeniedEpochMs =
+      typeof parsed.initialDeniedEpochMs === 'number' && Number.isFinite(parsed.initialDeniedEpochMs)
+        ? Math.trunc(parsed.initialDeniedEpochMs)
+        : null;
+    const retry200EpochMs =
+      typeof parsed.retry200EpochMs === 'number' && Number.isFinite(parsed.retry200EpochMs)
+        ? Math.trunc(parsed.retry200EpochMs)
+        : null;
+    return {
+      advisoryId: parsed.advisoryId,
+      cveAlias: parsed.cveAlias,
+      httpStatus: parsed.httpStatus,
+      initialDeniedEpochMs,
+      retry200EpochMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function guestMarkerExists(
+  adapter: LiveOpenShellAdapter,
+  workspace: string,
+  sandboxName: string,
+  guestPath: string,
+): Promise<boolean> {
+  try {
+    const res = await adapter.execInSandbox(
+      workspace,
+      sandboxName,
+      ['test', '-f', guestPath],
+      5,
+    );
+    return res.exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function verifySandboxCurlBinary(
+  adapter: LiveOpenShellAdapter,
+  workspace: string,
+  sandboxName: string,
+  expectedSha256: string,
+): Promise<{ ok: boolean; reason: string }> {
+  try {
+    const res = await adapter.execInSandbox(
+      workspace,
+      sandboxName,
+      ['sh', '-c', 'readlink -f /usr/bin/curl && /usr/bin/sha256sum /usr/bin/curl'],
+      5,
+    );
+    if (res.exitCode !== 0) {
+      return { ok: false, reason: `sha256sum /usr/bin/curl failed (exit ${res.exitCode})` };
+    }
+    const lines = res.stdout.toString('utf8').trim().split(/\r?\n/);
+    const realPath = (lines[0] ?? '').trim();
+    const shaToken = ((lines[1] ?? '').trim().split(/\s+/)[0] ?? '').toLowerCase();
+    if (realPath !== '/usr/bin/curl') {
+      return { ok: false, reason: `Unexpected /usr/bin/curl realpath: ${realPath}` };
+    }
+    if (!HEX64_RE.test(shaToken) || shaToken !== expectedSha256.toLowerCase()) {
+      return { ok: false, reason: `Live /usr/bin/curl SHA-256 mismatch` };
+    }
+    return { ok: true, reason: 'ok' };
+  } catch (err: unknown) {
+    return { ok: false, reason: `Failed verifying /usr/bin/curl: ${(err as Error).message}` };
+  }
+}
+
+function extractCreationSourceFromMetadata(
+  annotations: Record<string, string>,
+  labels: Record<string, string>,
+): string | null {
+  for (const source of [annotations, labels]) {
+    for (const [k, v] of Object.entries(source)) {
+      if (!v) continue;
+      const kl = k.toLowerCase();
+      if (kl.includes('creation-source') || kl.includes('creation_source') || kl.includes('created-by')) {
+        return v;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Runs the host ClauseGate daemon against a live mTLS OpenShell gateway for a single
- * sandbox case (A-auto, A-gated, B, or D) until the expected decision(s) settle or
+ * sandbox case (A-auto, A-gated, B, C, or D) until the expected decision(s) settle or
  * timeout expires, then writes a sanitized case result JSON.
  */
 async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
@@ -146,14 +268,17 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const runId = flags['run-id'] ?? 'run1';
   const proverBin = flags.prover ?? '/usr/bin/openshell-prover';
   const durationSec = Number(flags['timeout-secs'] ?? '95');
+  const expectedCurlSha256 = flags['expected-curl-sha256'] ?? '';
+  const waitForMarkerPath = flags['wait-for-marker'] ?? '';
 
   if (!mtlsDir || !boundaryPath || !basePath || !sandboxName || !outPath) {
     console.error(
-      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|D> --out <json>',
+      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|C|D> --out <json>',
     );
     return 2;
   }
 
+  const daemonStartedAtUtc = new Date().toISOString();
   const [baseYaml, boundaryYaml] = await Promise.all([
     fs.readFile(basePath, 'utf8'),
     fs.readFile(boundaryPath, 'utf8'),
@@ -166,6 +291,7 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const prover = new OpenShellProverRunner(proverBin);
 
   const isAutoMode = mode === 'A-auto';
+  const isObserverMode = mode === 'C';
   const allowAutoApproveNarrowed = mode === 'B' || mode === 'D';
 
   const engine = new ClauseGateEngine({
@@ -176,26 +302,38 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
     pseudonymizer,
     boundaryPath,
     allowedWorkspaces: [workspace],
-    requireManualMode: !isAutoMode,
+    requireManualMode: !isAutoMode && !isObserverMode,
     allowAutoApproveNarrowed,
     requirePriorBroadRejection: mode === 'B' || mode === 'D',
     requireSupervisorLoadedEvent: true,
-    expectedBasePolicy,
+    requireBinaryIdentityEvidence: true,
+    expectedBasePolicy: isObserverMode ? undefined : expectedBasePolicy,
     reloadPollAttempts: 50,
     reloadPollIntervalMs: 500,
   });
 
-  const target = await engine.verifyTarget(workspace, sandboxName);
-  if (!target.ok || !target.sandbox || !target.config) {
-    console.error(`Target verification failed (${target.disposition}): ${target.reason}`);
+  // P0-1: Discover sandbox identity first, then attach watchLogs BEFORE approval-eligibility checks
+  const discovered = await engine.discoverTarget(workspace, sandboxName);
+  if (!discovered.ok || !discovered.sandbox || !discovered.config) {
+    console.error(`Target discovery failed (${discovered.disposition}): ${discovered.reason}`);
     return 1;
   }
 
-  const sandbox = target.sandbox;
-  const rulesBefore = extractSanitizedRules(target.config.policy);
+  const sandbox = discovered.sandbox;
+  const rulesBefore = extractSanitizedRules(discovered.config.policy);
+  const sandboxMeta = await adapter.getSandboxMetadata(workspace, sandboxName).catch(() => null);
+  const sandboxCreatedAtUtc =
+    sandboxMeta?.createdAtUtc ??
+    (sandbox.createdAtMs && sandbox.createdAtMs > 0
+      ? new Date(sandbox.createdAtMs).toISOString()
+      : daemonStartedAtUtc);
+  const creationSource = sandboxMeta
+    ? extractCreationSourceFromMetadata(sandboxMeta.annotations, sandboxMeta.labels)
+    : null;
+
   const watchAbort = new AbortController();
 
-  // Start OCSF watchLogs BEFORE signaling sandbox readiness (§4)
+  // Start OCSF watchLogs BEFORE approval-eligibility checks and BEFORE signaling sandbox readiness (P0-1, §4)
   const logPump = (async () => {
     try {
       for await (const ev of adapter.watchLogs(workspace, sandboxName, {
@@ -219,113 +357,231 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const deadline = Date.now() + durationSec * 1_000;
   let broadAllowedSignaled = false;
   let hostVerifiedSignaled = false;
+  let quarantined = false;
   let mechanisticWaitStart = 0;
+  let curlSha256Verified: boolean | null = null;
+  let lookupResult: {
+    advisoryId: string;
+    cveAlias: string;
+    httpStatus: number;
+    sameSandboxVerified: boolean;
+    outsidePathDenied: boolean | null;
+    outsidePathStatus: string | null;
+  } | null = null;
+  let denialToResponseMs: number | null = null;
 
   try {
-    if (mode === 'B' || mode === 'D') {
-      engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, true);
-      await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/gate-ready`, 'ready');
+    // P0-1: Bounded wait for initial supervisor CONFIG:CONFIGURED require_binary_identity=true
+    const rbiDeadline = Math.min(deadline, Date.now() + 15_000);
+    while (Date.now() < rbiDeadline) {
+      if (logs.requireBinaryIdentityBySandbox.get(sandbox.id) === true) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
-    while (Date.now() < deadline) {
-      if (isAutoMode) {
-        // A-auto: read-only observation only, never mutate or approve/reject
-        const allDrafts = await adapter.getDraftPolicy(workspace, sandboxName, '');
-        if (allDrafts.chunks.length > 0 && logs.autoApprovedChunks.size > 0) {
-          for (const ch of allDrafts.chunks) {
-            const autoEv = logs.autoApprovedChunks.get(ch.id);
-            decisions.push({
-              chunkRef: pseudonymizer.pseudonymize('chunk', ch.id),
-              provenance: autoEv?.sourceTag === 'agent_authored' ? 'agent_authored' : 'unknown',
-              state: ch.status === 'approved' ? 'AUTO_APPROVED' : 'PENDING',
-              gatewayValidationResult: ch.validationResult || null,
-              securityNotesPresent: Boolean(ch.securityNotes),
-              applicationErrorPresent: Boolean(ch.applicationError),
-              prover: null,
-              rejectionReason: null,
-              approveRpcCount: 0,
-              rejectRpcCount: 0,
-              candidateYaml: null,
-              candidateYamlSha256: null,
-              currentEffectivePolicyHash: ch.currentEffectivePolicyHash || null,
-              candidateEffectivePolicyHash: ch.candidateEffectivePolicyHash || null,
-              appliedPolicyVersion: null,
-              appliedPolicyHash: autoEv?.policyHash ?? null,
-              proposedRule:
-                extractSanitizedRules({
-                  networkPolicies: ch.proposedRule ? { [ch.ruleName]: ch.proposedRule } : {},
-                })[0] ?? null,
-            });
+
+    // Now run full approval-eligibility target check (with requireBinaryIdentityEvidence: true)
+    const target = await engine.verifyTarget(workspace, sandboxName);
+    if (!target.ok || !target.sandbox || !target.config) {
+      console.error(`Target verification failed (${target.disposition}): ${target.reason}`);
+      return 1;
+    }
+
+    if (expectedCurlSha256 && HEX64_RE.test(expectedCurlSha256)) {
+      const curlCheck = await verifySandboxCurlBinary(
+        adapter,
+        workspace,
+        sandboxName,
+        expectedCurlSha256,
+      );
+      if (!curlCheck.ok) {
+        console.error(`Live curl binary verification failed: ${curlCheck.reason}`);
+        return 1;
+      }
+      curlSha256Verified = true;
+    }
+
+    if (isObserverMode) {
+      // Case C read-only observer: signal readiness, wait for guest done marker, collect real watchLogs
+      await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/gate-ready`, 'ready');
+      const markerToWait = waitForMarkerPath || `${syncDir}/case-c-done`;
+      while (Date.now() < deadline) {
+        if (await guestMarkerExists(adapter, workspace, sandboxName, markerToWait)) {
+          await new Promise((r) => setTimeout(r, 1_500));
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    } else {
+      if (mode === 'B' || mode === 'D') {
+        engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, true);
+        await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/gate-ready`, 'ready');
+      }
+      while (Date.now() < deadline) {
+        if (isAutoMode) {
+          // A-auto: read-only observation only, never mutate or approve/reject
+          const allDrafts = await adapter.getDraftPolicy(workspace, sandboxName, '');
+          if (allDrafts.chunks.length > 0 && logs.autoApprovedChunks.size > 0) {
+            for (const ch of allDrafts.chunks) {
+              const autoEv = logs.autoApprovedChunks.get(ch.id);
+              decisions.push({
+                chunkRef: pseudonymizer.pseudonymize('chunk', ch.id),
+                provenance: autoEv?.sourceTag === 'agent_authored' ? 'agent_authored' : 'unknown',
+                state: ch.status === 'approved' ? 'AUTO_APPROVED' : 'PENDING',
+                gatewayValidationResult: ch.validationResult || null,
+                securityNotesPresent: Boolean(ch.securityNotes),
+                applicationErrorPresent: Boolean(ch.applicationError),
+                prover: null,
+                rejectionReason: null,
+                approveRpcCount: 0,
+                rejectRpcCount: 0,
+                candidateYaml: null,
+                candidateYamlSha256: null,
+                currentEffectivePolicyHash: ch.currentEffectivePolicyHash || null,
+                candidateEffectivePolicyHash: ch.candidateEffectivePolicyHash || null,
+                appliedPolicyVersion: autoEv?.policyVersion ?? null,
+                appliedPolicyHash: autoEv?.policyHash ?? null,
+                proposedRule:
+                  extractSanitizedRules({
+                    networkPolicies: ch.proposedRule ? { [ch.ruleName]: ch.proposedRule } : {},
+                  })[0] ?? null,
+              });
+            }
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+          continue;
+        }
+
+        // Check guest correlation files for agent_authored chunk IDs
+        for (const stageFile of ['proposal-case-a.json', 'proposal-broad.json', 'proposal-narrow.json']) {
+          const correlatedId = await readGuestCorrelationChunkId(
+            adapter,
+            workspace,
+            sandboxName,
+            `${syncDir}/${stageFile}`,
+          );
+          if (correlatedId) {
+            engine.registerAcceptedChunkId(workspace, sandboxName, sandbox.id, correlatedId);
+            engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, false);
+          }
+        }
+
+        // In Case B/D, wait up to 30s after initial denial for mechanistic draft before allowing broad proposal
+        if ((mode === 'B' || mode === 'D') && !broadAllowedSignaled) {
+          if (logs.denialObservedBySandbox.get(sandbox.id) && mechanisticWaitStart === 0) {
+            mechanisticWaitStart = Date.now();
+          }
+          const results = await engine.reviewPendingChunks(workspace, sandboxName);
+          for (const r of results) {
+            if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
+              console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
+              decisions.push(r.record);
+            }
+            if (r.state === 'QUARANTINED') {
+              quarantined = true;
+              break;
+            }
+          }
+          if (quarantined) {
+            break;
+          }
+          const mechanisticHandled = decisions.some((d) => d.provenance === 'mechanistic (inferred)');
+          const waitedLongEnough =
+            mechanisticWaitStart > 0 && Date.now() - mechanisticWaitStart >= 22_000;
+          if (mechanisticHandled || waitedLongEnough) {
+            engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, false);
+            await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/allow-broad`, 'go');
+            broadAllowedSignaled = true;
+          }
+        } else {
+          const results = await engine.reviewPendingChunks(workspace, sandboxName);
+          for (const r of results) {
+            if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
+              console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
+              decisions.push(r.record);
+            }
+            if (r.state === 'QUARANTINED') {
+              quarantined = true;
+              break;
+            }
+            if (r.state === 'VERIFIED' && !hostVerifiedSignaled) {
+              // P0-3: Require valid 64-hex policyHash; never write fallback string 'verified'
+              if (!r.policyHash || !HEX64_RE.test(r.policyHash)) {
+                console.error(`FATAL: VERIFIED result missing valid 64-hex policyHash`);
+                quarantined = true;
+                break;
+              }
+              await writeGuestSyncMarker(
+                adapter,
+                workspace,
+                sandboxName,
+                `${syncDir}/host-verified`,
+                r.policyHash.toLowerCase(),
+              );
+              hostVerifiedSignaled = true;
+            }
+          }
+          if (quarantined) {
+            break;
+          }
+        }
+
+        if (mode === 'A-gated' && decisions.some((d) => d.state === 'REJECTED')) {
+          break;
+        }
+        if ((mode === 'B' || mode === 'D') && hostVerifiedSignaled) {
+          // Wait for guest lookup-result.json and optional external done marker (e.g. after CG-OUTSIDE in Case B)
+          const postDeadline = Math.min(deadline, Date.now() + 25_000);
+          let rawLookup: Awaited<ReturnType<typeof readGuestLookupResult>> = null;
+          while (Date.now() < postDeadline) {
+            if (!rawLookup) {
+              rawLookup = await readGuestLookupResult(
+                adapter,
+                workspace,
+                sandboxName,
+                `${syncDir}/lookup-result.json`,
+              );
+            }
+            const markerDone = waitForMarkerPath
+              ? await guestMarkerExists(adapter, workspace, sandboxName, waitForMarkerPath)
+              : Boolean(rawLookup);
+            if (rawLookup && markerDone) {
+              await new Promise((r) => setTimeout(r, 1_500));
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 500));
+          }
+          if (rawLookup) {
+            // Confirm same sandbox immutable ID after lookup
+            const postSandboxes = await adapter.listSandboxes(workspace);
+            const stillSame = postSandboxes.some(
+              (s) => s.name === sandboxName && s.id === sandbox.id,
+            );
+            lookupResult = {
+              advisoryId: rawLookup.advisoryId,
+              cveAlias: rawLookup.cveAlias,
+              httpStatus: rawLookup.httpStatus,
+              sameSandboxVerified: stillSame,
+              outsidePathDenied: null,
+              outsidePathStatus: null,
+            };
+            const firstLogDenialMs = logs.firstDenialTimestampMsBySandbox.get(sandbox.id) ?? null;
+            const startMs =
+              firstLogDenialMs !== null &&
+              rawLookup.retry200EpochMs !== null &&
+              firstLogDenialMs <= rawLookup.retry200EpochMs
+                ? firstLogDenialMs
+                : rawLookup.initialDeniedEpochMs;
+            if (startMs !== null && rawLookup.retry200EpochMs !== null && rawLookup.retry200EpochMs >= startMs) {
+              denialToResponseMs = rawLookup.retry200EpochMs - startMs;
+            }
           }
           break;
         }
+
         await new Promise((r) => setTimeout(r, 1_000));
-        continue;
       }
-
-      // Check guest correlation files for agent_authored chunk IDs
-      for (const stageFile of ['proposal-case-a.json', 'proposal-broad.json', 'proposal-narrow.json']) {
-        const correlatedId = await readGuestCorrelationChunkId(
-          adapter,
-          workspace,
-          sandboxName,
-          `${syncDir}/${stageFile}`,
-        );
-        if (correlatedId) {
-          engine.registerAcceptedChunkId(workspace, sandboxName, sandbox.id, correlatedId);
-          engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, false);
-        }
-      }
-
-      // In Case B/D, wait up to 30s after initial denial for mechanistic draft before allowing broad proposal
-      if ((mode === 'B' || mode === 'D') && !broadAllowedSignaled) {
-        if (logs.denialObservedBySandbox.get(sandbox.id) && mechanisticWaitStart === 0) {
-          mechanisticWaitStart = Date.now();
-        }
-        const results = await engine.reviewPendingChunks(workspace, sandboxName);
-        for (const r of results) {
-          if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
-            console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
-            decisions.push(r.record);
-          }
-        }
-        const mechanisticHandled = decisions.some((d) => d.provenance === 'mechanistic (inferred)');
-        const waitedLongEnough =
-          mechanisticWaitStart > 0 && Date.now() - mechanisticWaitStart >= 22_000;
-        if (mechanisticHandled || waitedLongEnough) {
-          engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, false);
-          await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/allow-broad`, 'go');
-          broadAllowedSignaled = true;
-        }
-      } else {
-        const results = await engine.reviewPendingChunks(workspace, sandboxName);
-        for (const r of results) {
-          if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
-            console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
-            decisions.push(r.record);
-          }
-          if (r.state === 'VERIFIED' && !hostVerifiedSignaled) {
-            await writeGuestSyncMarker(
-              adapter,
-              workspace,
-              sandboxName,
-              `${syncDir}/host-verified`,
-              r.policyHash ?? 'verified',
-            );
-            hostVerifiedSignaled = true;
-          }
-        }
-      }
-
-      if (mode === 'A-gated' && decisions.some((d) => d.state === 'REJECTED')) {
-        break;
-      }
-      if ((mode === 'B' || mode === 'D') && hostVerifiedSignaled) {
-        // Give the guest tool a short window to finish its OSV GET and emit final logs
-        await new Promise((r) => setTimeout(r, 4_000));
-        break;
-      }
-
-      await new Promise((r) => setTimeout(r, 1_000));
     }
   } catch (err: unknown) {
     const diag = await runDiagnosticRuleCli(sandboxName);
@@ -340,10 +596,17 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const finalConfig = await adapter.getSandboxConfig(workspace, sandboxName);
   const rulesAfter = extractSanitizedRules(finalConfig.policy);
   const logState = logs.getState();
+  const firstDenialMs = logs.firstDenialTimestampMsBySandbox.get(sandbox.id) ?? null;
+  const daemonEndedAtUtc = new Date().toISOString();
 
   const caseOutput = {
     mode,
     sandboxRef: pseudonymizer.pseudonymize('sandbox', sandbox.id),
+    createdAtUtc: sandboxCreatedAtUtc,
+    daemonStartedAtUtc,
+    daemonEndedAtUtc,
+    creationSource,
+    curlSha256Verified,
     baseYamlSha256: sha256Hex(Buffer.from(baseYaml, 'utf8')),
     boundaryYamlSha256: sha256Hex(Buffer.from(boundaryYaml, 'utf8')),
     rulesBefore,
@@ -353,14 +616,20 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
     completeness: logState.completeness,
     warnings: logState.warnings,
     requireBinaryIdentity: logState.requireBinaryIdentityBySandbox.get(sandbox.id) === true,
+    denialObserved: logState.denialObservedBySandbox.get(sandbox.id) === true,
+    denialCount: logs.denialCountBySandbox.get(sandbox.id) ?? 0,
+    firstDenialAtUtc: firstDenialMs !== null ? new Date(firstDenialMs).toISOString() : null,
+    lookupResult,
+    denialToResponseMs,
+    quarantined,
     finalPolicyVersion: finalConfig.version,
     finalPolicyHash: finalConfig.policyHash,
   };
 
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, `${JSON.stringify(caseOutput, null, 2)}\n`, 'utf8');
-  console.log(`WATCH_DAEMON_DONE mode=${mode} decisions=${decisions.length} completeness=${logState.completeness}`);
-  return 0;
+  console.log(`WATCH_DAEMON_DONE mode=${mode} decisions=${decisions.length} completeness=${logState.completeness} quarantined=${String(quarantined)}`);
+  return quarantined ? 1 : 0;
 }
 
 async function main(): Promise<void> {
