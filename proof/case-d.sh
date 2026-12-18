@@ -28,6 +28,8 @@ WATCHER_PID=""
 
 cleanup_d() {
   local rc=$?
+  set +e
+  echo "CASE_D_EXIT rc=${rc}" >&3
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
     echo "--- Case D failure transcript (sanitized) ---" >&3
     local tr_tail
@@ -49,10 +51,38 @@ cleanup_d() {
     rm -f "${OUT_DIR}/detected-sandbox-name.txt"
   fi
   rm -f "${TRANSCRIPT_RAW:-}" "${SQLITE_DUMP:-}" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json" "${OUT_DIR}/agent-raw-result.json"
-  [[ -n "${WATCHER_PID}" ]] && kill "${WATCHER_PID}" 2>/dev/null || true
-  [[ -n "${GATEWAY_PID}" ]] && kill "${GATEWAY_PID}" 2>/dev/null || true
-  [[ -n "${OLLAMA_PID}" ]] && kill "${OLLAMA_PID}" 2>/dev/null || true
-  rm -rf "${POLICY_DIR}" "${AGENT_WORK_DIR}" "${OPENCLAW_HOME_DIR}"
+  local pid alive
+  for pid in "${WATCHER_PID}" "${GATEWAY_PID}" "${OLLAMA_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      pkill -TERM -P "${pid}" 2>/dev/null || true
+      kill -TERM "${pid}" 2>/dev/null || true
+    fi
+  done
+  for _ in $(seq 1 10); do
+    alive=0
+    for pid in "${WATCHER_PID}" "${GATEWAY_PID}" "${OLLAMA_PID}"; do
+      if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    [[ ${alive} -eq 0 ]] && break
+    sleep 0.5
+  done
+  for pid in "${WATCHER_PID}" "${GATEWAY_PID}" "${OLLAMA_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      pkill -KILL -P "${pid}" 2>/dev/null || true
+      kill -KILL "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+  for _ in $(seq 1 5); do
+    if rm -rf "${POLICY_DIR}" "${AGENT_WORK_DIR}" "${OPENCLAW_HOME_DIR}" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  rm -rf "${POLICY_DIR}" "${AGENT_WORK_DIR}" "${OPENCLAW_HOME_DIR}" 2>/dev/null || true
+  exit "${rc}"
 }
 trap cleanup_d EXIT
 
