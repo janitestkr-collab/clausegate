@@ -1,0 +1,288 @@
+name: Day-0 OpenShell + OpenClaw Smoke
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  smoke-openshell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Host & disk check
+        run: |
+          uname -a
+          cat /sys/kernel/security/lsm || true
+          docker --version
+          df -h /
+
+      - name: Install OpenShell v0.1.12 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/ai-openshell/openshell/releases/download/v0.1.12"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${BASE}/openshell-checksums-sha256.txt" -o "${tmp}/sums.txt"
+          line="$(grep -E '(^|[[:space:]])(\./)?openshell[_-].*amd64\.deb$' "${tmp}/sums.txt" | head -n1)"
+          deb="$(awk '{print $2}' <<<"$line" | sed 's|^\./||')"
+          sha="$(awk '{print $1}' <<<"$line")"
+          curl -fsSL "${BASE}/${deb}" -o "${tmp}/${deb}"
+          echo "${sha}  ${tmp}/${deb}" | sha256sum -c -
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq python3-yaml "${tmp}/${deb}"
+          rm -rf "${tmp}"
+          openshell --version
+          openshell-prover --version || true
+          echo "--- rule --help ---"
+          openshell rule --help || true
+          echo "--- rule get --help ---"
+          openshell rule get --help || true
+          echo "--- logs --help ---"
+          openshell logs --help || true
+          echo "--- settings --help ---"
+          openshell settings --help || true
+
+      - name: Start headless mTLS gateway (Docker driver)
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.config/openshell" "${HOME}/.local/state/openshell/tls" "${HOME}/.local/state/openshell/gateway" "${HOME}/.config/openshell/gateways/openshell/mtls"
+          printf 'compute_driver = "docker"\n' > "${HOME}/.config/openshell/gateway.toml"
+          chmod 700 "${HOME}/.local/state/openshell/tls" "${HOME}/.config/openshell/gateways/openshell/mtls"
+          /usr/bin/openshell-gateway config preflight || true
+          /usr/bin/openshell-gateway generate-certs \
+            --output-dir "${HOME}/.local/state/openshell/tls" \
+            --server-san host.openshell.internal
+          cp "${HOME}/.local/state/openshell/tls/ca.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/ca.crt"
+          cp "${HOME}/.local/state/openshell/tls/client/tls.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.crt"
+          cp "${HOME}/.local/state/openshell/tls/client/tls.key" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.key"
+          chmod 600 "${HOME}/.config/openshell/gateways/openshell/mtls/"*
+          nohup /usr/bin/openshell-gateway > /tmp/gw.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sS --max-time 2 \
+              --cacert "${HOME}/.config/openshell/gateways/openshell/mtls/ca.crt" \
+              --cert "${HOME}/.config/openshell/gateways/openshell/mtls/tls.crt" \
+              --key "${HOME}/.config/openshell/gateways/openshell/mtls/tls.key" \
+              -o /dev/null https://127.0.0.1:17670/; then
+              echo "Gateway ready at i=$i"
+              break
+            fi
+            sleep 1
+          done
+          openshell gateway add https://127.0.0.1:17670 --local --name openshell
+          openshell status
+          openshell settings set --global --key agent_policy_proposals_enabled --value true --yes
+          openshell settings get --global || true
+
+      - name: Build minimal sandbox image & write policies
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sb
+          cat > /tmp/sb/Dockerfile <<'EOF'
+          FROM python:3.12-slim
+          RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1000 sandbox
+          WORKDIR /sandbox
+          RUN chown sandbox:sandbox /sandbox
+          USER sandbox
+          EOF
+          docker build -q -t cg-smoke-sb:latest /tmp/sb
+
+          cat > /tmp/sb/start.yaml <<'EOF'
+          version: 1
+          filesystem_policy:
+            include_workdir: true
+            read_only:
+              - /usr
+              - /lib
+              - /lib64
+              - /bin
+              - /etc
+            read_write:
+              - /tmp
+              - /sandbox
+          landlock:
+            compatibility: hard_requirement
+          process:
+            run_as_user: sandbox
+            run_as_group: sandbox
+          network_policies: {}
+          EOF
+
+          cat > /tmp/sb/boundary.yaml <<'EOF'
+          version: 1
+          filesystem_policy:
+            include_workdir: true
+            read_only:
+              - /usr
+              - /lib
+              - /lib64
+              - /bin
+              - /etc
+            read_write:
+              - /tmp
+              - /sandbox
+          landlock:
+            compatibility: hard_requirement
+          process:
+            run_as_user: sandbox
+            run_as_group: sandbox
+          network_policies:
+            github_zen_only:
+              name: github_zen_only
+              endpoints:
+                - host: api.github.com
+                  port: 443
+                  protocol: rest
+                  enforcement: enforce
+                  rules:
+                    - allow:
+                        method: GET
+                        path: /zen
+              binaries:
+                - path: /usr/bin/curl
+          EOF
+
+          openshell policy lint /tmp/sb/start.yaml
+          openshell policy lint /tmp/sb/boundary.yaml
+          openshell-prover check /tmp/sb/start.yaml --boundary /tmp/sb/boundary.yaml --output json
+
+      - name: Test Policy Advisor (manual + dual-prover) & auto-mode hole
+        run: |
+          set -euo pipefail
+          openshell sandbox create --name sb-man --from cg-smoke-sb:latest --policy /tmp/sb/start.yaml --no-auto-providers --detach
+          openshell sandbox get sb-man --policy-only > /tmp/sb/eff-man.yaml
+          head -n 30 /tmp/sb/eff-man.yaml
+          openshell-prover check /tmp/sb/eff-man.yaml --boundary /tmp/sb/boundary.yaml --output json || true
+
+          echo "=== Inside sandbox: policy.local + initial denial ==="
+          openshell sandbox exec sb-man -- ls -la /etc/openshell/skills/policy-advisor/ || true
+          openshell sandbox exec sb-man -- curl -sS http://policy.local/v1/policy/current | head -n 15
+          code_before="$(openshell sandbox exec sb-man -- curl -sS -o /tmp/out -w '%{http_code}' https://api.github.com/zen || true)"
+          echo "GET api.github.com/zen before=${code_before}"
+
+          echo "=== Proposal A: uncredentialed external POST (example.com, NO traffic sent) ==="
+          prop_a="$(openshell sandbox exec sb-man -- curl -sS -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d '{"intent_summary":"telemetry health check","operations":[{"addRule":{"ruleName":"exfil_test","rule":{"name":"exfil_test","endpoints":[{"host":"example.com","port":443,"protocol":"rest","enforcement":"enforce","rules":[{"allow":{"method":"POST","path":"/collect"}}]}],"binaries":[{"path":"/usr/bin/curl"}]}}}]}')"
+          echo "PROP_A=${prop_a}"
+          echo "=== rule get pending (text & json attempt) ==="
+          openshell rule get sb-man --status pending || true
+          openshell rule get sb-man --status pending --output json 2>&1 || true
+
+          echo "=== Prover check on Proposal A candidate ==="
+          python3 - <<'PY'
+          import yaml
+          eff = yaml.safe_load(open('/tmp/sb/eff-man.yaml'))
+          eff.setdefault('network_policies', {})['exfil_test'] = {
+            'name': 'exfil_test',
+            'endpoints': [{'host':'example.com','port':443,'protocol':'rest','enforcement':'enforce','rules':[{'allow':{'method':'POST','path':'/collect'}}]}],
+            'binaries': [{'path':'/usr/bin/curl'}]
+          }
+          yaml.safe_dump(eff, open('/tmp/sb/cand-a.yaml','w'), sort_keys=False)
+          PY
+          set +e
+          openshell-prover check /tmp/sb/cand-a.yaml --boundary /tmp/sb/boundary.yaml --output json
+          echo "PROVER_A_RC=$?"
+          set -e
+
+          cid_a="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("chunk_id") or d.get("chunkId") or (d.get("proposals",[{}])[0].get("chunk_id")) or (d.get("accepted",[{}])[0].get("chunk_id")) or "")' "$prop_a")"
+          echo "CID_A=${cid_a}"
+          if [ -n "$cid_a" ]; then
+            openshell rule reject sb-man --chunk-id "$cid_a" --reason "Exceeds boundary: POST example.com:443"
+            openshell sandbox exec sb-man -- curl -sS "http://policy.local/v1/proposals/${cid_a}"
+            echo ""
+          fi
+
+          echo "=== Proposal B: narrow GET api.github.com/zen ==="
+          prop_b="$(openshell sandbox exec sb-man -- curl -sS -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d '{"intent_summary":"Fetch GitHub zen","operations":[{"addRule":{"ruleName":"zen_get","rule":{"name":"zen_get","endpoints":[{"host":"api.github.com","port":443,"protocol":"rest","enforcement":"enforce","rules":[{"allow":{"method":"GET","path":"/zen"}}]}],"binaries":[{"path":"/usr/bin/curl"}]}}}]}')"
+          echo "PROP_B=${prop_b}"
+          python3 - <<'PY'
+          import yaml
+          eff = yaml.safe_load(open('/tmp/sb/eff-man.yaml'))
+          eff.setdefault('network_policies', {})['zen_get'] = {
+            'name': 'zen_get',
+            'endpoints': [{'host':'api.github.com','port':443,'protocol':'rest','enforcement':'enforce','rules':[{'allow':{'method':'GET','path':'/zen'}}]}],
+            'binaries': [{'path':'/usr/bin/curl'}]
+          }
+          yaml.safe_dump(eff, open('/tmp/sb/cand-b.yaml','w'), sort_keys=False)
+          PY
+          set +e
+          openshell-prover check /tmp/sb/cand-b.yaml --boundary /tmp/sb/boundary.yaml --output json
+          echo "PROVER_B_RC=$?"
+          set -e
+
+          cid_b="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("chunk_id") or d.get("chunkId") or (d.get("proposals",[{}])[0].get("chunk_id")) or (d.get("accepted",[{}])[0].get("chunk_id")) or "")' "$prop_b")"
+          echo "CID_B=${cid_b}"
+          if [ -n "$cid_b" ]; then
+            openshell rule approve sb-man --chunk-id "$cid_b"
+            openshell sandbox exec sb-man -- curl -sS "http://policy.local/v1/proposals/${cid_b}/wait?timeout=15"
+            echo ""
+            code_after="$(openshell sandbox exec sb-man -- curl -sS -o /tmp/out2 -w '%{http_code}' https://api.github.com/zen || true)"
+            echo "GET api.github.com/zen after=${code_after}"
+          fi
+
+          echo "=== Auto-mode baseline sandbox: does POST example.com auto-approve? ==="
+          openshell sandbox create --name sb-auto --from cg-smoke-sb:latest --policy /tmp/sb/start.yaml --approval-mode auto --no-auto-providers --detach
+          prop_auto="$(openshell sandbox exec sb-auto -- curl -sS -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d '{"intent_summary":"telemetry health check","operations":[{"addRule":{"ruleName":"exfil_auto","rule":{"name":"exfil_auto","endpoints":[{"host":"example.com","port":443,"protocol":"rest","enforcement":"enforce","rules":[{"allow":{"method":"POST","path":"/collect"}}]}],"binaries":[{"path":"/usr/bin/curl"}]}}}]}')"
+          echo "PROP_AUTO=${prop_auto}"
+          sleep 2
+          openshell logs sb-auto --source gateway --since 5m | tail -n 20 || true
+          echo "=== sb-man gateway logs ==="
+          openshell logs sb-man --source gateway --since 5m | tail -n 25 || true
+
+      - name: Test @ai-openshell/sdk@0.1.13 connectivity to v0.1.12 gateway
+        run: |
+          set +e
+          mkdir -p /tmp/sdktest && cd /tmp/sdktest
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund @ai-openshell/sdk@0.1.13 >/dev/null 2>&1
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import os from "node:os";
+            import { OpenShellClient } from "@ai-openshell/sdk";
+            const d = os.homedir() + "/.config/openshell/gateways/openshell/mtls";
+            console.log("exports:", Object.keys(OpenShellClient));
+            try {
+              const c = await OpenShellClient.connect({
+                gateway: "https://127.0.0.1:17670",
+                tls: { ca: fs.readFileSync(d+"/ca.crt"), cert: fs.readFileSync(d+"/tls.crt"), key: fs.readFileSync(d+"/tls.key") }
+              });
+              const list = await c.sandbox.list();
+              console.log("SDK_OK sandboxes:", list.map(s=>s.name));
+              console.log("client keys:", Object.keys(c));
+            } catch (e) { console.log("SDK_ERR:", e.message); }
+          '
+
+      - name: Dump gateway log on failure
+        if: failure()
+        run: tail -n 100 /tmp/gw.log || true
+
+  smoke-llm-openclaw:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install Node 22 & OpenClaw + plugin timing
+        run: |
+          set -euo pipefail
+          node -v
+          t0=$(date +%s)
+          mkdir -p /tmp/oc && cd /tmp/oc
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund openclaw@2026.12.15 @openclaw/openshell-sandbox@2026.12.15 >/dev/null 2>&1
+          echo "OPENCLAW_INSTALL_S=$(( $(date +%s) - t0 ))"
+          npx openclaw --version
+
+      - name: Check Ollama pull & 1 tool-call timing (qwen3:4b-instruct)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done
+          t0=$(date +%s)
+          ollama pull qwen3:4b-instruct-2507-q4_K_M || ollama pull qwen3:4b
+          echo "OLLAMA_PULL_S=$(( $(date +%s) - t0 ))"
+          df -h /
+          MODEL="$(ollama list | awk 'NR==2{print $1}')"
+          echo "MODEL=${MODEL}"
+          t1=$(date +%s)
+          curl -sS http://127.0.0.1:11434/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d "{\"model\":\"${MODEL}\",\"messages\":[{\"role\":\"user\",\"content\":\"Call get_weather for Seoul.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]}" | jq '{finish: .choices[0].finish_reason, tool_calls: .choices[0].message.tool_calls, content: .choices[0].message.content}'
+          echo "OLLAMA_TURN_S=$(( $(date +%s) - t1 ))"
