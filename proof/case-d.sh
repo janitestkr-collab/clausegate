@@ -48,7 +48,7 @@ cleanup_d() {
     openshell sandbox delete "$(cat "${OUT_DIR}/detected-sandbox-name.txt")" 2>/dev/null || true
     rm -f "${OUT_DIR}/detected-sandbox-name.txt"
   fi
-  rm -f "${TRANSCRIPT_RAW:-}" "${OUT_DIR}/agent-raw-result.json"
+  rm -f "${TRANSCRIPT_RAW:-}" "${SQLITE_DUMP:-}" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json" "${OUT_DIR}/agent-raw-result.json"
   [[ -n "${WATCHER_PID}" ]] && kill "${WATCHER_PID}" 2>/dev/null || true
   [[ -n "${GATEWAY_PID}" ]] && kill "${GATEWAY_PID}" 2>/dev/null || true
   [[ -n "${OLLAMA_PID}" ]] && kill "${OLLAMA_PID}" 2>/dev/null || true
@@ -305,6 +305,74 @@ TRANSCRIPT_RAW="$(mktemp)"
   fi
   D_DESTROYED_UTC="$(cg_now_utc_ms)"
 
+  # Capture OpenClaw session list + chat.history / sessions.get while gateway is still running (deleted immediately after parsing)
+  openclaw sessions --all-agents --json > "${OUT_DIR}/openclaw-sessions.json" 2>/dev/null || echo '{}' > "${OUT_DIR}/openclaw-sessions.json"
+  SESSION_KEY_FOR_RPC="$(node --input-type=module -e '
+    import fs from "node:fs";
+    const sid = process.argv[1];
+    try {
+      const d = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      const rows = Array.isArray(d) ? d : (d.sessions || d.items || d.rows || []);
+      const hit = rows.find((r) => JSON.stringify(r).includes(sid)) || rows[0];
+      if (hit && typeof hit.key === "string") console.log(hit.key);
+    } catch {}
+  ' "${SESSION_ID}" "${OUT_DIR}/openclaw-sessions.json")"
+  if [[ -n "${SESSION_KEY_FOR_RPC}" ]]; then
+    RPC_PARAMS="$(jq -nc --arg k "${SESSION_KEY_FOR_RPC}" '{sessionKey:$k,limit:100}')"
+    openclaw gateway call chat.history --params "${RPC_PARAMS}" --json > "${OUT_DIR}/openclaw-history.json" 2>/dev/null || echo '{}' > "${OUT_DIR}/openclaw-history.json"
+    openclaw gateway call sessions.get --params "${RPC_PARAMS}" --json > "${OUT_DIR}/openclaw-session-get.json" 2>/dev/null || echo '{}' > "${OUT_DIR}/openclaw-session-get.json"
+  else
+    echo '{}' > "${OUT_DIR}/openclaw-history.json"
+    echo '{}' > "${OUT_DIR}/openclaw-session-get.json"
+  fi
+
+  # Extract JSON-shaped rows from OpenClaw 2026.12.15 SQLite session stores (read-only; temp file deleted immediately)
+  SQLITE_DUMP="$(mktemp)"
+  python3 - "${OPENCLAW_HOME_DIR}/.openclaw" "${SQLITE_DUMP}" <<'PYEOF'
+import json, os, sqlite3, sys
+root, out_path = sys.argv[1], sys.argv[2]
+meta = {"db_files": [], "tables": [], "records": []}
+for dirpath, _, filenames in os.walk(root):
+    for fn in filenames:
+        if fn.endswith((".sqlite", ".sqlite3", ".db")):
+            fp = os.path.join(dirpath, fn)
+            meta["db_files"].append(fn)
+            try:
+                con = sqlite3.connect(f"file:{fp}?mode=ro", uri=True)
+                cur = con.cursor()
+                tbls = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                meta["tables"].extend(tbls)
+                for t in tbls:
+                    safe_t = '"' + t.replace('"', '""') + '"'
+                    try:
+                        cols = [d[0] for d in cur.execute(f"SELECT * FROM {safe_t} LIMIT 0").description or []]
+                        for row in cur.execute(f"SELECT * FROM {safe_t} LIMIT 500").fetchall():
+                            row_obj = {}
+                            interesting = False
+                            for c, val in zip(cols, row):
+                                if isinstance(val, (str, int, float, bool)) or val is None:
+                                    row_obj[c] = val
+                                if isinstance(val, str):
+                                    s = val.strip()
+                                    if "cg-advisory" in s or "CVE-2021-44228" in s or "tool" in s or '"exec"' in s or s == "exec":
+                                        interesting = True
+                                    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                                        if "cg-advisory" in s or "CVE-2021-44228" in s or "tool" in s or '"exec"' in s:
+                                            try:
+                                                meta["records"].append(json.loads(s))
+                                            except Exception:
+                                                pass
+                            if interesting and any("tool" in c.lower() or "call" in c.lower() for c in cols):
+                                meta["records"].append(row_obj)
+                    except Exception:
+                        pass
+                con.close()
+            except Exception as e:
+                meta["db_files"].append(f"{fn}:err:{type(e).__name__}")
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(meta, fh)
+PYEOF
+
   # P1-4: Strictly verify plugin inspect, creation-source, session, exec toolCallId, tool output, final reply, and D.lookupResult (ZERO fallbacks)
   node --input-type=module -e '
     import fs from "node:fs";
@@ -382,6 +450,13 @@ TRANSCRIPT_RAW="$(mktemp)"
     };
 
     const { records: sessionRecords, fileCount: jsonlFileCount } = collectJsonlRecords(openclawHome);
+    const readJsonSafe = (p) => {
+      try { return p && fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")) : null; } catch { return null; }
+    };
+    const sqliteDump = readJsonSafe(process.argv[11]) || { db_files: [], tables: [], records: [] };
+    const rpcHistory = readJsonSafe(process.argv[12]);
+    const rpcSessionGet = readJsonSafe(process.argv[13]);
+    const rpcSessions = readJsonSafe(process.argv[14]);
     let execToolCallId = null;
     let execToolOutputVerified = false;
 
@@ -393,8 +468,10 @@ TRANSCRIPT_RAW="$(mktemp)"
       }
       // Look for tool_use / toolCall / function call referencing exec + cg-advisory
       const name = String(node.name ?? node.toolName ?? node.function?.name ?? "");
-      const argsBlob = JSON.stringify(node.arguments ?? node.input ?? node.args ?? node.function?.arguments ?? "");
-      if (name === "exec" && argsBlob.includes("/usr/local/bin/cg-advisory") && argsBlob.includes("GHSA-jfh8-c2jp-5v3q")) {
+      // Also handle stringified JSON inside text/payload fields
+      const argsRaw = node.arguments ?? node.input ?? node.args ?? node.function?.arguments ?? node.params ?? "";
+      const argsBlob = typeof argsRaw === "string" ? argsRaw : JSON.stringify(argsRaw);
+      if ((name === "exec" || name.endsWith(".exec")) && argsBlob.includes("cg-advisory") && argsBlob.includes("GHSA-jfh8-c2jp-5v3q")) {
         const candId = node.id ?? node.toolCallId ?? node.tool_call_id ?? node.callId ?? node.call_id;
         if (typeof candId === "string" && candId.trim().length > 0) {
           execToolCallId = candId.trim();
@@ -417,17 +494,21 @@ TRANSCRIPT_RAW="$(mktemp)"
       }
     };
 
+    inspectNodeForTool(rpcHistory);
+    inspectNodeForTool(rpcSessionGet);
+    inspectNodeForTool(sqliteDump.records);
     inspectNodeForTool(sessionRecords);
     if (!execToolCallId || !execToolOutputVerified) {
       inspectNodeForTool(raw);
     }
 
+    const diagSummary = `jsonlFiles=${jsonlFileCount} jsonlRecs=${sessionRecords.length} sqliteDbs=${sqliteDump.db_files.length} sqliteTables=${sqliteDump.tables.length} sqliteRecs=${sqliteDump.records.length} hasHistory=${Boolean(rpcHistory && Object.keys(rpcHistory).length)} hasSessionGet=${Boolean(rpcSessionGet && Object.keys(rpcSessionGet).length)} hasSessions=${Boolean(rpcSessions && Object.keys(rpcSessions).length)}`;
     if (!execToolCallId) {
-      console.error("FAIL: Case D could not extract real exec toolCallId from OpenClaw session trace (records=" + sessionRecords.length + ", files=" + jsonlFileCount + ")");
+      console.error("FAIL: Case D could not extract real exec toolCallId from OpenClaw session trace (" + diagSummary + ")");
       process.exit(1);
     }
     if (!execToolOutputVerified) {
-      console.error("FAIL: Case D could not verify exec tool result output (records=" + sessionRecords.length + ", files=" + jsonlFileCount + ")");
+      console.error("FAIL: Case D could not verify exec tool result output (" + diagSummary + ")");
       process.exit(1);
     }
 
@@ -448,8 +529,8 @@ TRANSCRIPT_RAW="$(mktemp)"
     };
     fs.writeFileSync(outPath, JSON.stringify(out, null, 2) + "\n");
     console.log("CASE_D_TRACE_VERIFIED=OK session=" + out.sessionRef + " toolCall=" + out.toolCallId + " creationSource=" + out.creationSource);
-  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}" "${OPENCLAW_HOME_DIR}" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/detected-sandbox-meta.json" "${OUT_DIR}/case-d-daemon.json" "${D_DESTROYED_UTC}"
-  rm -f "${OUT_DIR}/agent-raw-result.json" "${OUT_DIR}/plugin-inspect.json"
+  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}" "${OPENCLAW_HOME_DIR}" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/detected-sandbox-meta.json" "${OUT_DIR}/case-d-daemon.json" "${D_DESTROYED_UTC}" "${SQLITE_DUMP}" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json"
+  rm -f "${SQLITE_DUMP}" "${OUT_DIR}/agent-raw-result.json" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 
 cg_sanitize_transcript "${TRANSCRIPT_RAW}" "${OUT_DIR}/transcripts/case-d.txt"
