@@ -26,6 +26,12 @@ OLLAMA_PID=""
 WATCHER_PID=""
 
 cleanup_d() {
+  local rc=$?
+  if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
+    echo "--- Case D failure transcript (sanitized tail) ---" >&2
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/stderr 2>/dev/null || tail -n 100 "${TRANSCRIPT_RAW}" >&2
+  fi
+  rm -f "${TRANSCRIPT_RAW:-}"
   [[ -n "${WATCHER_PID}" ]] && kill "${WATCHER_PID}" 2>/dev/null || true
   [[ -n "${GATEWAY_PID}" ]] && kill "${GATEWAY_PID}" 2>/dev/null || true
   [[ -n "${OLLAMA_PID}" ]] && kill "${OLLAMA_PID}" 2>/dev/null || true
@@ -51,11 +57,8 @@ TRANSCRIPT_RAW="$(mktemp)"
   openclaw plugins install "npm:@openclaw/openshell-sandbox@${OPENCLAW_VERSION}" --pin
   cg_disk_checkpoint "${OUT_DIR}/disk-checkpoints.jsonl" "post_openclaw_install"
 
-  echo "=== Case D.2: Install CPU-only Ollama and pull ${OLLAMA_MODEL} ==="
-  OLLAMA_TGZ="/tmp/ollama-linux-amd64.tgz"
-  curl -fsSL https://ollama.com/download/ollama-linux-amd64.tgz -o "${OLLAMA_TGZ}"
-  sudo tar -C /usr -xzf "${OLLAMA_TGZ}"
-  rm -f "${OLLAMA_TGZ}"
+  echo "=== Case D.2: Install Ollama and pull ${OLLAMA_MODEL} ==="
+  curl -fsSL https://ollama.com/install.sh | sh
 
   OLLAMA_HOST="127.0.0.1:11434" OLLAMA_NUM_PARALLEL=1 nohup ollama serve > /tmp/ollama.log 2>&1 &
   OLLAMA_PID=$!
@@ -150,13 +153,21 @@ EOF
   openclaw plugins inspect openshell --runtime --json > "${OUT_DIR}/plugin-inspect.json"
 
   echo "=== Case D.4: Watch for newly created plugin sandbox and run single OpenClaw turn for R17 ==="
-  BEFORE_SANDBOXES="$(openshell sandbox list --output json 2>/dev/null || echo '[]')"
+  list_sandboxes_sdk() {
+    node --input-type=module -e '
+      import { LiveOpenShellAdapter } from "./dist/host/sdk-adapter.js";
+      const a = await LiveOpenShellAdapter.connectMtls({ gateway: process.argv[1], mtlsDir: process.argv[2] });
+      const list = await a.listSandboxes("default");
+      console.log(JSON.stringify(list.map((s) => ({ id: s.id || s.sandboxId || s.name, name: s.name }))));
+    ' "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}"
+  }
+  BEFORE_SANDBOXES="$(list_sandboxes_sdk 2>/dev/null || echo '[]')"
 
-  # Host watcher detects the freshly created plugin sandbox via before/after diff and runs ClauseGate daemon
+  # Host watcher detects the freshly created plugin sandbox via SDK before/after diff and runs ClauseGate daemon
   (
     set -euo pipefail
     for _ in $(seq 1 120); do
-      NOW_SANDBOXES="$(openshell sandbox list --output json 2>/dev/null || echo '[]')"
+      NOW_SANDBOXES="$(list_sandboxes_sdk 2>/dev/null || echo '[]')"
       NEW_NAME="$(node --input-type=module -e '
         const before = JSON.parse(process.argv[1]);
         const after = JSON.parse(process.argv[2]);

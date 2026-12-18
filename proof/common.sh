@@ -4,6 +4,8 @@ set -euo pipefail
 export OPENSHELL_VERSION="0.1.12"
 export OPENSHELL_DEB_SHA256="569556584c17f2a4e79a99ccf2ab0699a513819f640913b204715966ff1d7384"
 export OPENSHELL_GATEWAY_URL="https://127.0.0.1:17670"
+export OPENSHELL_LOCAL_TLS_DIR="${HOME}/.local/state/openshell/tls"
+export CG_MTLS_DIR="${HOME}/.config/openshell/gateways/openshell/mtls"
 export CG_IMAGE_TAG="cg-sandbox:latest"
 export CG_DISK_BUDGET_DELTA_BYTES="12000000000"
 export CG_DISK_MIN_HEADROOM_BYTES="1000000000"

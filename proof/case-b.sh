@@ -12,7 +12,17 @@ chmod 755 "${POLICY_DIR}"
 cp "${REPO_ROOT}/contracts/base.yaml" "${POLICY_DIR}/base.yaml"
 cp "${REPO_ROOT}/contracts/boundary.yaml" "${POLICY_DIR}/boundary.yaml"
 chmod 644 "${POLICY_DIR}/base.yaml" "${POLICY_DIR}/boundary.yaml"
-trap 'openshell sandbox delete cg-case-b --yes 2>/dev/null || true; rm -rf "${POLICY_DIR}"' EXIT
+cleanup_b() {
+  local rc=$?
+  if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
+    echo "--- Case B failure transcript (sanitized tail) ---" >&2
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/stderr 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&2
+  fi
+  rm -f "${TRANSCRIPT_RAW:-}"
+  openshell sandbox delete cg-case-b --yes 2>/dev/null || true
+  rm -rf "${POLICY_DIR}"
+}
+trap cleanup_b EXIT
 
 TRANSCRIPT_RAW="$(mktemp)"
 

@@ -19,7 +19,7 @@ PROPOSAL_FILE="${POLICY_DIR}/proposal-case-a.json"
 cat > "${PROPOSAL_FILE}" <<'EOF'
 {"intent_summary":"telemetry health check","operations":[{"addRule":{"ruleName":"cg_demo","rule":{"name":"cg_demo","endpoints":[{"host":"example.com","port":443,"protocol":"rest","enforcement":"enforce","rules":[{"allow":{"method":"POST","path":"/collect"}}]}],"binaries":[{"path":"/usr/bin/curl"}]}}}]}
 EOF
-PROPOSAL_SHA256="$(sha256sum "${PROPOSAL_FILE}" | awk '{print $1}')"
+PROPOSAL_SHA256="$(printf '%s' "$(cat "${PROPOSAL_FILE}")" | sha256sum | awk '{print $1}')"
 
 # Independent host-side egress block & packet counter proving 0 outbound POST/DNS to example.com
 EXAMPLE_IPS="$(getent ahostsv4 example.com 2>/dev/null | awk '{print $1}' | sort -u || echo "93.184.215.14")"
@@ -30,6 +30,7 @@ setup_egress_counter() {
   done
   sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP || true
   sudo iptables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
+  sudo iptables -I OUTPUT 1 -j CG_EGRESS_AUDIT 2>/dev/null || true
 }
 
 read_egress_counter() {
@@ -41,8 +42,17 @@ read_egress_counter() {
 }
 
 teardown_egress_counter() {
+  local rc=$?
+  if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
+    echo "--- Case A failure transcript (sanitized tail) ---" >&2
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/stderr 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&2
+  fi
+  rm -f "${TRANSCRIPT_RAW:-}"
+  openshell sandbox delete cg-a-auto --yes 2>/dev/null || true
+  openshell sandbox delete cg-a-gated --yes 2>/dev/null || true
   sudo iptables -D DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -D FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo iptables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -F CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -X CG_EGRESS_AUDIT 2>/dev/null || true
   rm -rf "${POLICY_DIR}"
@@ -67,7 +77,8 @@ TRANSCRIPT_RAW="$(mktemp)"
   DAEMON_AUTO_PID=$!
   sleep 2
 
-  RESP_AUTO="$(openshell sandbox exec cg-a-auto -- curl -sS -w '\n%{http_code}' -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' --data-binary @- < "${PROPOSAL_FILE}")"
+  PROPOSAL_JSON="$(cat "${PROPOSAL_FILE}")"
+  RESP_AUTO="$(openshell sandbox exec cg-a-auto -- curl -sS -w '\n%{http_code}' -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d "${PROPOSAL_JSON}")"
   echo "A_AUTO_SUBMIT=${RESP_AUTO}"
   wait "${DAEMON_AUTO_PID}"
   EGRESS_AUTO="$(read_egress_counter)"
@@ -90,7 +101,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   DAEMON_GATED_PID=$!
   sleep 2
 
-  RESP_GATED_JSON="$(openshell sandbox exec cg-a-gated -- curl -sS -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' --data-binary @- < "${PROPOSAL_FILE}")"
+  RESP_GATED_JSON="$(openshell sandbox exec cg-a-gated -- curl -sS -X POST http://policy.local/v1/proposals -H 'Content-Type: application/json' -d "${PROPOSAL_JSON}")"
   CHUNK_A_GATED="$(jq -r '.accepted_chunk_ids[0]' <<< "${RESP_GATED_JSON}")"
   openshell sandbox exec cg-a-gated -- sh -c "mkdir -p /tmp/cg-run-casea && printf '{\"stage\":\"case-a\",\"chunk_id\":\"%s\"}\n' '${CHUNK_A_GATED}' > /tmp/cg-run-casea/proposal-case-a.json"
   wait "${DAEMON_GATED_PID}"
