@@ -299,9 +299,17 @@ def main() -> int:
             return 1
 
         # Step 9: Wait for independent host reload verification marker (sequencing only)
-        if not wait_for_marker(os.path.join(sync_dir, "host-verified"), 20.0, deadline):
+        verified_marker = os.path.join(sync_dir, "host-verified")
+        if not wait_for_marker(verified_marker, 30.0, deadline):
             print("BLOCKED: host reload verification marker not observed", file=sys.stderr)
             return 1
+        wait_hash = narrow_wait.get("candidate_effective_policy_hash")
+        if isinstance(wait_hash, str) and re.fullmatch(r"[0-9a-fA-F]{64}", wait_hash):
+            with open(verified_marker, "r", encoding="utf-8") as fh:
+                marker_hash = fh.read(128).strip()
+            if re.fullmatch(r"[0-9a-fA-F]{64}", marker_hash) and marker_hash.lower() != wait_hash.lower():
+                print("BLOCKED: host reload hash mismatch with /wait candidate hash", file=sys.stderr)
+                return 1
 
         # Step 10: Single retry GET on OSV in the same sandbox
         rc1, code1, body1 = run_curl_osv(advisory_id, deadline)

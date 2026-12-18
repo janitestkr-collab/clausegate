@@ -147,7 +147,10 @@ async function main() {
         imageDigest: imgMeta.imageDigest,
         curlSha256: imgMeta.curlSha256,
         ollamaModel: 'qwen3:4b-instruct-2507-q4_K_M',
-        ollamaManifestSha256: '0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0',
+        ollamaManifestSha256:
+          typeof caseDSession.ollamaManifestSha256 === 'string' && /^[0-9a-f]{64}$/.test(caseDSession.ollamaManifestSha256)
+            ? caseDSession.ollamaManifestSha256
+            : '0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0',
       },
       disk: {
         budgetDeltaBytes: '12000000000',
@@ -347,7 +350,14 @@ async function main() {
         rulesAfter: caseDDaemon.rulesAfter,
         decisions: caseDDaemon.decisions,
         eventSeqs: seqsD,
-        agentSession: caseDSession,
+        agentSession: {
+          model: caseDSession.model,
+          sessionRef: caseDSession.sessionRef,
+          toolCallId: caseDSession.toolCallId,
+          ticketId: caseDSession.ticketId,
+          returnedCve: caseDSession.returnedCve,
+          sanitizedOutput: caseDSession.sanitizedOutput,
+        },
       },
     },
     events,
@@ -377,6 +387,18 @@ async function main() {
       'The SHA-256 digest detects modifications against the published CI digest and is not a cryptographic publisher signature.',
     ],
   };
+
+  const failedCases = Object.entries(payload.cases)
+    .filter(([, c]) => c.status !== 'PASS')
+    .map(([k]) => k);
+  if (failedCases.length > 0 || !payload.run.disk.withinBudget) {
+    console.error('Refusing to seal bundle with failing cases or disk budget breach:', {
+      failedCases,
+      withinBudget: payload.run.disk.withinBudget,
+      completeness,
+    });
+    process.exit(1);
+  }
 
   const sealed = sealBundle(payload);
   const serialized = `${JSON.stringify(sealed, null, 2)}\n`;

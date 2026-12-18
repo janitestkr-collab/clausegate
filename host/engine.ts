@@ -173,7 +173,7 @@ export class ClauseGateEngine {
       requirePriorBroadRejection: opts.requirePriorBroadRejection ?? false,
       requireSupervisorLoadedEvent: opts.requireSupervisorLoadedEvent ?? true,
       requireBinaryIdentityEvidence: opts.requireBinaryIdentityEvidence ?? false,
-      reloadPollAttempts: opts.reloadPollAttempts ?? 15,
+      reloadPollAttempts: opts.reloadPollAttempts ?? 50,
       reloadPollIntervalMs: opts.reloadPollIntervalMs ?? 500,
       validationRetryAttempts: opts.validationRetryAttempts ?? 5,
       validationRetryIntervalMs: opts.validationRetryIntervalMs ?? 1_000,
@@ -1062,26 +1062,37 @@ export class ClauseGateEngine {
       return res;
     }
 
-    if (
-      this.opts.requireSupervisorLoadedEvent &&
-      !this.opts.logs.hasSandboxLoadedHash(sandbox.id, chunk.candidateEffectivePolicyHash)
-    ) {
-      await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
-      const res = this.buildResult({
-        sandbox,
-        chunk,
-        provenance,
-        state: 'QUARANTINED',
-        reason: `Supervisor CONFIG:LOADED event for hash ${chunk.candidateEffectivePolicyHash} not observed`,
-        proverReport,
-        candidateYaml,
-        candidateYamlSha256,
-        approveRpcCalled: true,
-        policyVersion: postConfig.version,
-        policyHash: postConfig.policyHash,
-      });
-      tracker.decidedChunks.set(chunk.id, res);
-      return res;
+    if (this.opts.requireSupervisorLoadedEvent) {
+      let loadedEventSeen = this.opts.logs.hasSandboxLoadedHash(
+        sandbox.id,
+        chunk.candidateEffectivePolicyHash,
+      );
+      const maxEventWaitAttempts = Math.max(1, Math.min(this.opts.reloadPollAttempts, 12));
+      for (let attempt = 1; !loadedEventSeen && attempt < maxEventWaitAttempts; attempt += 1) {
+        await sleep(this.opts.reloadPollIntervalMs);
+        loadedEventSeen = this.opts.logs.hasSandboxLoadedHash(
+          sandbox.id,
+          chunk.candidateEffectivePolicyHash,
+        );
+      }
+      if (!loadedEventSeen) {
+        await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
+        const res = this.buildResult({
+          sandbox,
+          chunk,
+          provenance,
+          state: 'QUARANTINED',
+          reason: `Supervisor CONFIG:LOADED event for hash ${chunk.candidateEffectivePolicyHash} not observed`,
+          proverReport,
+          candidateYaml,
+          candidateYamlSha256,
+          approveRpcCalled: true,
+          policyVersion: postConfig.version,
+          policyHash: postConfig.policyHash,
+        });
+        tracker.decidedChunks.set(chunk.id, res);
+        return res;
+      }
     }
 
     this.opts.logs.recordHostEvent({

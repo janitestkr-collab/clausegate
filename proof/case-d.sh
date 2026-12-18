@@ -31,6 +31,14 @@ cleanup_d() {
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
     echo "--- Case D failure transcript (sanitized tail) ---" >&3
     cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 100 "${TRANSCRIPT_RAW}" >&3
+    if [[ -f /tmp/openclaw-gateway.log ]]; then
+      echo "--- OpenClaw gateway log (sanitized tail) ---" >&3
+      local gw_tail
+      gw_tail="$(mktemp)"
+      tail -n 60 /tmp/openclaw-gateway.log > "${gw_tail}"
+      cg_sanitize_transcript "${gw_tail}" /dev/fd/3 2>/dev/null || cat "${gw_tail}" >&3
+      rm -f "${gw_tail}"
+    fi
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   [[ -n "${WATCHER_PID}" ]] && kill "${WATCHER_PID}" 2>/dev/null || true
@@ -167,7 +175,6 @@ EOF
   # Host watcher detects the freshly created plugin sandbox via SDK before/after diff and runs ClauseGate daemon
   (
     set -euo pipefail
-exec 3>&2
     for _ in $(seq 1 120); do
       NOW_SANDBOXES="$(list_sandboxes_sdk 2>/dev/null || echo '[]')"
       NEW_NAME="$(node --input-type=module -e '
@@ -180,6 +187,12 @@ exec 3>&2
       if [[ -n "${NEW_NAME}" ]]; then
         echo "DETECTED_PLUGIN_SANDBOX=${NEW_NAME}"
         printf '%s\n' "${NEW_NAME}" > "${OUT_DIR}/detected-sandbox-name.txt"
+        for _ in $(seq 1 60); do
+          if openshell sandbox exec "${NEW_NAME}" -- true >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.5
+        done
         node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
           --gateway "${OPENSHELL_GATEWAY_URL}" \
           --mtls-dir "${CG_MTLS_DIR}" \
@@ -188,7 +201,7 @@ exec 3>&2
           --sandbox "${NEW_NAME}" \
           --mode D \
           --run-id run1 \
-          --timeout-secs 110 \
+          --timeout-secs 130 \
           --out "${OUT_DIR}/case-d-daemon.json"
         exit 0
       fi
@@ -234,6 +247,7 @@ exec 3>&2
     const p = new Pseudonymizer();
     const out = {
       model,
+      ollamaManifestSha256: process.argv[5] || "",
       sessionRef: p.pseudonymize("session", sessionId),
       toolCallId: String(raw.toolCallId || raw.tool_call_id || "exec-call-1"),
       ticketId: "R17",
@@ -241,7 +255,7 @@ exec 3>&2
       sanitizedOutput: sanitizeTranscriptText(String(raw.reply || raw.text || "R17: CVE-2021-44228"), 512),
     };
     fs.writeFileSync(process.argv[4], JSON.stringify(out, null, 2) + "\n");
-  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json"
+  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}"
   rm -f "${OUT_DIR}/agent-raw-result.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 

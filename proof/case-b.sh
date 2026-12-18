@@ -15,6 +15,10 @@ cp "${REPO_ROOT}/contracts/boundary.yaml" "${POLICY_DIR}/boundary.yaml"
 chmod 644 "${POLICY_DIR}/base.yaml" "${POLICY_DIR}/boundary.yaml"
 cleanup_b() {
   local rc=$?
+  if [[ -n "${DAEMON_PID:-}" ]]; then
+    kill "${DAEMON_PID}" 2>/dev/null || true
+    wait "${DAEMON_PID}" 2>/dev/null || true
+  fi
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
     echo "--- Case B failure transcript (sanitized tail) ---" >&3
     cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
@@ -41,7 +45,7 @@ TRANSCRIPT_RAW="$(mktemp)"
     --sandbox cg-case-b \
     --mode B \
     --run-id caseb \
-    --timeout-secs 105 \
+    --timeout-secs 125 \
     --out "${OUT_DIR}/case-b.json" &
   DAEMON_PID=$!
 

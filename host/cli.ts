@@ -181,6 +181,8 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
     requirePriorBroadRejection: mode === 'B' || mode === 'D',
     requireSupervisorLoadedEvent: true,
     expectedBasePolicy,
+    reloadPollAttempts: 50,
+    reloadPollIntervalMs: 500,
   });
 
   const target = await engine.verifyTarget(workspace, sandboxName);
@@ -213,11 +215,6 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   })();
 
   const syncDir = `/tmp/cg-run-${runId}`;
-  if (mode === 'B' || mode === 'D') {
-    engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, true);
-    await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/gate-ready`, 'ready');
-  }
-
   const decisions: CaseRecord['decisions'] = [];
   const deadline = Date.now() + durationSec * 1_000;
   let broadAllowedSignaled = false;
@@ -225,6 +222,10 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   let mechanisticWaitStart = 0;
 
   try {
+    if (mode === 'B' || mode === 'D') {
+      engine.setMechanisticNoProposalWindow(workspace, sandboxName, sandbox.id, true);
+      await writeGuestSyncMarker(adapter, workspace, sandboxName, `${syncDir}/gate-ready`, 'ready');
+    }
     while (Date.now() < deadline) {
       if (isAutoMode) {
         // A-auto: read-only observation only, never mutate or approve/reject
@@ -282,7 +283,8 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
         }
         const results = await engine.reviewPendingChunks(workspace, sandboxName);
         for (const r of results) {
-          if (r.rejectRpcCalled || r.approveRpcCalled) {
+          if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
+            console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
             decisions.push(r.record);
           }
         }
@@ -298,6 +300,7 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
         const results = await engine.reviewPendingChunks(workspace, sandboxName);
         for (const r of results) {
           if (r.rejectRpcCalled || r.approveRpcCalled || r.state === 'QUARANTINED') {
+            console.log(`WATCH_DECISION mode=${mode} chunk=${r.record.chunkRef} state=${r.state} reason=${r.reason}`);
             decisions.push(r.record);
           }
           if (r.state === 'VERIFIED' && !hostVerifiedSignaled) {
