@@ -84,7 +84,7 @@ interface CompiledInspector {
 async function compileInspectorModules(): Promise<CompiledInspector> {
   const inspectorDir = path.resolve(process.cwd(), 'inspector');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'clausegate-r5-insp-'));
-  const tscBin = path.join(inspectorDir, 'node_modules', 'typescript', 'bin', 'tsc');
+  const tscBin = path.resolve(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc');
   execFileSync(
     process.execPath,
     [
@@ -761,14 +761,16 @@ test('R5 P1-8: sanitizeTranscriptStrict rejects duplicate JSON keys, re-serializ
     'A_AUTO_SUBMIT={"status":"submitted","accepted_chunks":1,"rejected_chunks":0,"accepted_count":1} http=202\n',
   );
 
-  // Confirm 4/4 real ci-bundle transcripts are unchanged by sanitizeTranscriptStrict (when present locally)
-  const ciBundleRoot = path.resolve(process.cwd(), '..', '_private-research', 'openclaw-r2', 'ci-bundle');
-  const transcriptPaths = [
-    path.join(ciBundleRoot, 'control', 'transcripts', 'case-a.txt'),
-    path.join(ciBundleRoot, 'control', 'transcripts', 'case-b.txt'),
-    path.join(ciBundleRoot, 'control', 'transcripts', 'case-c.txt'),
-    path.join(ciBundleRoot, 'agent', 'transcripts', 'case-d.txt'),
-  ];
+  // Confirm 4/4 real CI bundle transcripts are unchanged when CG_CI_BUNDLE_DIR is provided locally
+  const ciBundleRoot = process.env.CG_CI_BUNDLE_DIR ? path.resolve(process.env.CG_CI_BUNDLE_DIR) : '';
+  const transcriptPaths = ciBundleRoot
+    ? [
+        path.join(ciBundleRoot, 'control', 'transcripts', 'case-a.txt'),
+        path.join(ciBundleRoot, 'control', 'transcripts', 'case-b.txt'),
+        path.join(ciBundleRoot, 'control', 'transcripts', 'case-c.txt'),
+        path.join(ciBundleRoot, 'agent', 'transcripts', 'case-d.txt'),
+      ]
+    : [];
   let checkedCount = 0;
   for (const tp of transcriptPaths) {
     try {
