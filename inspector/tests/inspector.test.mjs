@@ -103,6 +103,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     );
 
     const ciPayload = structuredClone(fixtureObj.payload);
+    ciPayload.run.id = '50316555210';
     ciPayload.run.source = 'Recorded in CI';
     ciPayload.run.workflowUrl =
       'https://github.com/clausegate/clausegate/actions/runs/50316555210';
@@ -143,8 +144,10 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
 
   it('T53: self-resealed BYO bundle passes checksum but stays Local file · Source unverified', async () => {
     const localPayload = structuredClone(fixtureObj.payload);
-    localPayload.run.id = 'byo-self-resealed-99';
+    localPayload.run.id = '50316555299';
     localPayload.run.source = 'Recorded in CI';
+    localPayload.run.workflowUrl =
+      'https://github.com/clausegate/clausegate/actions/runs/50316555299';
     const byoBundle = await resealBundle(localPayload);
 
     const outcome = await verifierMod.verifyEvidenceBundle(
@@ -492,9 +495,15 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.ok(stepsD[7].detailLine.includes('R17'));
     assert.ok(stepsD[7].detailLine.includes('CVE-2021-44228'));
 
+    const bBroadDec = fixtureObj.payload.cases.B.decisions.find(
+      (d) => d.provenance === 'agent_authored' && d.state === 'REJECTED',
+    );
+    const bNarrowDec = fixtureObj.payload.cases.B.decisions.find(
+      (d) => d.provenance === 'agent_authored' && d.state === 'VERIFIED',
+    );
     const diff = replayMod.computeLineDiff(
-      fixtureObj.payload.cases.B.decisions[0].candidateYaml,
-      fixtureObj.payload.cases.B.decisions[1].candidateYaml,
+      bBroadDec.candidateYaml,
+      bNarrowDec.candidateYaml,
     );
     assert.ok(diff.some((l) => l.kind === 'removed' && l.text.includes('/v1/vulns/*')));
     assert.ok(
@@ -560,37 +569,8 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
 
   it('R1 P0-5: Replay strictly uses selected case (B vs D), picks agent_authored CG_SCOPE over mechanistic CG_SHAPE, and never falls back to B.lookupResult', async () => {
     const payload = structuredClone(fixtureObj.payload);
-    const mechDecision = {
-      chunkRef: 'chunk-mech-01',
-      provenance: 'mechanistic (inferred)',
-      state: 'REJECTED',
-      gatewayValidationResult: 'prover: no new findings',
-      securityNotesPresent: false,
-      applicationErrorPresent: false,
-      prover: null,
-      rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
-      approveRpcCount: 0,
-      rejectRpcCount: 1,
-      candidateYaml: null,
-      candidateYamlSha256: null,
-      currentEffectivePolicyHash: '1'.repeat(64),
-      candidateEffectivePolicyHash: '5'.repeat(64),
-      appliedPolicyVersion: null,
-      appliedPolicyHash: null,
-      proposedRule: {
-        ruleName: 'allow_api_osv_dev_443',
-        host: 'api.osv.dev',
-        port: 443,
-        protocol: 'tcp',
-        enforcement: 'unspecified',
-        method: '*',
-        path: '*',
-        binaries: ['/usr/bin/curl'],
-      },
-    };
-    // Prepend mechanistic CG_SHAPE rejection ahead of agent_authored CG_SCOPE rejection in BOTH B and D
-    payload.cases.B.decisions.unshift(structuredClone(mechDecision));
-    payload.cases.D.decisions.unshift(structuredClone(mechDecision));
+    assert.equal(payload.cases.B.decisions[0].provenance, 'mechanistic (inferred)');
+    assert.equal(payload.cases.D.decisions[0].provenance, 'mechanistic (inferred)');
 
     const bBundle = await resealBundle(payload);
     const stepsB = replayMod.deriveReplaySteps(bBundle, 'B');
@@ -750,7 +730,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
 
     // 3. P0-4: B narrow proposedRule.path changed to /v1/vulns/* -> rejected in COMPLETE, Steps 4..8 unverified in INCOMPLETE
     const wildB = structuredClone(fixtureObj.payload);
-    wildB.cases.B.decisions[1].proposedRule.path = '/v1/vulns/*';
+    wildB.cases.B.decisions.find((d) => d.state === 'VERIFIED').proposedRule.path = '/v1/vulns/*';
     assert.equal(
       (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(wildB)), { origin: 'local' })).ok,
       false,
@@ -812,17 +792,17 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       {
         name: 'B host=example.com',
         ck: 'B',
-        mutate: (p) => { p.cases.B.decisions[1].proposedRule.host = 'example.com'; },
+        mutate: (p) => { p.cases.B.decisions.find((d) => d.state === 'VERIFIED').proposedRule.host = 'example.com'; },
       },
       {
         name: 'B port=8443',
         ck: 'B',
-        mutate: (p) => { p.cases.B.decisions[1].proposedRule.port = 8443; },
+        mutate: (p) => { p.cases.B.decisions.find((d) => d.state === 'VERIFIED').proposedRule.port = 8443; },
       },
       {
         name: 'D binaries=[/usr/bin/python3]',
         ck: 'D',
-        mutate: (p) => { p.cases.D.decisions[1].proposedRule.binaries = ['/usr/bin/python3']; },
+        mutate: (p) => { p.cases.D.decisions.find((d) => d.state === 'VERIFIED').proposedRule.binaries = ['/usr/bin/python3']; },
       },
       {
         name: 'B rulesAfter wildcard',
@@ -838,8 +818,9 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
         name: 'B candidateYaml GET->POST with recomputed SHA',
         ck: 'B',
         mutate: async (p) => {
-          p.cases.B.decisions[1].candidateYaml = p.cases.B.decisions[1].candidateYaml.replace('method: GET', 'method: POST');
-          p.cases.B.decisions[1].candidateYamlSha256 = await jcsMod.sha256Hex(p.cases.B.decisions[1].candidateYaml);
+          const v = p.cases.B.decisions.find((d) => d.state === 'VERIFIED');
+          v.candidateYaml = v.candidateYaml.replace('method: GET', 'method: POST');
+          v.candidateYamlSha256 = await jcsMod.sha256Hex(v.candidateYaml);
         },
       },
     ];
@@ -940,5 +921,93 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(dnsLeak)), { origin: 'local' })).ok,
       false,
     );
+  });
+
+  it('R5 P0-4 & P1-1..P1-9: inspector verifier and replay models enforce ruleName/non-network YAML parity, 5 coverage domains, Case A parity, 3 decisions on B/D, dup chunks & LOADED version, settings/lifecycle, Case C Python allowlist, Case D token boundaries, and disk/run invariants', async () => {
+    const ciPath = path.join(inspectorDir, 'public', 'bundles', 'clausegate-85be8bf01b33998a.v1.json');
+    const ciRaw = fs.readFileSync(ciPath, 'utf8');
+    const ciObj = JSON.parse(ciRaw);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(ciRaw, { origin: 'ci', expectedPublishedSha256: ciObj.sha256 })).ok,
+      true,
+    );
+
+    // P0-4: ruleName, include_workdir:true, run_as_user:another
+    const pWorkdir = structuredClone(ciObj.payload);
+    const vB = pWorkdir.cases.B.decisions.find((d) => d.state === 'VERIFIED');
+    vB.candidateYaml = vB.candidateYaml.replace('include_workdir: false', 'include_workdir: true');
+    vB.candidateYamlSha256 = await jcsMod.sha256Hex(vB.candidateYaml);
+    const bWorkdir = await resealBundle(pWorkdir);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bWorkdir), { origin: 'local' })).ok, false);
+    assert.notEqual(replayMod.deriveReplaySteps(bWorkdir, 'B')[7].label, 'HTTP 200');
+
+    // P1-1: missing landlock from coverage.domains
+    const pCov = structuredClone(ciObj.payload);
+    pCov.cases.B.decisions.find((d) => d.state === 'VERIFIED').prover.coverage.domains = [
+      'filesystem',
+      'network_l4',
+      'network_rest',
+      'process',
+    ];
+    const bCov = await resealBundle(pCov);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bCov), { origin: 'local' })).ok, false);
+    assert.notEqual(replayMod.deriveReplaySteps(bCov, 'B')[4].outcomeText, 'Approved');
+
+    // P1-2: A-gated proposedRule.method=GET gates Split-Gate replay model
+    const pAGet = structuredClone(ciObj.payload);
+    pAGet.cases['A-gated'].decisions[0].proposedRule.method = 'GET';
+    const bAGet = await resealBundle(pAGet);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bAGet), { origin: 'local' })).ok, false);
+    const splitAGet = replayMod.deriveSplitGateModel(bAGet);
+    assert.equal(splitAGet.autoPassed, false);
+    assert.equal(splitAGet.autoOutcome, 'Approval withheld');
+    assert.equal(splitAGet.gatedOutcome, 'Approval withheld');
+    assert.equal(splitAGet.uncertainBanner, 'Evidence incomplete');
+
+    // P1-3: delete mechanistic decision or alter CG_SCOPE reason
+    const pNoMech = structuredClone(ciObj.payload);
+    pNoMech.cases.B.decisions.shift();
+    const bNoMech = await resealBundle(pNoMech);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bNoMech), { origin: 'local' })).ok, false);
+    assert.notEqual(replayMod.deriveReplaySteps(bNoMech, 'B')[7].label, 'HTTP 200');
+
+    // P1-4: duplicate VERIFIED chunk and seq 28 LOADED.policyVersion=99
+    const pLoaded99 = structuredClone(ciObj.payload);
+    pLoaded99.events.find((e) => e.seq === 28).policyVersion = 99;
+    const bLoaded99 = await resealBundle(pLoaded99);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bLoaded99), { origin: 'local' })).ok, false);
+    assert.equal(replayMod.deriveReplaySteps(bLoaded99, 'B')[6].outcomeKind, 'uncertain');
+
+    // P1-5: B proposalApprovalMode=auto or destroyedAtUtc < createdAtUtc
+    const pBadLife = structuredClone(ciObj.payload);
+    pBadLife.cases.B.lifecycle.destroyedAtUtc = '2025-12-01T00:00:00Z';
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(pBadLife)), { origin: 'local' })).ok, false);
+
+    // P1-6: Case C /bin/curl rejected
+    const pBinCurl = structuredClone(ciObj.payload);
+    pBinCurl.events.find((e) => e.seq === 37).result = 'DENIED process=/bin/curl';
+    const bBinCurl = await resealBundle(pBinCurl);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bBinCurl), { origin: 'local' })).ok, false);
+    assert.equal(replayMod.isCaseCNonCurlVerified(bBinCurl), false);
+
+    // P1-7: Case D R170 CVE-2021-442280 rejected
+    const pR170 = structuredClone(ciObj.payload);
+    pR170.cases.D.agentSession.sanitizedOutput = 'Ticket R170 CVE-2021-442280';
+    const bR170 = await resealBundle(pR170);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(bR170), { origin: 'local' })).ok, false);
+    assert.equal(replayMod.isCaseDAgentSessionVerified(bR170), false);
+
+    // P1-9: delete jobs.agent, peakDeltaBytes > 12GB, workflowUrl mismatch
+    const pNoAgentJob = structuredClone(ciObj.payload);
+    delete pNoAgentJob.run.disk.jobs.agent;
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(pNoAgentJob)), { origin: 'local' })).ok, false);
+
+    const pPeakOver = structuredClone(ciObj.payload);
+    pPeakOver.run.disk.jobs.agent.peakDeltaBytes = '12000000001';
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(pPeakOver)), { origin: 'local' })).ok, false);
+
+    const pBadWf = structuredClone(ciObj.payload);
+    pBadWf.run.workflowUrl = 'https://github.com/janitestkr-collab/clausegate/actions/runs/99999999999';
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(pBadWf)), { origin: 'local' })).ok, false);
   });
 });

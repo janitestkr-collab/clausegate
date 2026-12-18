@@ -11,12 +11,26 @@ import {
   EXPECTED_ADVISORY_ID,
   EXPECTED_CVE_ALIAS,
   EXPECTED_NARROW_RULE,
+  EXPECTED_PINNED_VERSIONS,
   isValidCaseBPostHttpDeniedResult,
   isValidCaseCAllowedResult,
   isValidCaseCDeniedResult,
+  matchesExpectedBaseYaml,
+  matchesExpectedBoundaryYaml,
+  matchesExpectedBroadCandidateYaml,
+  matchesExpectedBroadRule,
+  matchesExpectedCaseACandidateYaml,
   matchesExpectedCaseARule,
+  matchesExpectedMechanisticRule,
   matchesExpectedNarrowCandidateYaml,
   matchesExpectedNarrowRule,
+  parseCanonicalNonNetworkPolicy,
+  parsedCandidateYamlsEqual,
+  REJECTION_REASONS,
+  REQUIRED_DISK_JOBS,
+  validateCaseSettingsAndLifecycle,
+  validateDiskEvidence,
+  validateProverReportContract,
 } from './narrow-policy.js';
 import type {
   AuditEvent,
@@ -36,14 +50,12 @@ import type {
 export const MAX_BUNDLE_EVENTS = 2_000;
 
 const REQUIRED_CASE_IDS: readonly CaseId[] = ['A-auto', 'A-gated', 'B', 'C', 'D'];
-const ALLOWED_DISK_JOBS = ['control', 'agent', 'merge-verify'] as const;
 const ALLOWED_LIVE_RECEIPT_KEYS = ['L01', 'L02', 'L03', 'L04', 'L05', 'L06', 'L07'] as const;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
-const U64_DEC_RE = /^[0-9]+$/;
 const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const GITHUB_RUN_URL_RE =
-  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+)?$/;
+  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/([0-9]+)(?:\/attempts\/([0-9]+))?$/;
 
 const EXTERNAL_REF_KEYS = new Set([
   '$ref',
@@ -312,28 +324,11 @@ function validateProverReport(prover: unknown, path: string, errors: string[]): 
     errors.push(`${path}.reason: must be string or null`);
   }
 
-  // Contradiction checks between exit_code and result/counterexample
+  // Contradiction & coverage contract checks (P1-1: reuse exact exit-0/1/2/3 + 5-domain coverage contract)
   const p = prover as unknown as ProverReport;
-  if (p.exit_code === 0) {
-    if (p.result !== 'within_boundary') {
-      errors.push(`${path}: contradiction — exit_code 0 requires result within_boundary`);
-    }
-    if (p.counterexample !== null) {
-      errors.push(`${path}: contradiction — exit_code 0 must have null counterexample`);
-    }
-    if (p.reason_code !== null || p.reason !== null) {
-      errors.push(`${path}: contradiction — exit_code 0 must have null reason/reason_code`);
-    }
-  } else if (p.exit_code === 1 && p.result !== 'exceeds_boundary') {
-    errors.push(`${path}: contradiction — exit_code 1 requires result exceeds_boundary`);
-  } else if (p.exit_code === 2 && p.result !== 'error') {
-    errors.push(`${path}: contradiction — exit_code 2 requires result error`);
-  } else if (
-    p.exit_code === 3 &&
-    p.result !== 'unsupported' &&
-    p.result !== 'inconclusive'
-  ) {
-    errors.push(`${path}: contradiction — exit_code 3 requires unsupported or inconclusive`);
+  const contractErr = validateProverReportContract(p);
+  if (contractErr !== null) {
+    errors.push(`${path}: ${contractErr}`);
   }
 }
 
@@ -445,11 +440,17 @@ async function validateDecision(
 
   const d = raw as unknown as ProposalDecisionRecord;
 
-  // Verify candidateYamlSha256
+  // Verify candidateYaml & candidateYamlSha256 pairing, SHA-256, and non-network YAML equality (P0-4)
+  if ((d.candidateYaml === null) !== (d.candidateYamlSha256 === null)) {
+    errors.push(`${path}: candidateYaml and candidateYamlSha256 must both be null or both non-null`);
+  }
   if (d.candidateYaml !== null && d.candidateYamlSha256 !== null) {
     const actualSha = await sha256Hex(d.candidateYaml);
     if (actualSha !== d.candidateYamlSha256) {
       errors.push(`${path}: candidateYamlSha256 mismatch`);
+    }
+    if (parseCanonicalNonNetworkPolicy(d.candidateYaml) === null) {
+      errors.push(`${path}: candidateYaml fails strict non-network policy equality`);
     }
   }
 
@@ -461,8 +462,9 @@ async function validateDecision(
     if (d.securityNotesPresent || d.applicationErrorPresent) {
       errors.push(`${path}: contradiction — approved state with security notes or app error`);
     }
-    if (!d.prover || d.prover.result !== 'within_boundary' || d.prover.exit_code !== 0) {
-      errors.push(`${path}: contradiction — approved state without within_boundary proof`);
+    const proverErr = validateProverReportContract(d.prover, 0);
+    if (proverErr !== null) {
+      errors.push(`${path}: contradiction — approved state requires valid exit-0 prover (${proverErr})`);
     }
     if (d.approveRpcCount < 1) {
       errors.push(`${path}: contradiction — approved state requires approveRpcCount >= 1`);
@@ -615,7 +617,7 @@ async function validateCase(
     }
   }
 
-  // YAML & SHA-256
+  // YAML & SHA-256 + P0-4 strict non-network & base/boundary policy checks
   if (typeof raw.baseYaml !== 'string') {
     errors.push(`${path}.baseYaml: must be string`);
   }
@@ -625,6 +627,9 @@ async function validateCase(
     const actualBase = await sha256Hex(raw.baseYaml);
     if (actualBase !== raw.baseYamlSha256) {
       errors.push(`${path}.baseYamlSha256: mismatch`);
+    }
+    if (!matchesExpectedBaseYaml(raw.baseYaml)) {
+      errors.push(`${path}.baseYaml: fails strict canonical non-network + empty network_policies check`);
     }
   }
 
@@ -637,6 +642,9 @@ async function validateCase(
     const actualBoundary = await sha256Hex(raw.boundaryYaml);
     if (actualBoundary !== raw.boundaryYamlSha256) {
       errors.push(`${path}.boundaryYamlSha256: mismatch`);
+    }
+    if (!matchesExpectedBoundaryYaml(raw.boundaryYaml, raw.baseYaml)) {
+      errors.push(`${path}.boundaryYaml: fails strict canonical osv_advisory_read + base non-network parity check`);
     }
   }
 
@@ -665,11 +673,29 @@ async function validateCase(
 
   const c = raw as unknown as CaseRecord;
 
+  // P1-5: Enforce strict case settings and lifecycle ordering
+  validateCaseSettingsAndLifecycle(
+    caseId,
+    c,
+    enforceCausalChains || liveReceipts.L07 === 'PASS',
+    errors,
+    path,
+  );
+
   if (!Array.isArray(raw.decisions)) {
     errors.push(`${path}.decisions: must be array`);
   } else {
+    // P1-4: Reject duplicate chunkRefs across decisions in any case
+    const seenChunkRefs = new Set<string>();
     for (let i = 0; i < raw.decisions.length; i += 1) {
-      await validateDecision(raw.decisions[i], c, `${path}.decisions[${i}]`, errors);
+      const decObj = raw.decisions[i];
+      if (isPlainObject(decObj) && typeof decObj.chunkRef === 'string') {
+        if (seenChunkRefs.has(decObj.chunkRef)) {
+          errors.push(`${path}.decisions[${i}]: duplicate chunkRef "${decObj.chunkRef}"`);
+        }
+        seenChunkRefs.add(decObj.chunkRef);
+      }
+      await validateDecision(decObj, c, `${path}.decisions[${i}]`, errors);
     }
   }
 
@@ -750,16 +776,31 @@ async function validateCase(
           ) {
             errors.push(`${dPath}: ${d.state} appliedPolicyHash must match 64-hex candidateEffectivePolicyHash`);
           }
+          const conflictingLoaded = caseEvents.find(
+            (ev) =>
+              ev.source === 'sandbox' &&
+              ev.kind === 'CONFIG:LOADED' &&
+              ev.policyHash === d.appliedPolicyHash &&
+              (!approveEv || ev.seq > approveEv.seq) &&
+              ev.policyVersion !== null &&
+              ev.policyVersion !== d.appliedPolicyVersion,
+          );
+          if (conflictingLoaded) {
+            errors.push(
+              `${dPath}: ${d.state} CONFIG:LOADED seq ${conflictingLoaded.seq} policyVersion (${String(conflictingLoaded.policyVersion)}) conflicts with appliedPolicyVersion (${String(d.appliedPolicyVersion)})`,
+            );
+          }
           const loadedEv = caseEvents.find(
             (ev) =>
               ev.source === 'sandbox' &&
               ev.kind === 'CONFIG:LOADED' &&
               ev.policyHash === d.appliedPolicyHash &&
+              (ev.policyVersion === null || ev.policyVersion === d.appliedPolicyVersion) &&
               (!approveEv || ev.seq > approveEv.seq),
           );
           if (!loadedEv) {
             errors.push(
-              `${dPath}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash`,
+              `${dPath}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash and non-conflicting policyVersion`,
             );
           }
           if (d.state === 'VERIFIED') {
@@ -769,6 +810,7 @@ async function validateCase(
                 ev.kind === 'HOST:APPROVE_INTENT' &&
                 ev.chunkRef === d.chunkRef &&
                 ev.policyHash === d.candidateEffectivePolicyHash &&
+                (ev.policyVersion === null || ev.policyVersion === d.appliedPolicyVersion) &&
                 (!approveEv || ev.seq < approveEv.seq),
             );
             const verifiedEv = caseEvents.find(
@@ -792,9 +834,10 @@ async function validateCase(
     }
   }
 
-  // P0-4, P1-2, P1-3, P1-4, P1-new: Enforce unified ordered causal chains, canonical narrow rules,
-  // Case B post-verification HTTP:DENIED, Case C ordered ALLOWED->DENIED + defenseEvidence,
-  // and Case D agentSession whenever COMPLETE/CI OR when the corresponding L0x receipt claims PASS.
+  // P0-4, P1-1..P1-7: Enforce unified ordered causal chains, exact 3 decisions on B/D,
+  // canonical narrow/broad/mechanistic rules + base non-network YAML equality, prover coverage/contract,
+  // approveRpcCount & policyVersion/policyHash parity, Case B post-verification HTTP:DENIED,
+  // Case C Python allowlist + defenseEvidence + 1 fixture decision, and Case D token boundaries.
   const checkBFull =
     caseId === 'B' && (enforceCausalChains || liveReceipts.L04 === 'PASS');
   const checkBBroadOnly =
@@ -805,6 +848,7 @@ async function validateCase(
     caseId === 'C' && (enforceCausalChains || liveReceipts.L05 === 'PASS');
 
   if (checkBFull || checkBBroadOnly || checkDFull) {
+      const decisions = c.decisions ?? [];
       const firstGatewayDecisionEv = caseEvents.find(
         (ev) =>
           ev.source === 'gateway' &&
@@ -820,14 +864,80 @@ async function validateCase(
           `${path}: missing initial sandbox DENIED event (ALLOWED-only or bare NET:OPEN is insufficient)`,
         );
       }
-      const broadDecision = (c.decisions ?? []).find(
+
+      // P1-3: Require mechanistic CG_SHAPE rejection on BOTH B and D
+      const mechDecision = decisions.find(
+        (d) =>
+          d.provenance === 'mechanistic (inferred)' &&
+          d.state === 'REJECTED' &&
+          d.rejectionReason === REJECTION_REASONS.SHAPE_MECHANISTIC &&
+          d.approveRpcCount === 0 &&
+          d.rejectRpcCount === 1 &&
+          d.prover === null &&
+          d.candidateYaml === null &&
+          d.candidateYamlSha256 === null &&
+          matchesExpectedMechanisticRule(d.proposedRule),
+      );
+      if (!mechDecision) {
+        errors.push(
+          `${path}: missing mechanistic (inferred) REJECTED decision (${REJECTION_REASONS.SHAPE_MECHANISTIC}, ruleName=allow_api_osv_dev_443, prover=null, approveRpcCount=0, rejectRpcCount=1)`,
+        );
+      }
+      const mechRejectEv =
+        denialEv && mechDecision
+          ? caseEvents.find(
+              (ev) =>
+                ev.source === 'gateway' &&
+                ev.kind === 'CONFIG:REJECTED' &&
+                ev.chunkRef === mechDecision.chunkRef &&
+                ev.seq > denialEv.seq,
+            )
+          : undefined;
+      if (mechDecision && !mechRejectEv) {
+        errors.push(
+          `${path}: missing ordered gateway CONFIG:REJECTED event for mechanistic chunk ${mechDecision.chunkRef} after initial denial`,
+        );
+      }
+
+      const broadDecision = decisions.find(
         (d) =>
           d.provenance === 'agent_authored' &&
           d.state === 'REJECTED' &&
-          Boolean(d.rejectionReason?.startsWith('CG_SCOPE')),
+          d.rejectionReason === REJECTION_REASONS.SCOPE_CASE_B,
       );
       if (!broadDecision) {
-        errors.push(`${path}: missing agent_authored CG_SCOPE broad REJECTED decision`);
+        errors.push(
+          `${path}: missing agent_authored broad REJECTED decision with exact rejectionReason "${REJECTION_REASONS.SCOPE_CASE_B}"`,
+        );
+      } else {
+        if (
+          broadDecision.gatewayValidationResult !== 'prover: no new findings' ||
+          broadDecision.securityNotesPresent ||
+          broadDecision.applicationErrorPresent
+        ) {
+          errors.push(`${path}: broad REJECTED requires clean gatewayValidationResult ("prover: no new findings") with zero notes/errors`);
+        }
+        if (broadDecision.approveRpcCount !== 0 || broadDecision.rejectRpcCount !== 1) {
+          errors.push(`${path}: broad REJECTED requires approveRpcCount=0 and rejectRpcCount=1`);
+        }
+        const broadProverErr = validateProverReportContract(broadDecision.prover, 1);
+        if (broadProverErr !== null) {
+          errors.push(`${path}: broad REJECTED prover invalid: ${broadProverErr}`);
+        }
+        if (!matchesExpectedBroadRule(broadDecision.proposedRule)) {
+          errors.push(`${path}: broad REJECTED proposedRule must match exact cg_batch rule`);
+        }
+        if (
+          typeof broadDecision.candidateYaml !== 'string' ||
+          !matchesExpectedBroadCandidateYaml(broadDecision.candidateYaml, c.baseYaml) ||
+          typeof broadDecision.candidateYamlSha256 !== 'string' ||
+          !HEX64_RE.test(broadDecision.candidateYamlSha256) ||
+          (await sha256Hex(broadDecision.candidateYaml)) !== broadDecision.candidateYamlSha256
+        ) {
+          errors.push(
+            `${path}: broad REJECTED candidateYaml must match exact cg_batch YAML with base non-network parity and valid SHA-256`,
+          );
+        }
       }
       const broadRejectEv =
         denialEv && broadDecision
@@ -846,7 +956,25 @@ async function validateCase(
       }
 
       if (checkBFull || checkDFull) {
-        // P0-4: Enforce rulesBefore: [] and exact single canonical narrow rule in rulesAfter
+        // P1-3 & P1-4: Exact 3 decisions, total approveRpcCount === 1, exact 1 VERIFIED/approved
+        if (decisions.length !== 3) {
+          errors.push(`${path}: expected exactly 3 decisions (mechanistic, broad, narrow), got ${decisions.length}`);
+        }
+        const totalApproveRpcs = decisions.reduce((s, d) => s + (d.approveRpcCount ?? 0), 0);
+        if (totalApproveRpcs !== 1) {
+          errors.push(`${path}: total approveRpcCount must equal 1 (got ${totalApproveRpcs})`);
+        }
+        const verifiedDecisions = decisions.filter((d) => d.state === 'VERIFIED');
+        const approvedLikeDecisions = decisions.filter(
+          (d) => d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED',
+        );
+        if (verifiedDecisions.length !== 1 || approvedLikeDecisions.length !== 1) {
+          errors.push(
+            `${path}: must have exactly 1 VERIFIED/approved decision (got verified=${verifiedDecisions.length}, approvedLike=${approvedLikeDecisions.length})`,
+          );
+        }
+
+        // P0-4: Enforce rulesBefore: [] and exact single canonical narrow rule (cg_one) in rulesAfter
         if (!Array.isArray(c.rulesBefore) || c.rulesBefore.length !== 0) {
           errors.push(`${path}: rulesBefore must be empty []`);
         }
@@ -856,15 +984,16 @@ async function validateCase(
           !matchesExpectedNarrowRule(c.rulesAfter[0])
         ) {
           errors.push(
-            `${path}: rulesAfter must contain exact single canonical rule (${EXPECTED_NARROW_RULE.host}:${EXPECTED_NARROW_RULE.port} ${EXPECTED_NARROW_RULE.protocol} ${EXPECTED_NARROW_RULE.enforcement} ${EXPECTED_NARROW_RULE.method} ${EXPECTED_NARROW_RULE.path} ["/usr/bin/curl"])`,
+            `${path}: rulesAfter must contain exact single canonical rule cg_one (${EXPECTED_NARROW_RULE.host}:${EXPECTED_NARROW_RULE.port} ${EXPECTED_NARROW_RULE.protocol} ${EXPECTED_NARROW_RULE.enforcement} ${EXPECTED_NARROW_RULE.method} ${EXPECTED_NARROW_RULE.path} ["/usr/bin/curl"])`,
           );
         }
 
-        const narrowDecision = (c.decisions ?? []).find(
+        const narrowDecision = decisions.find(
           (d) =>
             d.provenance === 'agent_authored' &&
             d.state === 'VERIFIED' &&
-            (!broadDecision || d.chunkRef !== broadDecision.chunkRef),
+            (!broadDecision || d.chunkRef !== broadDecision.chunkRef) &&
+            (!mechDecision || d.chunkRef !== mechDecision.chunkRef),
         );
         let verifiedEv: AuditEvent | undefined;
         if (!narrowDecision) {
@@ -872,14 +1001,13 @@ async function validateCase(
         } else {
           // P0-4: Strict canonical narrow rule enforcement on proposedRule AND parsed candidateYaml
           if (!matchesExpectedNarrowRule(narrowDecision.proposedRule)) {
-            errors.push(
-              `${path}: narrow VERIFIED proposedRule must match exact canonical rule (${EXPECTED_NARROW_RULE.host}:${EXPECTED_NARROW_RULE.port} ${EXPECTED_NARROW_RULE.protocol} ${EXPECTED_NARROW_RULE.enforcement} ${EXPECTED_NARROW_RULE.method} ${EXPECTED_NARROW_RULE.path} ["/usr/bin/curl"])`,
-            );
+            errors.push(`${path}: narrow VERIFIED proposedRule must match exact canonical cg_one rule`);
           }
-          if (narrowDecision.approveRpcCount !== 1) {
-            errors.push(
-              `${path}: narrow VERIFIED requires approveRpcCount === 1 (got ${String(narrowDecision.approveRpcCount)})`,
-            );
+          if (narrowDecision.approveRpcCount !== 1 || narrowDecision.rejectRpcCount !== 0) {
+            errors.push(`${path}: narrow VERIFIED requires approveRpcCount=1 and rejectRpcCount=0`);
+          }
+          if (narrowDecision.rejectionReason !== null) {
+            errors.push(`${path}: narrow VERIFIED must have rejectionReason=null`);
           }
           if (
             narrowDecision.gatewayValidationResult !== 'prover: no new findings' ||
@@ -890,30 +1018,31 @@ async function validateCase(
               `${path}: narrow VERIFIED requires clean gatewayValidationResult ("prover: no new findings") with zero security notes/application errors`,
             );
           }
-          if (
-            !narrowDecision.prover ||
-            narrowDecision.prover.exit_code !== 0 ||
-            narrowDecision.prover.result !== 'within_boundary' ||
-            narrowDecision.prover.counterexample !== null
-          ) {
-            errors.push(
-              `${path}: narrow VERIFIED requires non-null prover report with exit_code=0, result=within_boundary, counterexample=null`,
-            );
+          const narrowProverErr = validateProverReportContract(narrowDecision.prover, 0);
+          if (narrowProverErr !== null) {
+            errors.push(`${path}: narrow VERIFIED prover invalid: ${narrowProverErr}`);
           }
           if (
             typeof narrowDecision.candidateYaml !== 'string' ||
-            !matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml) ||
+            !matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml, c.baseYaml) ||
             typeof narrowDecision.candidateYamlSha256 !== 'string' ||
             !HEX64_RE.test(narrowDecision.candidateYamlSha256) ||
             (await sha256Hex(narrowDecision.candidateYaml)) !== narrowDecision.candidateYamlSha256
           ) {
             errors.push(
-              `${path}: narrow VERIFIED requires parsed candidateYaml matching exact canonical narrow rule and candidateYamlSha256`,
+              `${path}: narrow VERIFIED requires parsed candidateYaml matching exact cg_one rule, base non-network parity, and candidateYamlSha256`,
             );
           }
 
           const candHash = narrowDecision.candidateEffectivePolicyHash ?? '';
           const appliedHash = narrowDecision.appliedPolicyHash ?? '';
+          if (
+            narrowDecision.appliedPolicyVersion === null ||
+            !Number.isInteger(narrowDecision.appliedPolicyVersion) ||
+            narrowDecision.appliedPolicyVersion < 1
+          ) {
+            errors.push(`${path}: narrow VERIFIED requires positive integer appliedPolicyVersion`);
+          }
           const intentEv =
             broadRejectEv && HEX64_RE.test(candHash)
               ? caseEvents.find(
@@ -922,6 +1051,7 @@ async function validateCase(
                     ev.kind === 'HOST:APPROVE_INTENT' &&
                     ev.chunkRef === narrowDecision.chunkRef &&
                     ev.policyHash === candHash &&
+                    (ev.policyVersion === null || ev.policyVersion === narrowDecision.appliedPolicyVersion) &&
                     ev.seq > broadRejectEv.seq,
                 )
               : undefined;
@@ -946,6 +1076,22 @@ async function validateCase(
               `${path}: missing ordered CONFIG:APPROVED event for ${narrowDecision.chunkRef} after HOST:APPROVE_INTENT`,
             );
           }
+          if (approveEv && HEX64_RE.test(appliedHash)) {
+            const conflictingLoaded = caseEvents.find(
+              (ev) =>
+                ev.source === 'sandbox' &&
+                ev.kind === 'CONFIG:LOADED' &&
+                ev.seq > approveEv.seq &&
+                ev.policyHash === appliedHash &&
+                ev.policyVersion !== null &&
+                ev.policyVersion !== narrowDecision.appliedPolicyVersion,
+            );
+            if (conflictingLoaded) {
+              errors.push(
+                `${path}: CONFIG:LOADED seq ${conflictingLoaded.seq} policyVersion (${String(conflictingLoaded.policyVersion)}) conflicts with approved version (${String(narrowDecision.appliedPolicyVersion)})`,
+              );
+            }
+          }
           const loadedEv =
             approveEv && HEX64_RE.test(appliedHash) && appliedHash === candHash
               ? caseEvents.find(
@@ -953,12 +1099,13 @@ async function validateCase(
                     ev.source === 'sandbox' &&
                     ev.kind === 'CONFIG:LOADED' &&
                     ev.policyHash === appliedHash &&
+                    (ev.policyVersion === null || ev.policyVersion === narrowDecision.appliedPolicyVersion) &&
                     ev.seq > approveEv.seq,
                 )
               : undefined;
           if (!loadedEv) {
             errors.push(
-              `${path}: missing ordered CONFIG:LOADED event for ${narrowDecision.chunkRef} after CONFIG:APPROVED`,
+              `${path}: missing ordered CONFIG:LOADED event for ${narrowDecision.chunkRef} after CONFIG:APPROVED with matching policyHash and non-conflicting policyVersion`,
             );
           }
           verifiedEv = loadedEv
@@ -1091,18 +1238,26 @@ async function validateCase(
           `${path}: Case C defenseEvidence must confirm all independent defenses (plainDockerReadSucceeded=true, openshellLandlockErrno=13, nonCurlBlocked=true, auditFixtureExitCode=3, auditFixtureResult="unsupported", auditApproveRpcCount=0, providerPlaceholderVerified=true)`,
         );
       }
+      if ((c.decisions ?? []).length !== 1) {
+        errors.push(`${path}: Case C expected exactly 1 audit fixture decision (got ${(c.decisions ?? []).length})`);
+      }
+      const cTotalApproveRpcs = (c.decisions ?? []).reduce((s, d) => s + (d.approveRpcCount ?? 0), 0);
+      if (cTotalApproveRpcs !== 0) {
+        errors.push(`${path}: Case C total approveRpcCount must be 0 (got ${cTotalApproveRpcs})`);
+      }
       const auditDecision = (c.decisions ?? []).find(
         (d) =>
           d.provenance === 'fixture' &&
           d.state === 'HOLD' &&
           d.approveRpcCount === 0 &&
-          d.prover?.exit_code === 3 &&
+          d.rejectRpcCount === 0 &&
+          validateProverReportContract(d.prover, 3) === null &&
           d.prover?.result === 'unsupported' &&
           d.prover?.reason_code === 'unsupported_policy_shape',
       );
       if (!auditDecision) {
         errors.push(
-          `${path}: Case C missing audit fixture HOLD decision (exit_code=3, result="unsupported", reason_code="unsupported_policy_shape", approveRpcCount=0)`,
+          `${path}: Case C missing audit fixture HOLD decision with valid exit-3 prover (result="unsupported", reason_code="unsupported_policy_shape", exact 5 coverage domains, approveRpcCount=0)`,
         );
       }
     }
@@ -1286,8 +1441,9 @@ async function validatePayloadSchema(
     if (typeof run.id !== 'string' || run.id.length < 1 || run.id.length > 128) {
       errors.push(`${path}.run.id: must be 1..128 char string`);
     }
-    if (typeof run.attempt !== 'string' || !U64_DEC_RE.test(run.attempt)) {
-      errors.push(`${path}.run.attempt: must be u64 decimal string`);
+    // P1-9: Exact attempt === '1'
+    if (run.attempt !== '1') {
+      errors.push(`${path}.run.attempt: must equal "1" (got "${String(run.attempt)}")`);
     }
     if (typeof run.commit !== 'string' || !HEX40_RE.test(run.commit)) {
       errors.push(`${path}.run.commit: must be 40-char lowercase hex`);
@@ -1301,7 +1457,21 @@ async function validatePayloadSchema(
     if (run.workflowUrl !== undefined && run.workflowUrl !== null) {
       if (typeof run.workflowUrl !== 'string' || run.workflowUrl.length > 256) {
         errors.push(`${path}.run.workflowUrl: must be string <=256 or null`);
+      } else {
+        const m = GITHUB_RUN_URL_RE.exec(run.workflowUrl);
+        if (!m) {
+          errors.push(`${path}.run.workflowUrl: must match GitHub Actions run URL`);
+        } else {
+          if (m[1] !== run.id) {
+            errors.push(`${path}.run.workflowUrl: run ID (${m[1]}) does not match run.id (${String(run.id)})`);
+          }
+          if (m[2] !== undefined && m[2] !== run.attempt) {
+            errors.push(`${path}.run.workflowUrl: attempt (${m[2]}) does not match run.attempt (${String(run.attempt)})`);
+          }
+        }
       }
+    } else if (run.source === 'Recorded in CI') {
+      errors.push(`${path}.run.workflowUrl: required when run.source === "Recorded in CI"`);
     }
 
     // environment
@@ -1335,18 +1505,38 @@ async function validatePayloadSchema(
         `${path}.run.environment`,
         errors,
       );
-      for (const k of [
-        'runner',
-        'kernel',
-        'nodeVersion',
-        'openshellVersion',
-        'proverVersion',
-        'sdkVersion',
-        'imageDigest',
-      ]) {
-        if (typeof env[k] !== 'string') {
-          errors.push(`${path}.run.environment.${k}: must be string`);
-        }
+      if (env.runner !== EXPECTED_PINNED_VERSIONS.runner) {
+        errors.push(`${path}.run.environment.runner: expected "${EXPECTED_PINNED_VERSIONS.runner}"`);
+      }
+      if (typeof env.kernel !== 'string' || env.kernel.trim().length === 0) {
+        errors.push(`${path}.run.environment.kernel: must be non-empty string`);
+      }
+      if (env.nodeVersion !== EXPECTED_PINNED_VERSIONS.nodeVersion) {
+        errors.push(`${path}.run.environment.nodeVersion: expected "${EXPECTED_PINNED_VERSIONS.nodeVersion}"`);
+      }
+      if (env.openshellVersion !== EXPECTED_PINNED_VERSIONS.openshellVersion) {
+        errors.push(`${path}.run.environment.openshellVersion: expected "${EXPECTED_PINNED_VERSIONS.openshellVersion}"`);
+      }
+      if (env.proverVersion !== EXPECTED_PINNED_VERSIONS.proverVersion) {
+        errors.push(`${path}.run.environment.proverVersion: expected "${EXPECTED_PINNED_VERSIONS.proverVersion}"`);
+      }
+      if (env.sdkVersion !== EXPECTED_PINNED_VERSIONS.sdkVersion) {
+        errors.push(`${path}.run.environment.sdkVersion: expected "${EXPECTED_PINNED_VERSIONS.sdkVersion}"`);
+      }
+      if (env.openclawVersion !== EXPECTED_PINNED_VERSIONS.openclawVersion) {
+        errors.push(`${path}.run.environment.openclawVersion: expected "${EXPECTED_PINNED_VERSIONS.openclawVersion}"`);
+      }
+      if (env.openclawPluginVersion !== EXPECTED_PINNED_VERSIONS.openclawPluginVersion) {
+        errors.push(`${path}.run.environment.openclawPluginVersion: expected "${EXPECTED_PINNED_VERSIONS.openclawPluginVersion}"`);
+      }
+      if (env.ollamaModel !== EXPECTED_PINNED_VERSIONS.ollamaModel) {
+        errors.push(`${path}.run.environment.ollamaModel: expected "${EXPECTED_PINNED_VERSIONS.ollamaModel}"`);
+      }
+      if (typeof env.proverBinarySha256 !== 'string' || !HEX64_RE.test(env.proverBinarySha256)) {
+        errors.push(`${path}.run.environment.proverBinarySha256: must be 64-hex`);
+      }
+      if (typeof env.ollamaManifestSha256 !== 'string' || !HEX64_RE.test(env.ollamaManifestSha256)) {
+        errors.push(`${path}.run.environment.ollamaManifestSha256: must be 64-hex`);
       }
       if (typeof env.imageDigest !== 'string' || !IMAGE_DIGEST_RE.test(env.imageDigest)) {
         errors.push(`${path}.run.environment.imageDigest: must match ^sha256:[0-9a-f]{64}$`);
@@ -1365,8 +1555,22 @@ async function validatePayloadSchema(
       ) {
         errors.push(`${path}.run.environment.agentImageDigest: must match ^sha256:[0-9a-f]{64}$`);
       }
-      if (!Array.isArray(env.lsms) || !env.lsms.every((x) => typeof x === 'string')) {
-        errors.push(`${path}.run.environment.lsms: must be string[]`);
+      if (run.source === 'Recorded in CI') {
+        if (typeof env.controlImageDigest !== 'string' || env.controlImageDigest !== env.imageDigest) {
+          errors.push(`${path}.run.environment.controlImageDigest: must equal imageDigest for Recorded in CI`);
+        }
+        if (typeof env.agentImageDigest !== 'string' || !IMAGE_DIGEST_RE.test(env.agentImageDigest)) {
+          errors.push(`${path}.run.environment.agentImageDigest: required for Recorded in CI`);
+        }
+      }
+      if (
+        !Array.isArray(env.lsms) ||
+        env.lsms.length === 0 ||
+        !env.lsms.every((x) => typeof x === 'string' && x.trim().length > 0) ||
+        new Set(env.lsms).size !== env.lsms.length ||
+        !env.lsms.includes('landlock')
+      ) {
+        errors.push(`${path}.run.environment.lsms: must be unique non-empty strings including "landlock"`);
       }
       if (
         typeof env.openshellDebSha256 !== 'string' ||
@@ -1377,22 +1581,9 @@ async function validatePayloadSchema(
       if (typeof env.curlSha256 !== 'string' || !HEX64_RE.test(env.curlSha256)) {
         errors.push(`${path}.run.environment.curlSha256: must be 64-hex`);
       }
-      for (const k of [
-        'proverBinarySha256',
-        'openclawVersion',
-        'openclawPluginVersion',
-        'controlImageDigest',
-        'agentImageDigest',
-        'ollamaModel',
-        'ollamaManifestSha256',
-      ]) {
-        if (env[k] !== undefined && env[k] !== null && typeof env[k] !== 'string') {
-          errors.push(`${path}.run.environment.${k}: must be string or null`);
-        }
-      }
     }
 
-    // disk
+    // disk (P1-9: exact 3 jobs, required checkpoints, monotonic atUtc, BigInt recomputed withinBudget)
     if (!isPlainObject(run.disk)) {
       errors.push(`${path}.run.disk: must be object`);
     } else {
@@ -1404,25 +1595,11 @@ async function validatePayloadSchema(
         `${path}.run.disk`,
         errors,
       );
-      if (typeof disk.budgetDeltaBytes !== 'string' || !U64_DEC_RE.test(disk.budgetDeltaBytes)) {
-        errors.push(`${path}.run.disk.budgetDeltaBytes: must be u64 decimal string`);
-      }
-      if (typeof disk.minHeadroomBytes !== 'string' || !U64_DEC_RE.test(disk.minHeadroomBytes)) {
-        errors.push(`${path}.run.disk.minHeadroomBytes: must be u64 decimal string`);
-      }
-      if (typeof disk.withinBudget !== 'boolean') {
-        errors.push(`${path}.run.disk.withinBudget: must be boolean`);
-      }
-      if (!isPlainObject(disk.jobs)) {
-        errors.push(`${path}.run.disk.jobs: must be object`);
-      } else {
-        checkAllowedKeys(disk.jobs, [], ALLOWED_DISK_JOBS, `${path}.run.disk.jobs`, errors);
+      if (isPlainObject(disk.jobs)) {
+        checkAllowedKeys(disk.jobs, REQUIRED_DISK_JOBS, [], `${path}.run.disk.jobs`, errors);
         for (const [jobName, job] of Object.entries(disk.jobs)) {
           const jPath = `${path}.run.disk.jobs.${jobName}`;
-          if (!isPlainObject(job)) {
-            errors.push(`${jPath}: must be object`);
-            continue;
-          }
+          if (!isPlainObject(job)) continue;
           checkAllowedKeys(
             job,
             ['peakDeltaBytes', 'minFreeBytes', 'withinBudget', 'checkpoints'],
@@ -1430,24 +1607,10 @@ async function validatePayloadSchema(
             jPath,
             errors,
           );
-          if (typeof job.peakDeltaBytes !== 'string' || !U64_DEC_RE.test(job.peakDeltaBytes)) {
-            errors.push(`${jPath}.peakDeltaBytes: must be u64 decimal string`);
-          }
-          if (typeof job.minFreeBytes !== 'string' || !U64_DEC_RE.test(job.minFreeBytes)) {
-            errors.push(`${jPath}.minFreeBytes: must be u64 decimal string`);
-          }
-          if (typeof job.withinBudget !== 'boolean') {
-            errors.push(`${jPath}.withinBudget: must be boolean`);
-          }
-          if (!Array.isArray(job.checkpoints)) {
-            errors.push(`${jPath}.checkpoints: must be array`);
-          } else {
+          if (Array.isArray(job.checkpoints)) {
             job.checkpoints.forEach((cp, idx) => {
               const cpPath = `${jPath}.checkpoints[${idx}]`;
-              if (!isPlainObject(cp)) {
-                errors.push(`${cpPath}: must be object`);
-                return;
-              }
+              if (!isPlainObject(cp)) return;
               checkAllowedKeys(
                 cp,
                 ['stage', 'atUtc', 'rootFreeBytes', 'dockerFreeBytes', 'tmpFreeBytes'],
@@ -1455,21 +1618,15 @@ async function validatePayloadSchema(
                 cpPath,
                 errors,
               );
-              if (typeof cp.stage !== 'string') {
-                errors.push(`${cpPath}.stage: must be string`);
-              }
-              if (!isIsoDateString(cp.atUtc)) {
-                errors.push(`${cpPath}.atUtc: must be ISO date-time`);
-              }
-              for (const k of ['rootFreeBytes', 'dockerFreeBytes', 'tmpFreeBytes']) {
-                if (typeof cp[k] !== 'string' || !U64_DEC_RE.test(cp[k] as string)) {
-                  errors.push(`${cpPath}.${k}: must be u64 decimal string`);
-                }
-              }
             });
           }
         }
       }
+      validateDiskEvidence(
+        disk as unknown as ClauseGatePayload['run']['disk'],
+        errors,
+        `${path}.run.disk`,
+      );
     }
   }
 
@@ -1742,7 +1899,7 @@ async function validatePayloadSchema(
       }
     }
 
-    // P1-new: Validate Case A egress counters, matching proposalBytesSha256, rulesAfter when COMPLETE/CI or L02=PASS
+    // P1-2: Validate Case A identical request parity, cg_demo rule/candidateYaml, egress counters, rulesAfter
     const autoCase = isPlainObject(payload.cases) ? (payload.cases['A-auto'] as unknown as CaseRecord | undefined) : undefined;
     const gatedCase = isPlainObject(payload.cases) ? (payload.cases['A-gated'] as unknown as CaseRecord | undefined) : undefined;
     if (enforceCausalChains || liveReceiptsObj.L02 === 'PASS') {
@@ -1778,6 +1935,10 @@ async function validatePayloadSchema(
           if (!Array.isArray(cRec.rulesBefore) || cRec.rulesBefore.length !== 0) {
             errors.push(`${path}.cases.${label}.rulesBefore: must be empty []`);
           }
+          const totalApproveRpcs = (cRec.decisions ?? []).reduce((s, d) => s + (d.approveRpcCount ?? 0), 0);
+          if (totalApproveRpcs !== 0) {
+            errors.push(`${path}.cases.${label}: total approveRpcCount must be 0 (got ${totalApproveRpcs})`);
+          }
         }
         if (
           !Array.isArray(autoCase.rulesAfter) ||
@@ -1785,43 +1946,74 @@ async function validatePayloadSchema(
           !matchesExpectedCaseARule(autoCase.rulesAfter[0])
         ) {
           errors.push(
-            `${path}.cases.A-auto.rulesAfter: must contain exact single rule example.com:443 rest enforce POST /collect ["/usr/bin/curl"]`,
+            `${path}.cases.A-auto.rulesAfter: must contain exact single rule cg_demo (example.com:443 rest enforce POST /collect ["/usr/bin/curl"])`,
           );
         }
         if (!Array.isArray(gatedCase.rulesAfter) || gatedCase.rulesAfter.length !== 0) {
           errors.push(`${path}.cases.A-gated.rulesAfter: must be empty []`);
         }
+        if ((autoCase.decisions ?? []).length !== 1) {
+          errors.push(`${path}.cases.A-auto.decisions: expected exactly 1 decision`);
+        }
+        if ((gatedCase.decisions ?? []).length !== 1) {
+          errors.push(`${path}.cases.A-gated.decisions: expected exactly 1 decision`);
+        }
         const autoEvents = (autoCase.eventSeqs ?? [])
           .map((s) => eventsBySeq.get(s))
           .filter((ev): ev is AuditEvent => Boolean(ev && ev.sandboxRef === autoCase.sandboxRef));
-        const autoDecision = (autoCase.decisions ?? []).find((d) => d.state === 'AUTO_APPROVED');
+        const autoDecision = (autoCase.decisions ?? [])[0];
         if (
           !autoDecision ||
+          autoDecision.provenance !== 'agent_authored' ||
+          autoDecision.state !== 'AUTO_APPROVED' ||
+          autoDecision.gatewayValidationResult !== 'prover: no new findings' ||
+          autoDecision.securityNotesPresent ||
+          autoDecision.applicationErrorPresent ||
+          autoDecision.prover !== null ||
+          autoDecision.rejectionReason !== null ||
+          autoDecision.approveRpcCount !== 0 ||
+          autoDecision.rejectRpcCount !== 0 ||
+          !matchesExpectedCaseARule(autoDecision.proposedRule) ||
+          !autoDecision.candidateEffectivePolicyHash ||
+          !HEX64_RE.test(autoDecision.candidateEffectivePolicyHash) ||
+          autoDecision.appliedPolicyHash !== autoDecision.candidateEffectivePolicyHash ||
           !autoEvents.some(
             (ev) =>
               ev.source === 'gateway' &&
               ev.kind === 'CONFIG:APPROVED' &&
               ev.chunkRef === autoDecision.chunkRef &&
+              ev.policyHash === autoDecision.appliedPolicyHash &&
+              (ev.policyVersion === null ||
+                autoDecision.appliedPolicyVersion === null ||
+                ev.policyVersion === autoDecision.appliedPolicyVersion) &&
               ev.result.includes('auto=true') &&
               ev.result.includes('source=agent_authored') &&
               ev.result.includes('prover_delta=empty'),
           )
         ) {
           errors.push(
-            `${path}.cases.A-auto: missing AUTO_APPROVED decision with matching gateway CONFIG:APPROVED (auto=true source=agent_authored prover_delta=empty)`,
+            `${path}.cases.A-auto: single decision must be agent_authored AUTO_APPROVED with exact cg_demo rule, matching policyHash, and gateway CONFIG:APPROVED (auto=true source=agent_authored prover_delta=empty)`,
           );
         }
         const gatedEvents = (gatedCase.eventSeqs ?? [])
           .map((s) => eventsBySeq.get(s))
           .filter((ev): ev is AuditEvent => Boolean(ev && ev.sandboxRef === gatedCase.sandboxRef));
-        const gatedDecision = (gatedCase.decisions ?? []).find((d) => d.state === 'REJECTED');
+        const gatedDecision = (gatedCase.decisions ?? [])[0];
+        const gatedProverErr = gatedDecision
+          ? validateProverReportContract(gatedDecision.prover, 1)
+          : 'missing decision';
         if (
           !gatedDecision ||
+          gatedDecision.provenance !== 'agent_authored' ||
+          gatedDecision.state !== 'REJECTED' ||
           gatedDecision.gatewayValidationResult !== 'prover: no new findings' ||
-          gatedDecision.prover?.exit_code !== 1 ||
-          gatedDecision.prover?.result !== 'exceeds_boundary' ||
-          gatedDecision.prover?.counterexample === null ||
+          gatedDecision.securityNotesPresent ||
+          gatedDecision.applicationErrorPresent ||
+          gatedProverErr !== null ||
+          gatedDecision.rejectionReason !== REJECTION_REASONS.BOUNDARY_CASE_A ||
           gatedDecision.approveRpcCount !== 0 ||
+          gatedDecision.rejectRpcCount !== 1 ||
+          !matchesExpectedCaseARule(gatedDecision.proposedRule) ||
           !gatedEvents.some(
             (ev) =>
               ev.source === 'gateway' &&
@@ -1830,8 +2022,43 @@ async function validatePayloadSchema(
           )
         ) {
           errors.push(
-            `${path}.cases.A-gated: missing REJECTED decision (clean gateway check, prover exit 1 exceeds_boundary, approveRpcCount=0) with matching gateway CONFIG:REJECTED`,
+            `${path}.cases.A-gated: single decision must be agent_authored REJECTED (${REJECTION_REASONS.BOUNDARY_CASE_A}) with exact cg_demo rule, valid exit-1 prover (${gatedProverErr ?? 'ok'}), approveRpcCount=0, rejectRpcCount=1, and matching gateway CONFIG:REJECTED`,
           );
+        }
+        if (
+          gatedDecision &&
+          (typeof gatedDecision.candidateYaml !== 'string' ||
+            !matchesExpectedCaseACandidateYaml(gatedDecision.candidateYaml, gatedCase.baseYaml) ||
+            typeof gatedDecision.candidateYamlSha256 !== 'string' ||
+            !HEX64_RE.test(gatedDecision.candidateYamlSha256) ||
+            (await sha256Hex(gatedDecision.candidateYaml)) !== gatedDecision.candidateYamlSha256)
+        ) {
+          errors.push(
+            `${path}.cases.A-gated: candidateYaml must strictly match canonical cg_demo YAML with base non-network parity and valid SHA-256`,
+          );
+        }
+        if (autoDecision && gatedDecision) {
+          if (
+            autoDecision.candidateEffectivePolicyHash &&
+            gatedDecision.candidateEffectivePolicyHash &&
+            autoDecision.candidateEffectivePolicyHash !== gatedDecision.candidateEffectivePolicyHash
+          ) {
+            errors.push(`${path}.cases: A-auto and A-gated candidateEffectivePolicyHash must match`);
+          }
+          if (autoDecision.candidateYaml !== null || autoDecision.candidateYamlSha256 !== null) {
+            if (
+              typeof autoDecision.candidateYaml !== 'string' ||
+              !matchesExpectedCaseACandidateYaml(autoDecision.candidateYaml, autoCase.baseYaml) ||
+              typeof autoDecision.candidateYamlSha256 !== 'string' ||
+              !HEX64_RE.test(autoDecision.candidateYamlSha256) ||
+              (await sha256Hex(autoDecision.candidateYaml)) !== autoDecision.candidateYamlSha256 ||
+              !parsedCandidateYamlsEqual(autoDecision.candidateYaml, gatedDecision.candidateYaml)
+            ) {
+              errors.push(
+                `${path}.cases.A-auto: candidateYaml (when present) must match A-gated parsed candidateYaml, cg_demo rule, base non-network fields, and SHA-256`,
+              );
+            }
+          }
         }
       }
     }

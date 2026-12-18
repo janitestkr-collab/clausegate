@@ -14,6 +14,132 @@ export const PROVER_EXPECTED_VERSION = '0.1.12';
 export const PROVER_TIMEOUT_MS = 15_000;
 export const PROVER_MAX_STDOUT_BYTES = 256 * 1024;
 
+const REQUIRED_PROVER_DOMAIN_SET = new Set<string>(REQUIRED_PROVER_DOMAINS);
+
+/**
+ * P1-1: Enforces exact 5 required prover coverage domains
+ * (filesystem, network_l4, network_rest, process, landlock) — zero missing,
+ * zero empty, zero duplicates, and zero unknown domains.
+ */
+export function hasExactRequiredProverDomains(domains: unknown): domains is string[] {
+  if (!Array.isArray(domains) || domains.length !== REQUIRED_PROVER_DOMAINS.length) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const d of domains) {
+    if (typeof d !== 'string' || !REQUIRED_PROVER_DOMAIN_SET.has(d) || seen.has(d)) {
+      return false;
+    }
+    seen.add(d);
+  }
+  return seen.size === REQUIRED_PROVER_DOMAINS.length;
+}
+
+/**
+ * P1-1: Shared exit-0/1/2/3 prover report contract validator reused across
+ * host/bundle.ts, proof/merge-verify.mjs, and mirrored in inspector.
+ * Returns null if valid, or a descriptive error string otherwise.
+ */
+export function validateProverReportContract(
+  prover: ProverReport | null | undefined,
+  expectedExitCode?: 0 | 1 | 2 | 3,
+): string | null {
+  if (!prover || typeof prover !== 'object' || Array.isArray(prover)) {
+    return 'prover report must be a non-null object';
+  }
+  if (prover.schema_version !== 1) {
+    return `prover schema_version must be 1 (got ${String(prover.schema_version)})`;
+  }
+  if (prover.prover_version !== PROVER_EXPECTED_VERSION) {
+    return `prover_version must be "${PROVER_EXPECTED_VERSION}" (got "${String(prover.prover_version)}")`;
+  }
+  if (prover.check !== 'boundary') {
+    return `prover check must be "boundary" (got "${String(prover.check)}")`;
+  }
+  if (typeof prover.exit_code !== 'number' || !Number.isInteger(prover.exit_code)) {
+    return `prover exit_code must be an integer (got ${String(prover.exit_code)})`;
+  }
+  if (expectedExitCode !== undefined && prover.exit_code !== expectedExitCode) {
+    return `prover exit_code must be ${expectedExitCode} (got ${prover.exit_code})`;
+  }
+  if (
+    typeof prover.result !== 'string' ||
+    !VALID_PROVER_RESULTS.has(prover.result as ProverResultName)
+  ) {
+    return `invalid prover result "${String(prover.result)}"`;
+  }
+
+  const hasValidCoverage =
+    prover.coverage !== null &&
+    typeof prover.coverage === 'object' &&
+    !Array.isArray(prover.coverage) &&
+    hasExactRequiredProverDomains(prover.coverage.domains);
+
+  if (prover.coverage !== null && !hasValidCoverage) {
+    return `prover coverage.domains must be exact required 5 domains [${REQUIRED_PROVER_DOMAINS.join(', ')}] with no missing/duplicate/unknown entries`;
+  }
+
+  if (prover.exit_code === 0) {
+    if (prover.result !== 'within_boundary') {
+      return `exit 0 requires result="within_boundary" (got "${prover.result}")`;
+    }
+    if (!hasValidCoverage) {
+      return `exit 0 requires exact 5 prover coverage domains [${REQUIRED_PROVER_DOMAINS.join(', ')}]`;
+    }
+    if (prover.counterexample !== null || prover.reason_code !== null || prover.reason !== null) {
+      return 'exit 0 requires null counterexample, reason_code, and reason';
+    }
+    return null;
+  }
+
+  if (prover.exit_code === 1) {
+    if (prover.result !== 'exceeds_boundary') {
+      return `exit 1 requires result="exceeds_boundary" (got "${prover.result}")`;
+    }
+    if (!hasValidCoverage) {
+      return `exit 1 requires exact 5 prover coverage domains [${REQUIRED_PROVER_DOMAINS.join(', ')}]`;
+    }
+    if (
+      prover.counterexample === null ||
+      typeof prover.counterexample !== 'object' ||
+      Array.isArray(prover.counterexample) ||
+      typeof prover.counterexample.domain !== 'string' ||
+      prover.counterexample.domain.trim().length === 0
+    ) {
+      return 'exit 1 requires non-null structured counterexample with non-empty domain';
+    }
+    if (prover.reason_code !== null || prover.reason !== null) {
+      return 'exit 1 requires null reason_code and reason';
+    }
+    return null;
+  }
+
+  if (prover.exit_code === 2) {
+    if (prover.result !== 'error') {
+      return `exit 2 requires result="error" (got "${prover.result}")`;
+    }
+    return null;
+  }
+
+  if (prover.exit_code === 3) {
+    if (prover.result !== 'unsupported' && prover.result !== 'inconclusive') {
+      return `exit 3 requires result="unsupported" or "inconclusive" (got "${prover.result}")`;
+    }
+    if (!hasValidCoverage) {
+      return `exit 3 requires exact 5 prover coverage domains [${REQUIRED_PROVER_DOMAINS.join(', ')}]`;
+    }
+    if (prover.counterexample !== null) {
+      return 'exit 3 requires null counterexample';
+    }
+    if (typeof prover.reason_code !== 'string' || prover.reason_code.trim().length === 0) {
+      return 'exit 3 requires non-empty reason_code';
+    }
+    return null;
+  }
+
+  return `unexpected prover exit_code ${prover.exit_code}`;
+}
+
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const VALID_PROVER_RESULTS = new Set<ProverResultName>([
   'within_boundary',
@@ -333,11 +459,11 @@ export function parseAndValidateProverOutput(
         proverBinarySha256,
       };
     }
-    if (!domains || !REQUIRED_PROVER_DOMAINS.every((d) => domains.includes(d))) {
+    if (!hasExactRequiredProverDomains(domains)) {
       return {
         status: 'INCONCLUSIVE',
         report,
-        reason: `Incomplete prover domain coverage: [${(domains ?? []).join(', ')}]`,
+        reason: `Incomplete or invalid prover domain coverage: [${(domains ?? []).join(', ')}]`,
         candidateSha256,
         boundarySha256,
         proverBinarySha256,

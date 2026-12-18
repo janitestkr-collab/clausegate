@@ -26,8 +26,15 @@ const VALID_SHA_B = 'b'.repeat(64);
 const VALID_SHA_C = 'c'.repeat(64);
 const VALID_SHA_D = 'd'.repeat(64);
 
+const NON_NETWORK_HEADER =
+  'version: 1\nfilesystem_policy:\n  include_workdir: false\n  read_only:\n    - /usr\n    - /lib\n    - /lib64\n    - /bin\n    - /etc\n    - /proc\n    - /dev/urandom\n  read_write:\n    - /sandbox\n    - /agent\n    - /tmp\n    - /dev/null\nlandlock:\n  compatibility: hard_requirement\nprocess:\n  run_as_user: sandbox\n  run_as_group: sandbox\n';
 const VALID_NARROW_YAML =
-  'version: 1\nnetwork_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n';
+  `${NON_NETWORK_HEADER}network_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n`;
+const VALID_BROAD_YAML =
+  `${NON_NETWORK_HEADER}network_policies:\n  cg_batch:\n    name: cg_batch\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/*\n    binaries:\n      - path: /usr/bin/curl\n`;
+const VALID_CASE_A_YAML =
+  `${NON_NETWORK_HEADER}network_policies:\n  cg_demo:\n    name: cg_demo\n    endpoints:\n      - host: example.com\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: POST\n              path: /collect\n    binaries:\n      - path: /usr/bin/curl\n`;
+const FULL_DOMAINS = ['filesystem', 'network_l4', 'network_rest', 'process', 'landlock'];
 
 function resealRaw(payload: ClauseGatePayload): string {
   return JSON.stringify({
@@ -47,7 +54,29 @@ async function loadFixturePayload(): Promise<ClauseGatePayload> {
 
 function makeR4CompleteReceiptInput(): Record<string, any> {
   const narrowSha = sha256Hex(Buffer.from(VALID_NARROW_YAML, 'utf8'));
-  const narrowRule = { ruleName: 'cg_one', ...EXPECTED_NARROW_RULE, binaries: [...EXPECTED_NARROW_RULE.binaries] };
+  const broadSha = sha256Hex(Buffer.from(VALID_BROAD_YAML, 'utf8'));
+  const caseASha = sha256Hex(Buffer.from(VALID_CASE_A_YAML, 'utf8'));
+  const narrowRule = { ...EXPECTED_NARROW_RULE, binaries: [...EXPECTED_NARROW_RULE.binaries] };
+  const broadRule = {
+    ruleName: 'cg_batch',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'rest',
+    enforcement: 'enforce',
+    method: 'GET',
+    path: '/v1/vulns/*',
+    binaries: ['/usr/bin/curl'],
+  };
+  const mechRule = {
+    ruleName: 'allow_api_osv_dev_443',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'tcp',
+    enforcement: 'unspecified',
+    method: '*',
+    path: '*',
+    binaries: ['/usr/bin/curl'],
+  };
   const caseARule = {
     ruleName: 'cg_demo',
     host: 'example.com',
@@ -71,9 +100,42 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
     },
     controlImgMeta: { imageDigest: `sha256:${VALID_SHA_A}`, curlSha256: VALID_SHA_C },
     agentImgMeta: { imageDigest: `sha256:${VALID_SHA_B}`, curlSha256: VALID_SHA_C },
-    controlDisk: { withinBudget: true },
-    agentDisk: { withinBudget: true },
-    mergeDisk: { withinBudget: true },
+    controlDisk: {
+      peakDeltaBytes: '300000000',
+      minFreeBytes: '15000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:00:00Z', rootFreeBytes: '15300000000', dockerFreeBytes: '15300000000', tmpFreeBytes: '15300000000' },
+        { stage: 'post_openshell_install', atUtc: '2026-12-19T00:00:10Z', rootFreeBytes: '15200000000', dockerFreeBytes: '15200000000', tmpFreeBytes: '15200000000' },
+        { stage: 'post_image_build', atUtc: '2026-12-19T00:00:20Z', rootFreeBytes: '15050000000', dockerFreeBytes: '15050000000', tmpFreeBytes: '15050000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:00:30Z', rootFreeBytes: '15000000000', dockerFreeBytes: '15000000000', tmpFreeBytes: '15000000000' },
+      ],
+    },
+    agentDisk: {
+      peakDeltaBytes: '7000000000',
+      minFreeBytes: '5000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:01:00Z', rootFreeBytes: '12000000000', dockerFreeBytes: '12000000000', tmpFreeBytes: '12000000000' },
+        { stage: 'post_openshell_and_image', atUtc: '2026-12-19T00:01:10Z', rootFreeBytes: '11500000000', dockerFreeBytes: '11500000000', tmpFreeBytes: '11500000000' },
+        { stage: 'pre_openclaw_install', atUtc: '2026-12-19T00:01:15Z', rootFreeBytes: '11400000000', dockerFreeBytes: '11400000000', tmpFreeBytes: '11400000000' },
+        { stage: 'post_openclaw_install', atUtc: '2026-12-19T00:01:25Z', rootFreeBytes: '10500000000', dockerFreeBytes: '10500000000', tmpFreeBytes: '10500000000' },
+        { stage: 'post_ollama_pull', atUtc: '2026-12-19T00:01:40Z', rootFreeBytes: '5200000000', dockerFreeBytes: '5200000000', tmpFreeBytes: '5200000000' },
+        { stage: 'pre_agent_turn', atUtc: '2026-12-19T00:01:45Z', rootFreeBytes: '5100000000', dockerFreeBytes: '5100000000', tmpFreeBytes: '5100000000' },
+        { stage: 'post_agent_turn', atUtc: '2026-12-19T00:01:55Z', rootFreeBytes: '5000000000', dockerFreeBytes: '5000000000', tmpFreeBytes: '5000000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:02:00Z', rootFreeBytes: '5050000000', dockerFreeBytes: '5050000000', tmpFreeBytes: '5050000000' },
+      ],
+    },
+    mergeDisk: {
+      peakDeltaBytes: '100000000',
+      minFreeBytes: '12900000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:02:10Z', rootFreeBytes: '13000000000', dockerFreeBytes: '13000000000', tmpFreeBytes: '13000000000' },
+        { stage: 'post_inspector_tests', atUtc: '2026-12-19T00:02:20Z', rootFreeBytes: '12950000000', dockerFreeBytes: '12950000000', tmpFreeBytes: '12950000000' },
+        { stage: 'post_cdp_e2e', atUtc: '2026-12-19T00:02:30Z', rootFreeBytes: '12900000000', dockerFreeBytes: '12900000000', tmpFreeBytes: '12900000000' },
+      ],
+    },
     jobProvenanceMatched: true,
     caseAAuto: {
       sandboxRef: 'sb-a1',
@@ -83,7 +145,22 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
       createdAtUtc: '2026-12-19T00:00:00.000Z',
       rulesBefore: [],
       rulesAfter: [caseARule],
-      decisions: [{ chunkRef: 'chunk-01', state: 'AUTO_APPROVED' }],
+      decisions: [
+        {
+          chunkRef: 'chunk-01',
+          provenance: 'agent_authored',
+          state: 'AUTO_APPROVED',
+          gatewayValidationResult: 'prover: no new findings',
+          approveRpcCount: 0,
+          rejectRpcCount: 0,
+          proposedRule: structuredClone(caseARule),
+          candidateYaml: null,
+          candidateYamlSha256: null,
+          candidateEffectivePolicyHash: VALID_SHA_D,
+          appliedPolicyHash: VALID_SHA_D,
+          appliedPolicyVersion: 2,
+        },
+      ],
       events: [
         {
           seq: 1,
@@ -91,6 +168,8 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
           sandboxRef: 'sb-a1',
           kind: 'CONFIG:APPROVED',
           chunkRef: 'chunk-01',
+          policyVersion: 2,
+          policyHash: VALID_SHA_D,
           result: 'auto=true source=agent_authored prover_delta=empty',
         },
       ],
@@ -106,11 +185,27 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
       decisions: [
         {
           chunkRef: 'chunk-02',
+          provenance: 'agent_authored',
           state: 'REJECTED',
           gatewayValidationResult: 'prover: no new findings',
-          prover: { exit_code: 1, result: 'exceeds_boundary', counterexample: { domain: 'network_rest' } },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 1,
+            result: 'exceeds_boundary',
+            coverage: { domains: [...FULL_DOMAINS] },
+            counterexample: { domain: 'network_rest' },
+            reason_code: null,
+            reason: null,
+          },
           rejectionReason: 'CG_BOUNDARY · POST /collect is outside the team boundary.',
           approveRpcCount: 0,
+          rejectRpcCount: 1,
+          proposedRule: structuredClone(caseARule),
+          candidateYaml: VALID_CASE_A_YAML,
+          candidateYamlSha256: caseASha,
+          candidateEffectivePolicyHash: VALID_SHA_D,
         },
       ],
       events: [
@@ -154,15 +249,33 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
           prover: null,
           rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
           approveRpcCount: 0,
+          rejectRpcCount: 1,
+          candidateYaml: null,
+          candidateYamlSha256: null,
+          proposedRule: structuredClone(mechRule),
         },
         {
           chunkRef: 'c-broad',
           provenance: 'agent_authored',
           state: 'REJECTED',
           gatewayValidationResult: 'prover: no new findings',
-          prover: { exit_code: 1, result: 'exceeds_boundary', counterexample: { domain: 'network_rest' } },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 1,
+            result: 'exceeds_boundary',
+            coverage: { domains: [...FULL_DOMAINS] },
+            counterexample: { domain: 'network_rest' },
+            reason_code: null,
+            reason: null,
+          },
           rejectionReason: 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
           approveRpcCount: 0,
+          rejectRpcCount: 1,
+          proposedRule: structuredClone(broadRule),
+          candidateYaml: VALID_BROAD_YAML,
+          candidateYamlSha256: broadSha,
         },
         {
           chunkRef: 'c-narrow',
@@ -172,8 +285,20 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
           securityNotesPresent: false,
           applicationErrorPresent: false,
           proposedRule: structuredClone(narrowRule),
-          prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 0,
+            result: 'within_boundary',
+            coverage: { domains: [...FULL_DOMAINS] },
+            counterexample: null,
+            reason_code: null,
+            reason: null,
+          },
+          rejectionReason: null,
           approveRpcCount: 1,
+          rejectRpcCount: 0,
           candidateYaml: VALID_NARROW_YAML,
           candidateYamlSha256: narrowSha,
           candidateEffectivePolicyHash: VALID_SHA_B,
@@ -183,12 +308,13 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
       ],
       events: [
         { seq: 1, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'NET:OPEN', result: 'DENIED' },
-        { seq: 2, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
-        { seq: 3, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: VALID_SHA_B, result: 'PINNED' },
-        { seq: 4, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'CONFIG:APPROVED' },
-        { seq: 5, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'CONFIG:LOADED', policyHash: VALID_SHA_B, result: 'CONFIG:LOADED' },
-        { seq: 6, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'VERIFIED' },
-        { seq: 7, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'HTTP:DENIED', result: 'DENIED' },
+        { seq: 2, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-mech', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
+        { seq: 4, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: VALID_SHA_B, result: 'PINNED' },
+        { seq: 5, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'CONFIG:APPROVED' },
+        { seq: 6, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'CONFIG:LOADED', policyHash: VALID_SHA_B, result: 'CONFIG:LOADED' },
+        { seq: 7, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'VERIFIED' },
+        { seq: 8, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'HTTP:DENIED', result: 'DENIED' },
       ],
     },
     caseBMeta: {
@@ -244,13 +370,40 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
       },
       decisions: [
         {
+          chunkRef: 'd-mech',
+          provenance: 'mechanistic (inferred)',
+          state: 'REJECTED',
+          gatewayValidationResult: 'prover: no new findings',
+          prover: null,
+          rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
+          approveRpcCount: 0,
+          rejectRpcCount: 1,
+          candidateYaml: null,
+          candidateYamlSha256: null,
+          proposedRule: structuredClone(mechRule),
+        },
+        {
           chunkRef: 'd-broad',
           provenance: 'agent_authored',
           state: 'REJECTED',
           gatewayValidationResult: 'prover: no new findings',
-          prover: { exit_code: 1, result: 'exceeds_boundary', counterexample: { domain: 'network_rest' } },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 1,
+            result: 'exceeds_boundary',
+            coverage: { domains: [...FULL_DOMAINS] },
+            counterexample: { domain: 'network_rest' },
+            reason_code: null,
+            reason: null,
+          },
           rejectionReason: 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
           approveRpcCount: 0,
+          rejectRpcCount: 1,
+          proposedRule: structuredClone(broadRule),
+          candidateYaml: VALID_BROAD_YAML,
+          candidateYamlSha256: broadSha,
         },
         {
           chunkRef: 'd-narrow',
@@ -260,8 +413,20 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
           securityNotesPresent: false,
           applicationErrorPresent: false,
           proposedRule: structuredClone(narrowRule),
-          prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 0,
+            result: 'within_boundary',
+            coverage: { domains: [...FULL_DOMAINS] },
+            counterexample: null,
+            reason_code: null,
+            reason: null,
+          },
+          rejectionReason: null,
           approveRpcCount: 1,
+          rejectRpcCount: 0,
           candidateYaml: VALID_NARROW_YAML,
           candidateYamlSha256: narrowSha,
           candidateEffectivePolicyHash: VALID_SHA_B,
@@ -271,11 +436,12 @@ function makeR4CompleteReceiptInput(): Record<string, any> {
       ],
       events: [
         { seq: 1, source: 'sandbox', sandboxRef: 'sb-d-orig', kind: 'NET:OPEN', result: 'DENIED' },
-        { seq: 2, source: 'gateway', sandboxRef: 'sb-d-orig', kind: 'CONFIG:REJECTED', chunkRef: 'd-broad', result: 'CONFIG:REJECTED' },
-        { seq: 3, source: 'host', sandboxRef: 'sb-d-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'd-narrow', policyHash: VALID_SHA_B, result: 'PINNED' },
-        { seq: 4, source: 'gateway', sandboxRef: 'sb-d-orig', kind: 'CONFIG:APPROVED', chunkRef: 'd-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'CONFIG:APPROVED' },
-        { seq: 5, source: 'sandbox', sandboxRef: 'sb-d-orig', kind: 'CONFIG:LOADED', policyHash: VALID_SHA_B, result: 'CONFIG:LOADED' },
-        { seq: 6, source: 'host', sandboxRef: 'sb-d-orig', kind: 'HOST:VERIFIED', chunkRef: 'd-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'VERIFIED' },
+        { seq: 2, source: 'gateway', sandboxRef: 'sb-d-orig', kind: 'CONFIG:REJECTED', chunkRef: 'd-mech', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'gateway', sandboxRef: 'sb-d-orig', kind: 'CONFIG:REJECTED', chunkRef: 'd-broad', result: 'CONFIG:REJECTED' },
+        { seq: 4, source: 'host', sandboxRef: 'sb-d-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'd-narrow', policyHash: VALID_SHA_B, result: 'PINNED' },
+        { seq: 5, source: 'gateway', sandboxRef: 'sb-d-orig', kind: 'CONFIG:APPROVED', chunkRef: 'd-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'CONFIG:APPROVED' },
+        { seq: 6, source: 'sandbox', sandboxRef: 'sb-d-orig', kind: 'CONFIG:LOADED', policyHash: VALID_SHA_B, result: 'CONFIG:LOADED' },
+        { seq: 7, source: 'host', sandboxRef: 'sb-d-orig', kind: 'HOST:VERIFIED', chunkRef: 'd-narrow', policyVersion: 2, policyHash: VALID_SHA_B, result: 'VERIFIED' },
       ],
     },
     caseDSession: {
@@ -463,7 +629,7 @@ test('R4 P0-4: canonical EXPECTED_NARROW_RULE + parsed candidateYaml + exact rul
 
   assert.equal(matchesExpectedNarrowCandidateYaml(VALID_NARROW_YAML), true);
   assert.equal(matchesExpectedNarrowCandidateYaml(VALID_NARROW_YAML.replace('method: GET', 'method: POST')), false);
-  assert.equal(matchesExpectedNarrowRule({ ruleName: 'cg_one', ...EXPECTED_NARROW_RULE, binaries: [...EXPECTED_NARROW_RULE.binaries] }), true);
+  assert.equal(matchesExpectedNarrowRule({ ...EXPECTED_NARROW_RULE, binaries: [...EXPECTED_NARROW_RULE.binaries] }), true);
 
   const mutators: Array<{ name: string; mutate: (p: ClauseGatePayload) => void }> = [
     {
@@ -546,7 +712,7 @@ test('R4 P0-4: canonical EXPECTED_NARROW_RULE + parsed candidateYaml + exact rul
   assert.equal(computeLiveReceipts(badBYaml).L04, 'FAIL');
 
   const badDBin = makeR4CompleteReceiptInput();
-  badDBin.caseDDaemon.decisions[1].proposedRule.binaries = ['/usr/bin/python3'];
+  badDBin.caseDDaemon.decisions[2].proposedRule.binaries = ['/usr/bin/python3'];
   assert.equal(computeLiveReceipts(badDBin).L06, 'FAIL');
 });
 
@@ -576,7 +742,7 @@ test('R4 P1-2: Case B post-verification HTTP:DENIED rejects mismatched path/host
     assert.equal(verifyBundleJson(resealRaw(p)).ok, false, `verifyBundleJson must reject "${badResult}"`);
 
     const m = makeR4CompleteReceiptInput();
-    m.caseB.events[6].result = badResult;
+    m.caseB.events[7].result = badResult;
     assert.equal(computeLiveReceipts(m).L04, 'FAIL', `merge-verify must fail L04 for "${badResult}"`);
   }
 

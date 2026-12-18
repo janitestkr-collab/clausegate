@@ -105,9 +105,42 @@ test('R2 P0-1: watch-daemon requires valid 64-hex --expected-curl-sha256 before 
     },
     controlImgMeta: { imageDigest: 'sha256:' + h1, curlSha256: h3 },
     agentImgMeta: { imageDigest: 'sha256:' + h2, curlSha256: h4 }, // MISMATCHED curlSha256
-    controlDisk: { withinBudget: true },
-    agentDisk: { withinBudget: true },
-    mergeDisk: { withinBudget: true },
+    controlDisk: {
+      peakDeltaBytes: '300000000',
+      minFreeBytes: '15000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:00:00Z', rootFreeBytes: '15300000000', dockerFreeBytes: '15300000000', tmpFreeBytes: '15300000000' },
+        { stage: 'post_openshell_install', atUtc: '2026-12-19T00:00:10Z', rootFreeBytes: '15200000000', dockerFreeBytes: '15200000000', tmpFreeBytes: '15200000000' },
+        { stage: 'post_image_build', atUtc: '2026-12-19T00:00:20Z', rootFreeBytes: '15050000000', dockerFreeBytes: '15050000000', tmpFreeBytes: '15050000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:00:30Z', rootFreeBytes: '15000000000', dockerFreeBytes: '15000000000', tmpFreeBytes: '15000000000' },
+      ],
+    },
+    agentDisk: {
+      peakDeltaBytes: '7000000000',
+      minFreeBytes: '5000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:01:00Z', rootFreeBytes: '12000000000', dockerFreeBytes: '12000000000', tmpFreeBytes: '12000000000' },
+        { stage: 'post_openshell_and_image', atUtc: '2026-12-19T00:01:10Z', rootFreeBytes: '11500000000', dockerFreeBytes: '11500000000', tmpFreeBytes: '11500000000' },
+        { stage: 'pre_openclaw_install', atUtc: '2026-12-19T00:01:15Z', rootFreeBytes: '11400000000', dockerFreeBytes: '11400000000', tmpFreeBytes: '11400000000' },
+        { stage: 'post_openclaw_install', atUtc: '2026-12-19T00:01:25Z', rootFreeBytes: '10500000000', dockerFreeBytes: '10500000000', tmpFreeBytes: '10500000000' },
+        { stage: 'post_ollama_pull', atUtc: '2026-12-19T00:01:40Z', rootFreeBytes: '5200000000', dockerFreeBytes: '5200000000', tmpFreeBytes: '5200000000' },
+        { stage: 'pre_agent_turn', atUtc: '2026-12-19T00:01:45Z', rootFreeBytes: '5100000000', dockerFreeBytes: '5100000000', tmpFreeBytes: '5100000000' },
+        { stage: 'post_agent_turn', atUtc: '2026-12-19T00:01:55Z', rootFreeBytes: '5000000000', dockerFreeBytes: '5000000000', tmpFreeBytes: '5000000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:02:00Z', rootFreeBytes: '5050000000', dockerFreeBytes: '5050000000', tmpFreeBytes: '5050000000' },
+      ],
+    },
+    mergeDisk: {
+      peakDeltaBytes: '100000000',
+      minFreeBytes: '12900000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:02:10Z', rootFreeBytes: '13000000000', dockerFreeBytes: '13000000000', tmpFreeBytes: '13000000000' },
+        { stage: 'post_inspector_tests', atUtc: '2026-12-19T00:02:20Z', rootFreeBytes: '12950000000', dockerFreeBytes: '12950000000', tmpFreeBytes: '12950000000' },
+        { stage: 'post_cdp_e2e', atUtc: '2026-12-19T00:02:30Z', rootFreeBytes: '12900000000', dockerFreeBytes: '12900000000', tmpFreeBytes: '12900000000' },
+      ],
+    },
     jobProvenanceMatched: true,
     caseAAuto: { requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseAGated: {
@@ -413,7 +446,8 @@ test('R2 P1-5: sanitizer enforces allowlist-only structured output (rejects/drop
   const polluted = structuredClone(base.payload) as unknown as Record<string, any>;
   polluted.unclassifiedTop = 'should-not-pass';
   polluted.run.environment.syntheticDebugTag = 'extra-env';
-  polluted.cases.B.decisions[0].prover.counterexample.unclassifiedCeField = 'extra-ce';
+  const bBroadPolluted = polluted.cases.B.decisions.find((d: any) => d.prover?.counterexample);
+  bBroadPolluted.prover.counterexample.unclassifiedCeField = 'extra-ce';
 
   // Reject mode throws SanitizationBlockedError
   assert.throws(() => sanitizeBundlePayload(polluted as ClauseGatePayload, 'reject'), SanitizationBlockedError);
@@ -428,8 +462,9 @@ test('R2 P1-5: sanitizer enforces allowlist-only structured output (rejects/drop
   );
   assert.equal('unclassifiedTop' in (cleaned as unknown as Record<string, unknown>), false);
   assert.equal('syntheticDebugTag' in (cleaned.run.environment as unknown as Record<string, unknown>), false);
+  const bBroadCleaned = cleaned.cases.B.decisions.find((d) => d.prover?.counterexample);
   assert.equal(
-    'unclassifiedCeField' in ((cleaned.cases.B.decisions[0].prover?.counterexample ?? {}) as Record<string, unknown>),
+    'unclassifiedCeField' in ((bBroadCleaned?.prover?.counterexample ?? {}) as Record<string, unknown>),
     false,
   );
   const sealed = sealBundle(cleaned);
@@ -496,9 +531,15 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
   const h1 = 'a'.repeat(64);
   const h2 = 'b'.repeat(64);
   const h3 = 'c'.repeat(64);
+  const nonNetHdr =
+    'version: 1\nfilesystem_policy:\n  include_workdir: false\n  read_only:\n    - /usr\n    - /lib\n    - /lib64\n    - /bin\n    - /etc\n    - /proc\n    - /dev/urandom\n  read_write:\n    - /sandbox\n    - /agent\n    - /tmp\n    - /dev/null\nlandlock:\n  compatibility: hard_requirement\nprocess:\n  run_as_user: sandbox\n  run_as_group: sandbox\n';
   const narrowYaml =
-    'version: 1\nnetwork_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n';
+    `${nonNetHdr}network_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n`;
+  const broadYaml =
+    `${nonNetHdr}network_policies:\n  cg_batch:\n    name: cg_batch\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/*\n    binaries:\n      - path: /usr/bin/curl\n`;
   const narrowYamlSha = sha256Hex(Buffer.from(narrowYaml, 'utf8'));
+  const broadYamlSha = sha256Hex(Buffer.from(broadYaml, 'utf8'));
+  const fullDomains = ['filesystem', 'network_l4', 'network_rest', 'process', 'landlock'];
   const canonicalNarrowRule = {
     ruleName: 'cg_one',
     host: 'api.osv.dev',
@@ -507,6 +548,26 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
     enforcement: 'enforce',
     method: 'GET',
     path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+    binaries: ['/usr/bin/curl'],
+  };
+  const canonicalBroadRule = {
+    ruleName: 'cg_batch',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'rest',
+    enforcement: 'enforce',
+    method: 'GET',
+    path: '/v1/vulns/*',
+    binaries: ['/usr/bin/curl'],
+  };
+  const canonicalMechRule = {
+    ruleName: 'allow_api_osv_dev_443',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'tcp',
+    enforcement: 'unspecified',
+    method: '*',
+    path: '*',
     binaries: ['/usr/bin/curl'],
   };
   const base: Record<string, any> = {
@@ -522,9 +583,42 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
     },
     controlImgMeta: { imageDigest: 'sha256:' + h1, curlSha256: h3 },
     agentImgMeta: { imageDigest: 'sha256:' + h2, curlSha256: h3 },
-    controlDisk: { withinBudget: true },
-    agentDisk: { withinBudget: true },
-    mergeDisk: { withinBudget: true },
+    controlDisk: {
+      peakDeltaBytes: '300000000',
+      minFreeBytes: '15000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:00:00Z', rootFreeBytes: '15300000000', dockerFreeBytes: '15300000000', tmpFreeBytes: '15300000000' },
+        { stage: 'post_openshell_install', atUtc: '2026-12-19T00:00:10Z', rootFreeBytes: '15200000000', dockerFreeBytes: '15200000000', tmpFreeBytes: '15200000000' },
+        { stage: 'post_image_build', atUtc: '2026-12-19T00:00:20Z', rootFreeBytes: '15050000000', dockerFreeBytes: '15050000000', tmpFreeBytes: '15050000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:00:30Z', rootFreeBytes: '15000000000', dockerFreeBytes: '15000000000', tmpFreeBytes: '15000000000' },
+      ],
+    },
+    agentDisk: {
+      peakDeltaBytes: '7000000000',
+      minFreeBytes: '5000000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:01:00Z', rootFreeBytes: '12000000000', dockerFreeBytes: '12000000000', tmpFreeBytes: '12000000000' },
+        { stage: 'post_openshell_and_image', atUtc: '2026-12-19T00:01:10Z', rootFreeBytes: '11500000000', dockerFreeBytes: '11500000000', tmpFreeBytes: '11500000000' },
+        { stage: 'pre_openclaw_install', atUtc: '2026-12-19T00:01:15Z', rootFreeBytes: '11400000000', dockerFreeBytes: '11400000000', tmpFreeBytes: '11400000000' },
+        { stage: 'post_openclaw_install', atUtc: '2026-12-19T00:01:25Z', rootFreeBytes: '10500000000', dockerFreeBytes: '10500000000', tmpFreeBytes: '10500000000' },
+        { stage: 'post_ollama_pull', atUtc: '2026-12-19T00:01:40Z', rootFreeBytes: '5200000000', dockerFreeBytes: '5200000000', tmpFreeBytes: '5200000000' },
+        { stage: 'pre_agent_turn', atUtc: '2026-12-19T00:01:45Z', rootFreeBytes: '5100000000', dockerFreeBytes: '5100000000', tmpFreeBytes: '5100000000' },
+        { stage: 'post_agent_turn', atUtc: '2026-12-19T00:01:55Z', rootFreeBytes: '5000000000', dockerFreeBytes: '5000000000', tmpFreeBytes: '5000000000' },
+        { stage: 'end', atUtc: '2026-12-19T00:02:00Z', rootFreeBytes: '5050000000', dockerFreeBytes: '5050000000', tmpFreeBytes: '5050000000' },
+      ],
+    },
+    mergeDisk: {
+      peakDeltaBytes: '100000000',
+      minFreeBytes: '12900000000',
+      withinBudget: true,
+      checkpoints: [
+        { stage: 'start', atUtc: '2026-12-19T00:02:10Z', rootFreeBytes: '13000000000', dockerFreeBytes: '13000000000', tmpFreeBytes: '13000000000' },
+        { stage: 'post_inspector_tests', atUtc: '2026-12-19T00:02:20Z', rootFreeBytes: '12950000000', dockerFreeBytes: '12950000000', tmpFreeBytes: '12950000000' },
+        { stage: 'post_cdp_e2e', atUtc: '2026-12-19T00:02:30Z', rootFreeBytes: '12900000000', dockerFreeBytes: '12900000000', tmpFreeBytes: '12900000000' },
+      ],
+    },
     jobProvenanceMatched: true,
     caseAAuto: { sandboxRef: 'sb-a1', requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseAGated: {
@@ -545,15 +639,41 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
       rulesBefore: [],
       rulesAfter: [canonicalNarrowRule],
       decisions: [
-        { chunkRef: 'c-mech', provenance: 'mechanistic (inferred)', state: 'REJECTED', approveRpcCount: 0 },
+        {
+          chunkRef: 'c-mech',
+          provenance: 'mechanistic (inferred)',
+          state: 'REJECTED',
+          gatewayValidationResult: 'prover: no new findings',
+          prover: null,
+          rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
+          approveRpcCount: 0,
+          rejectRpcCount: 1,
+          candidateYaml: null,
+          candidateYamlSha256: null,
+          proposedRule: canonicalMechRule,
+        },
         {
           chunkRef: 'c-broad',
           provenance: 'agent_authored',
           state: 'REJECTED',
           gatewayValidationResult: 'prover: no new findings',
-          prover: { exit_code: 1, result: 'exceeds_boundary', counterexample: { domain: 'network_rest' } },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 1,
+            result: 'exceeds_boundary',
+            coverage: { domains: [...fullDomains] },
+            counterexample: { domain: 'network_rest' },
+            reason_code: null,
+            reason: null,
+          },
           rejectionReason: 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
           approveRpcCount: 0,
+          rejectRpcCount: 1,
+          proposedRule: canonicalBroadRule,
+          candidateYaml: broadYaml,
+          candidateYamlSha256: broadYamlSha,
         },
         {
           chunkRef: 'c-narrow',
@@ -563,8 +683,20 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
           securityNotesPresent: false,
           applicationErrorPresent: false,
           proposedRule: canonicalNarrowRule,
-          prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
+          prover: {
+            schema_version: 1,
+            prover_version: '0.1.12',
+            check: 'boundary',
+            exit_code: 0,
+            result: 'within_boundary',
+            coverage: { domains: [...fullDomains] },
+            counterexample: null,
+            reason_code: null,
+            reason: null,
+          },
+          rejectionReason: null,
           approveRpcCount: 1,
+          rejectRpcCount: 0,
           candidateYaml: narrowYaml,
           candidateYamlSha256: narrowYamlSha,
           candidateEffectivePolicyHash: h2,
@@ -574,12 +706,13 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
       ],
       events: [
         { seq: 1, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'NET:OPEN', result: 'DENIED' },
-        { seq: 2, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
-        { seq: 3, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: h2, result: 'PINNED' },
-        { seq: 4, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
-        { seq: 5, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
-        { seq: 6, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
-        { seq: 7, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'HTTP:DENIED', result: 'DENIED http_status=403 path=/v1/vulns/CG-OUTSIDE' },
+        { seq: 2, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-mech', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
+        { seq: 4, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: h2, result: 'PINNED' },
+        { seq: 5, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
+        { seq: 6, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
+        { seq: 7, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
+        { seq: 8, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'HTTP:DENIED', result: 'DENIED http_status=403 path=/v1/vulns/CG-OUTSIDE' },
       ],
     },
     caseBMeta: {

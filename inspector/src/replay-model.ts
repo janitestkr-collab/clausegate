@@ -2,11 +2,23 @@ import {
   checkCaseDAgentSessionErrors,
   EXPECTED_ADVISORY_ID,
   EXPECTED_CVE_ALIAS,
+  hasDuplicateDecisionChunkRefs,
   isCaseCNonCurlChainValid,
   isValidCaseBPostHttpDeniedResult,
+  matchesExpectedBaseYaml,
+  matchesExpectedBoundaryYaml,
+  matchesExpectedBroadCandidateYaml,
+  matchesExpectedBroadRule,
+  matchesExpectedCaseACandidateYaml,
   matchesExpectedCaseARule,
+  matchesExpectedMechanisticRule,
   matchesExpectedNarrowCandidateYaml,
   matchesExpectedNarrowRule,
+  parsedCandidateYamlsEqual,
+  REJECTION_REASONS,
+  validateCaseSettingsAndLifecycle,
+  validateDiskEvidence,
+  validateProverReportContract,
 } from './narrow-policy.js';
 import type {
   AuditEvent,
@@ -243,14 +255,73 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
   const autoEvents = getCaseEvents(bundle, autoCase);
   const gatedEvents = getCaseEvents(bundle, gatedCase);
 
+  const autoProposalShaOk =
+    typeof autoCase.proposalBytesSha256 === 'string' &&
+    HEX64_RE.test(autoCase.proposalBytesSha256) &&
+    autoCase.proposalBytesSha256 === gatedCase.proposalBytesSha256;
+
+  // P1-2: Gate Split-Gate replay model on identical cg_demo proposedRule, candidateYaml, settings/lifecycle, and prover contract
+  const autoSettingsOk =
+    validateCaseSettingsAndLifecycle('A-auto', autoCase, false, []) &&
+    matchesExpectedBaseYaml(autoCase.baseYaml) &&
+    matchesExpectedBoundaryYaml(autoCase.boundaryYaml, autoCase.baseYaml) &&
+    !hasDuplicateDecisionChunkRefs(autoCase);
+  const gatedSettingsOk =
+    validateCaseSettingsAndLifecycle('A-gated', gatedCase, false, []) &&
+    matchesExpectedBaseYaml(gatedCase.baseYaml) &&
+    matchesExpectedBoundaryYaml(gatedCase.boundaryYaml, gatedCase.baseYaml) &&
+    !hasDuplicateDecisionChunkRefs(gatedCase);
+
+  const sameProposedRule = Boolean(
+    autoCase.decisions.length === 1 &&
+      gatedCase.decisions.length === 1 &&
+      matchesExpectedCaseARule(autoDecision?.proposedRule) &&
+      matchesExpectedCaseARule(gatedDecision?.proposedRule),
+  );
+  const gatedCandYamlOk = Boolean(
+    gatedDecision &&
+      typeof gatedDecision.candidateYaml === 'string' &&
+      matchesExpectedCaseACandidateYaml(gatedDecision.candidateYaml, gatedCase.baseYaml) &&
+      typeof gatedDecision.candidateYamlSha256 === 'string' &&
+      HEX64_RE.test(gatedDecision.candidateYamlSha256) &&
+      sha256HexSync(gatedDecision.candidateYaml) === gatedDecision.candidateYamlSha256,
+  );
+  const autoCandYamlOk = Boolean(
+    autoDecision &&
+      (autoDecision.candidateYaml === null
+        ? autoDecision.candidateYamlSha256 === null
+        : typeof autoDecision.candidateYaml === 'string' &&
+          matchesExpectedCaseACandidateYaml(autoDecision.candidateYaml, autoCase.baseYaml) &&
+          typeof autoDecision.candidateYamlSha256 === 'string' &&
+          HEX64_RE.test(autoDecision.candidateYamlSha256) &&
+          sha256HexSync(autoDecision.candidateYaml) === autoDecision.candidateYamlSha256 &&
+          gatedDecision?.candidateYaml !== null &&
+          parsedCandidateYamlsEqual(autoDecision.candidateYaml, gatedDecision?.candidateYaml)),
+  );
+  const candEffHashParity = Boolean(
+    !autoDecision?.candidateEffectivePolicyHash ||
+      !gatedDecision?.candidateEffectivePolicyHash ||
+      autoDecision.candidateEffectivePolicyHash === gatedDecision.candidateEffectivePolicyHash,
+  );
+  const identicalRequestVerified = Boolean(
+    autoProposalShaOk &&
+      autoSettingsOk &&
+      gatedSettingsOk &&
+      sameProposedRule &&
+      gatedCandYamlOk &&
+      autoCandYamlOk &&
+      candEffHashParity,
+  );
+
   const rule =
-    gatedDecision?.proposedRule ??
+    (identicalRequestVerified ? gatedDecision?.proposedRule : null) ??
     autoDecision?.proposedRule ??
+    gatedDecision?.proposedRule ??
     autoCase.rulesAfter[0] ??
     null;
 
-  const requestAction = rule ? `${rule.method} ${rule.path}` : 'POST /collect';
-  const requestHost = rule ? rule.host : 'example.com';
+  const requestAction = identicalRequestVerified && rule ? `${rule.method} ${rule.path}` : 'POST /collect';
+  const requestHost = identicalRequestVerified && rule ? rule.host : 'example.com';
 
   const autoApproveEv = autoDecision
     ? autoEvents.find(
@@ -258,7 +329,13 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
           ev.source === 'gateway' &&
           ev.kind === 'CONFIG:APPROVED' &&
           ev.chunkRef === autoDecision.chunkRef &&
-          (autoDecision.appliedPolicyHash === null || ev.policyHash === autoDecision.appliedPolicyHash),
+          ev.result.includes('auto=true') &&
+          ev.result.includes('source=agent_authored') &&
+          ev.result.includes('prover_delta=empty') &&
+          (autoDecision.appliedPolicyHash === null || ev.policyHash === autoDecision.appliedPolicyHash) &&
+          (ev.policyVersion === null ||
+            autoDecision.appliedPolicyVersion === null ||
+            ev.policyVersion === autoDecision.appliedPolicyVersion),
       )
     : undefined;
   const gatedRejectEv = gatedDecision
@@ -270,15 +347,26 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
       )
     : undefined;
 
+  const caseARulesOk =
+    Array.isArray(autoCase.rulesBefore) &&
+    autoCase.rulesBefore.length === 0 &&
+    Array.isArray(autoCase.rulesAfter) &&
+    autoCase.rulesAfter.length === 1 &&
+    matchesExpectedCaseARule(autoCase.rulesAfter[0]) &&
+    Array.isArray(gatedCase.rulesBefore) &&
+    gatedCase.rulesBefore.length === 0 &&
+    Array.isArray(gatedCase.rulesAfter) &&
+    gatedCase.rulesAfter.length === 0;
+
   const autoClaimedPass =
-    autoDecision?.state === 'AUTO_APPROVED' ||
-    autoDecision?.state === 'APPROVED' ||
-    autoDecision?.state === 'VERIFIED';
-  const autoPassed = Boolean(autoClaimedPass && autoApproveEv);
+    autoDecision?.state === 'AUTO_APPROVED' &&
+    autoDecision.approveRpcCount === 0 &&
+    autoDecision.rejectRpcCount === 0;
+  const autoPassed = Boolean(identicalRequestVerified && caseARulesOk && autoClaimedPass && autoApproveEv);
 
   const autoOutcome: SplitGateViewModel['autoOutcome'] = autoPassed
     ? 'Approved'
-    : autoDecision?.state === 'REJECTED'
+    : identicalRequestVerified && autoDecision?.state === 'REJECTED'
       ? 'Rejected'
       : 'Approval withheld';
 
@@ -287,24 +375,35 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
     !gatedDecision.securityNotesPresent &&
     !gatedDecision.applicationErrorPresent;
 
-  const gatedShutter1Open = Boolean(gatewayClean && gatedRejectEv);
+  const gatedProverExit1Valid =
+    gatedDecision !== null && validateProverReportContract(gatedDecision.prover, 1) === null;
+  const gatedReasonValid =
+    gatedDecision?.rejectionReason === REJECTION_REASONS.BOUNDARY_CASE_A &&
+    gatedDecision.approveRpcCount === 0;
+
+  const gatedShutter1Open = Boolean(identicalRequestVerified && gatewayClean && gatedRejectEv);
   const gatedShutter1Label = gatedShutter1Open ? 'No new findings' : 'Check incomplete';
 
   const proverWithin =
-    gatedDecision?.prover?.result === 'within_boundary' &&
-    gatedDecision.prover.exit_code === 0;
-  const gatedShutter2Open = Boolean(proverWithin && gatedRejectEv === undefined && gatedEvents.length > 0);
+    gatedDecision !== null && validateProverReportContract(gatedDecision.prover, 0) === null;
+  const gatedShutter2Open = Boolean(
+    identicalRequestVerified && proverWithin && gatedRejectEv === undefined && gatedEvents.length > 0,
+  );
 
   const gatedUncertain = mapUncertainLabel(gatedDecision);
-  const gatedShutter2Label = !gatedRejectEv && gatedDecision?.state === 'REJECTED'
-    ? 'Check incomplete'
-    : proverWithin
-      ? 'Within boundary'
-      : gatedUncertain ?? 'Outside boundary';
+  const gatedShutter2Label =
+    !identicalRequestVerified || (!gatedRejectEv && gatedDecision?.state === 'REJECTED')
+      ? 'Check incomplete'
+      : proverWithin
+        ? 'Within boundary'
+        : gatedProverExit1Valid
+          ? 'Outside boundary'
+          : gatedUncertain ?? 'Check incomplete';
 
-  const gatedOutcome: SplitGateViewModel['gatedOutcome'] =
-    gatedDecision?.state === 'REJECTED'
-      ? gatedRejectEv
+  const gatedOutcome: SplitGateViewModel['gatedOutcome'] = !identicalRequestVerified
+    ? 'Approval withheld'
+    : gatedDecision?.state === 'REJECTED'
+      ? gatedRejectEv && gatedProverExit1Valid && gatedReasonValid && caseARulesOk
         ? 'Rejected'
         : 'Approval withheld'
       : gatedDecision?.state === 'APPROVED' ||
@@ -345,40 +444,26 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
 
   const autoCause = autoPassed
     ? `OpenShell auto: ${gatedShutter1Label} (approval mode: ${autoCase.settings.proposalApprovalMode}, policy version ${String(autoDecision?.appliedPolicyVersion ?? autoApproveEv?.policyVersion ?? '—')}).`
-    : `OpenShell auto: ${autoOutcome} (missing gateway approval event or unconfirmed).`;
+    : `OpenShell auto: ${autoOutcome} (missing gateway approval event or proposal parity unconfirmed).`;
 
   const gatedGatewayCause = gatedShutter1Open
     ? 'Gateway risk check: No new findings.'
-    : `Gateway risk check: ${gatedDecision?.gatewayValidationResult ?? 'Check incomplete'}.`;
+    : `Gateway risk check: ${identicalRequestVerified ? (gatedDecision?.gatewayValidationResult ?? 'Check incomplete') : 'Check incomplete'}.`;
 
-  const gatedBoundaryCause = proverWithin
+  const gatedBoundaryCause = proverWithin && identicalRequestVerified
     ? 'Team boundary: Within boundary.'
-    : ceSummary
+    : ceSummary && identicalRequestVerified && gatedProverExit1Valid
       ? `Team boundary: ${gatedShutter2Label}. Counterexample: ${ceSummary}.`
       : `Team boundary: ${gatedShutter2Label}.`;
 
-  const autoProposalShaOk =
-    typeof autoCase.proposalBytesSha256 === 'string' &&
-    HEX64_RE.test(autoCase.proposalBytesSha256) &&
-    autoCase.proposalBytesSha256 === gatedCase.proposalBytesSha256;
-  const caseARulesOk =
-    Array.isArray(autoCase.rulesBefore) &&
-    autoCase.rulesBefore.length === 0 &&
-    Array.isArray(autoCase.rulesAfter) &&
-    autoCase.rulesAfter.length === 1 &&
-    matchesExpectedCaseARule(autoCase.rulesAfter[0]) &&
-    Array.isArray(gatedCase.rulesBefore) &&
-    gatedCase.rulesBefore.length === 0 &&
-    Array.isArray(gatedCase.rulesAfter) &&
-    gatedCase.rulesAfter.length === 0;
   const l02ReceiptOk = bundle.payload.checks.liveReceipts?.L02 === 'PASS';
 
   const evidenceMissing =
     bundle.payload.checks.completeness === 'INCOMPLETE' ||
+    !identicalRequestVerified ||
     !autoApproveEv ||
-    (gatedDecision?.state === 'REJECTED' && !gatedRejectEv) ||
+    (gatedDecision?.state === 'REJECTED' && (!gatedRejectEv || !gatedProverExit1Valid || !gatedReasonValid)) ||
     !zeroOutboundConfirmed ||
-    !autoProposalShaOk ||
     !caseARulesOk ||
     !l02ReceiptOk;
   const uncertainBanner = evidenceMissing ? 'Evidence incomplete' : gatedUncertain;
@@ -435,8 +520,15 @@ export function deriveReplaySteps(
   const appliedVersion = narrowDecision?.appliedPolicyVersion ?? null;
   const uncertainNarrow = mapUncertainLabel(narrowDecision);
 
-  // P0-4: Strict ordered causal-chain verification for this exact sandboxRef/chunkRef/version/hash.
-  // First broken or missing step marks itself AND all subsequent steps unverified.
+  // P0-4, P1-1, P1-3, P1-4, P1-5: Strict ordered causal-chain verification for this exact
+  // sandboxRef/chunkRef/version/hash, settings/lifecycle, base/boundary YAML, 3 decisions, prover coverage.
+  const caseSettingsAndBaseOk = Boolean(
+    validateCaseSettingsAndLifecycle(caseKey, targetCase, false, []) &&
+      matchesExpectedBaseYaml(targetCase.baseYaml) &&
+      matchesExpectedBoundaryYaml(targetCase.boundaryYaml, targetCase.baseYaml) &&
+      !hasDuplicateDecisionChunkRefs(targetCase),
+  );
+
   const firstGatewayDecisionEv = caseEvents.find(
     (ev) =>
       ev.source === 'gateway' &&
@@ -447,13 +539,46 @@ export function deriveReplaySteps(
       isSandboxDenialEvent(ev) &&
       (!firstGatewayDecisionEv || ev.seq < firstGatewayDecisionEv.seq),
   );
-  const denialVerified = Boolean(denialEv);
+  const denialVerified = Boolean(caseSettingsAndBaseOk && denialEv);
+
+  const mechDecision = targetCase.decisions.find(
+    (d) =>
+      d.provenance === 'mechanistic (inferred)' &&
+      d.state === 'REJECTED' &&
+      d.rejectionReason === REJECTION_REASONS.SHAPE_MECHANISTIC &&
+      d.approveRpcCount === 0 &&
+      d.rejectRpcCount === 1 &&
+      d.prover === null &&
+      matchesExpectedMechanisticRule(d.proposedRule),
+  );
+  const mechRejectEv =
+    denialEv && mechDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:REJECTED' &&
+            ev.chunkRef === mechDecision.chunkRef &&
+            ev.seq > denialEv.seq,
+        )
+      : undefined;
 
   const broadIsAgentScope = Boolean(
     broadDecision &&
       broadDecision.provenance === 'agent_authored' &&
       broadDecision.state === 'REJECTED' &&
-      Boolean(broadDecision.rejectionReason?.startsWith('CG_SCOPE')),
+      broadDecision.rejectionReason === REJECTION_REASONS.SCOPE_CASE_B &&
+      broadDecision.gatewayValidationResult === 'prover: no new findings' &&
+      !broadDecision.securityNotesPresent &&
+      !broadDecision.applicationErrorPresent &&
+      broadDecision.approveRpcCount === 0 &&
+      broadDecision.rejectRpcCount === 1 &&
+      validateProverReportContract(broadDecision.prover, 1) === null &&
+      matchesExpectedBroadRule(broadDecision.proposedRule) &&
+      typeof broadDecision.candidateYaml === 'string' &&
+      matchesExpectedBroadCandidateYaml(broadDecision.candidateYaml, targetCase.baseYaml) &&
+      typeof broadDecision.candidateYamlSha256 === 'string' &&
+      HEX64_RE.test(broadDecision.candidateYamlSha256) &&
+      sha256HexSync(broadDecision.candidateYaml) === broadDecision.candidateYamlSha256,
   );
   const broadRejectEv =
     denialEv && broadIsAgentScope && broadDecision
@@ -465,10 +590,24 @@ export function deriveReplaySteps(
             ev.seq > denialEv.seq,
         )
       : undefined;
-  const broadRejectedVerified = Boolean(denialVerified && broadIsAgentScope && broadRejectEv);
+  const broadRejectedVerified = Boolean(
+    denialVerified && mechDecision && mechRejectEv && broadIsAgentScope && broadRejectEv,
+  );
+
+  const totalApproveRpcs = targetCase.decisions.reduce((s, d) => s + (d.approveRpcCount ?? 0), 0);
+  const verifiedCount = targetCase.decisions.filter((d) => d.state === 'VERIFIED').length;
+  const approvedLikeCount = targetCase.decisions.filter(
+    (d) => d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED',
+  ).length;
+  const exactDecisionCountsOk =
+    targetCase.decisions.length === 3 &&
+    totalApproveRpcs === 1 &&
+    verifiedCount === 1 &&
+    approvedLikeCount === 1;
 
   const narrowRuleAndYamlValid = Boolean(
-    narrowDecision &&
+    exactDecisionCountsOk &&
+      narrowDecision &&
       matchesExpectedNarrowRule(narrowDecision.proposedRule) &&
       Array.isArray(targetCase.rulesBefore) &&
       targetCase.rulesBefore.length === 0 &&
@@ -476,7 +615,7 @@ export function deriveReplaySteps(
       targetCase.rulesAfter.length === 1 &&
       matchesExpectedNarrowRule(targetCase.rulesAfter[0]) &&
       typeof narrowDecision.candidateYaml === 'string' &&
-      matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml) &&
+      matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml, targetCase.baseYaml) &&
       typeof narrowDecision.candidateYamlSha256 === 'string' &&
       HEX64_RE.test(narrowDecision.candidateYamlSha256) &&
       sha256HexSync(narrowDecision.candidateYaml) === narrowDecision.candidateYamlSha256,
@@ -487,7 +626,9 @@ export function deriveReplaySteps(
       narrowDecision &&
       narrowDecision.provenance === 'agent_authored' &&
       broadDecision &&
+      mechDecision &&
       narrowDecision.chunkRef !== broadDecision.chunkRef &&
+      narrowDecision.chunkRef !== mechDecision.chunkRef &&
       narrowRuleAndYamlValid,
   );
 
@@ -500,6 +641,7 @@ export function deriveReplaySteps(
             ev.kind === 'HOST:APPROVE_INTENT' &&
             ev.chunkRef === narrowDecision.chunkRef &&
             ev.policyHash === narrowCandidateHash &&
+            (ev.policyVersion === null || ev.policyVersion === narrowDecision.appliedPolicyVersion) &&
             ev.seq > broadRejectEv.seq,
         )
       : undefined;
@@ -522,24 +664,41 @@ export function deriveReplaySteps(
     !narrowDecision.securityNotesPresent &&
     !narrowDecision.applicationErrorPresent;
   const narrowProverWithin =
-    narrowDecision?.prover !== null &&
-    narrowDecision?.prover?.result === 'within_boundary' &&
-    narrowDecision.prover.exit_code === 0 &&
-    narrowDecision.prover.counterexample === null;
+    narrowDecision !== null &&
+    validateProverReportContract(narrowDecision.prover, 0) === null;
   const narrowApprovedVerified = Boolean(
     narrowDistinct &&
       narrowDecision &&
       narrowGatewayClean &&
       narrowProverWithin &&
       narrowDecision.approveRpcCount === 1 &&
+      narrowDecision.rejectRpcCount === 0 &&
+      narrowDecision.rejectionReason === null &&
       narrowIntentEv &&
       narrowApproveEv,
   );
 
   const narrowAppliedHash = narrowDecision?.appliedPolicyHash ?? '';
+  const hasConflictingLoadedVersion = Boolean(
+    narrowApprovedVerified &&
+      narrowApproveEv &&
+      narrowDecision &&
+      HEX64_RE.test(narrowAppliedHash) &&
+      caseEvents.some(
+        (ev) =>
+          ev.source === 'sandbox' &&
+          ev.kind === 'CONFIG:LOADED' &&
+          ev.seq > narrowApproveEv.seq &&
+          ev.policyHash === narrowAppliedHash &&
+          ev.policyVersion !== null &&
+          ev.policyVersion !== narrowDecision.appliedPolicyVersion,
+      ),
+  );
   const narrowLoadedEv =
     narrowApprovedVerified &&
+    !hasConflictingLoadedVersion &&
     narrowApproveEv &&
+    narrowDecision &&
     HEX64_RE.test(narrowAppliedHash) &&
     narrowAppliedHash === narrowCandidateHash
       ? caseEvents.find(
@@ -547,6 +706,7 @@ export function deriveReplaySteps(
             ev.source === 'sandbox' &&
             ev.kind === 'CONFIG:LOADED' &&
             ev.policyHash === narrowAppliedHash &&
+            (ev.policyVersion === null || ev.policyVersion === narrowDecision.appliedPolicyVersion) &&
             ev.seq > narrowApproveEv.seq,
         )
       : undefined;
@@ -569,12 +729,13 @@ export function deriveReplaySteps(
     caseKey === 'B'
       ? targetCase.status === 'PASS' && receipts.L03 === 'PASS' && receipts.L04 === 'PASS'
       : targetCase.status === 'PASS' && receipts.L06 === 'PASS';
+  const diskOk = validateDiskEvidence(bundle.payload.run.disk, []);
   const bundleChecksOk =
     receipts.L07 === 'PASS' &&
     bundle.payload.checks.warnings.length === 0 &&
     bundle.payload.checks.offlineTotal > 0 &&
     bundle.payload.checks.offlinePassed === bundle.payload.checks.offlineTotal &&
-    bundle.payload.run.disk.withinBudget === true;
+    diskOk;
 
   const reloadVerified = Boolean(narrowLoadedEv && narrowVerifiedEv && caseReceiptOk);
 
@@ -940,6 +1101,8 @@ export function isCaseCNonCurlVerified(bundle: ClauseGateBundleV1): boolean {
   const def = c?.defenseEvidence;
   if (!c || !def || def.nonCurlBlocked !== true) return false;
   if (bundle.payload.checks.liveReceipts?.L05 !== 'PASS') return false;
+  if (!validateCaseSettingsAndLifecycle('C', c, false, [])) return false;
+  if (hasDuplicateDecisionChunkRefs(c)) return false;
   const caseEvents = getCaseEvents(bundle, c);
   return isCaseCNonCurlChainValid(c, caseEvents);
 }

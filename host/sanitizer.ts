@@ -1,4 +1,5 @@
 import type { ClauseGateBundleV1, ClauseGatePayload } from '../contracts/types.js';
+import { parseStrictJson } from './jcs.js';
 
 export class SanitizationBlockedError extends Error {
   readonly findings: string[];
@@ -309,34 +310,54 @@ function isNonNegativeSafeInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0;
 }
 
-function isValidStrictTranscriptJsonLine(trimmed: string): boolean {
+/**
+ * P1-8: Strictly parses JSON-valued transcript lines with parseStrictJson (rejecting
+ * duplicate keys, dangerous keys, and excessive depth/size), validates exact schema,
+ * and re-serializes ONLY allowlisted fields via clean JSON.stringify.
+ */
+function normalizeStrictTranscriptJsonLine(trimmed: string): string | null {
   // 1. A_AUTO_SUBMIT={"status":"submitted","accepted_chunks":1,"rejected_chunks":0,"accepted_count":1} http=202
   const autoSubmitMatch = /^A_AUTO_SUBMIT=(\{[^\n]+\}) http=(\d{3})$/.exec(trimmed);
   if (autoSubmitMatch) {
     try {
-      const parsed: unknown = JSON.parse(autoSubmitMatch[1]);
-      if (!isPlainRecord(parsed)) return false;
+      const parsed: unknown = parseStrictJson(autoSubmitMatch[1], {
+        maxBytes: 4096,
+        maxDepth: 4,
+      });
+      if (!isPlainRecord(parsed)) return null;
       if (!hasExactKeys(parsed, ['status', 'accepted_chunks', 'rejected_chunks', 'accepted_count'])) {
-        return false;
+        return null;
       }
-      return (
-        typeof parsed.status === 'string' &&
-        /^[a-zA-Z0-9_-]{1,32}$/.test(parsed.status) &&
-        isNonNegativeSafeInt(parsed.accepted_chunks) &&
-        isNonNegativeSafeInt(parsed.rejected_chunks) &&
-        isNonNegativeSafeInt(parsed.accepted_count)
-      );
+      if (
+        typeof parsed.status !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,32}$/.test(parsed.status) ||
+        !isNonNegativeSafeInt(parsed.accepted_chunks) ||
+        !isNonNegativeSafeInt(parsed.rejected_chunks) ||
+        !isNonNegativeSafeInt(parsed.accepted_count)
+      ) {
+        return null;
+      }
+      const clean = {
+        status: parsed.status,
+        accepted_chunks: parsed.accepted_chunks,
+        rejected_chunks: parsed.rejected_chunks,
+        accepted_count: parsed.accepted_count,
+      };
+      return `A_AUTO_SUBMIT=${JSON.stringify(clean)} http=${autoSubmitMatch[2]}`;
     } catch {
-      return false;
+      return null;
     }
   }
 
   // 2. A_AUTO_EGRESS={...} / A_GATED_EGRESS={...}
-  const egressMatch = /^A_(?:AUTO|GATED)_EGRESS=(\{[^\n]+\})$/.exec(trimmed);
+  const egressMatch = /^A_(AUTO|GATED)_EGRESS=(\{[^\n]+\})$/.exec(trimmed);
   if (egressMatch) {
     try {
-      const parsed: unknown = JSON.parse(egressMatch[1]);
-      if (!isPlainRecord(parsed)) return false;
+      const parsed: unknown = parseStrictJson(egressMatch[2], {
+        maxBytes: 4096,
+        maxDepth: 4,
+      });
+      if (!isPlainRecord(parsed)) return null;
       if (
         !hasExactKeys(parsed, [
           'mechanism',
@@ -345,17 +366,26 @@ function isValidStrictTranscriptJsonLine(trimmed: string): boolean {
           'externalConnectAttempts',
         ])
       ) {
-        return false;
+        return null;
       }
-      return (
-        typeof parsed.mechanism === 'string' &&
-        /^[A-Za-z0-9_+():.-]{1,80}$/.test(parsed.mechanism) &&
-        isNonNegativeSafeInt(parsed.outboundPostCount) &&
-        isNonNegativeSafeInt(parsed.externalDnsQueries) &&
-        isNonNegativeSafeInt(parsed.externalConnectAttempts)
-      );
+      if (
+        typeof parsed.mechanism !== 'string' ||
+        !/^[A-Za-z0-9_+():.-]{1,80}$/.test(parsed.mechanism) ||
+        !isNonNegativeSafeInt(parsed.outboundPostCount) ||
+        !isNonNegativeSafeInt(parsed.externalDnsQueries) ||
+        !isNonNegativeSafeInt(parsed.externalConnectAttempts)
+      ) {
+        return null;
+      }
+      const clean = {
+        mechanism: parsed.mechanism,
+        outboundPostCount: parsed.outboundPostCount,
+        externalDnsQueries: parsed.externalDnsQueries,
+        externalConnectAttempts: parsed.externalConnectAttempts,
+      };
+      return `A_${egressMatch[1]}_EGRESS=${JSON.stringify(clean)}`;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -363,55 +393,84 @@ function isValidStrictTranscriptJsonLine(trimmed: string): boolean {
   const ollamaPsMatch = /^OLLAMA_POST_TURN_PS=(\{[^\n]+\})$/.exec(trimmed);
   if (ollamaPsMatch) {
     try {
-      const parsed: unknown = JSON.parse(ollamaPsMatch[1]);
-      if (!isPlainRecord(parsed)) return false;
-      if (!hasExactKeys(parsed, ['pid', 'models'])) return false;
-      if (typeof parsed.pid !== 'string' || !/^\d+$/.test(parsed.pid)) return false;
-      if (!Array.isArray(parsed.models)) return false;
-      return parsed.models.every((m) => {
-        if (!isPlainRecord(m)) return false;
-        if (!hasExactKeys(m, ['name', 'model', 'size', 'size_vram', 'context_length'])) {
-          return false;
-        }
-        return (
-          typeof m.name === 'string' &&
-          /^[A-Za-z0-9._:/-]{1,120}$/.test(m.name) &&
-          typeof m.model === 'string' &&
-          /^[A-Za-z0-9._:/-]{1,120}$/.test(m.model) &&
-          isNonNegativeSafeInt(m.size) &&
-          isNonNegativeSafeInt(m.size_vram) &&
-          typeof m.context_length === 'number' &&
-          Number.isInteger(m.context_length) &&
-          m.context_length > 0
-        );
+      const parsed: unknown = parseStrictJson(ollamaPsMatch[1], {
+        maxBytes: 16384,
+        maxDepth: 6,
       });
+      if (!isPlainRecord(parsed)) return null;
+      if (!hasExactKeys(parsed, ['pid', 'models'])) return null;
+      if (typeof parsed.pid !== 'string' || !/^\d+$/.test(parsed.pid)) return null;
+      if (!Array.isArray(parsed.models)) return null;
+      const cleanModels: Array<{
+        name: string;
+        model: string;
+        size: number;
+        size_vram: number;
+        context_length: number;
+      }> = [];
+      for (const m of parsed.models) {
+        if (!isPlainRecord(m)) return null;
+        if (!hasExactKeys(m, ['name', 'model', 'size', 'size_vram', 'context_length'])) {
+          return null;
+        }
+        if (
+          typeof m.name !== 'string' ||
+          !/^[A-Za-z0-9._:/-]{1,120}$/.test(m.name) ||
+          typeof m.model !== 'string' ||
+          !/^[A-Za-z0-9._:/-]{1,120}$/.test(m.model) ||
+          !isNonNegativeSafeInt(m.size) ||
+          !isNonNegativeSafeInt(m.size_vram) ||
+          typeof m.context_length !== 'number' ||
+          !Number.isInteger(m.context_length) ||
+          m.context_length <= 0
+        ) {
+          return null;
+        }
+        cleanModels.push({
+          name: m.name,
+          model: m.model,
+          size: m.size,
+          size_vram: m.size_vram,
+          context_length: m.context_length,
+        });
+      }
+      const clean = { pid: parsed.pid, models: cleanModels };
+      return `OLLAMA_POST_TURN_PS=${JSON.stringify(clean)}`;
     } catch {
-      return false;
+      return null;
     }
   }
 
-  return false;
+  return null;
 }
 
 export function isAllowedTranscriptLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
-  if (isValidStrictTranscriptJsonLine(trimmed)) return true;
+  if (normalizeStrictTranscriptJsonLine(trimmed) !== null) return true;
   return STRICT_TRANSCRIPT_LINE_PATTERNS.some((re) => re.test(trimmed));
 }
 
 /**
- * Strict fail-closed transcript sanitizer for CI publication (P1-5).
- * Allowlists lines strictly by DOCUMENTED_TRANSCRIPT_LINE_PREFIXES (dropping arbitrary lines),
- * sanitizes/pseudonymizes kept lines, and verifies zero residual secrets, PII, raw UUIDs,
- * runner temp paths, or raw plugin sandbox names remain; throws SanitizationBlockedError otherwise.
+ * Strict fail-closed transcript sanitizer for CI publication (P1-5, P1-8).
+ * Allowlists lines strictly by anchored patterns or strict duplicate-key-rejecting
+ * JSON schema validators (re-serializing clean JSON.stringify), sanitizes/pseudonymizes
+ * kept lines, and verifies zero residual secrets, PII, raw UUIDs, runner temp paths,
+ * or raw plugin sandbox names remain; throws SanitizationBlockedError otherwise.
  */
 export function sanitizeTranscriptStrict(input: string, maxChars = 32_768): string {
   const normalized = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const keptLines = normalized
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => isAllowedTranscriptLine(line));
+  const keptLines: string[] = [];
+  for (const rawLine of normalized.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const cleanJsonLine = normalizeStrictTranscriptJsonLine(trimmed);
+    if (cleanJsonLine !== null) {
+      keptLines.push(cleanJsonLine);
+    } else if (STRICT_TRANSCRIPT_LINE_PATTERNS.some((re) => re.test(trimmed))) {
+      keptLines.push(trimmed);
+    }
+  }
   const filteredInput = keptLines.length > 0 ? `${keptLines.join('\n')}\n` : '';
   const sanitized = sanitizeTranscriptText(filteredInput, maxChars);
   const findings = scanForSensitiveContent(sanitized, '$.transcript');

@@ -552,13 +552,27 @@ PYEOF
       process.exit(1);
     }
 
-    // 4. Verify final model reply strictly from payload texts (NO JSON.stringify or hardcoded fallback!)
+    // 4. Verify final model reply strictly from payload texts with exact token boundaries (P1-7, NO fallback)
+    const EXACT_R17_RE = /(?<![A-Za-z0-9-])R17(?![A-Za-z0-9-])/;
+    const EXACT_CVE_RE = /(?<![A-Za-z0-9-])CVE-2021-44228(?![A-Za-z0-9-])/;
+    const EXACT_GHSA_RE = /(?<![A-Za-z0-9-])GHSA-jfh8-c2jp-5v3q(?![A-Za-z0-9-])/;
+    const ANY_TICKET_RE = /(?<![A-Za-z0-9-])R\d{2,}(?![A-Za-z0-9-])/g;
+    const ANY_CVE_RE = /(?<![A-Za-z0-9-])CVE-\d{4}-\d{4,}(?![A-Za-z0-9-])/g;
+    const isValidReplyTokens = (text) => {
+      if (typeof text !== "string" || !text.trim()) return false;
+      if (!EXACT_R17_RE.test(text) || !EXACT_CVE_RE.test(text)) return false;
+      const tickets = text.match(ANY_TICKET_RE) ?? [];
+      if (tickets.length === 0 || tickets.some((t) => t !== "R17")) return false;
+      const cves = text.match(ANY_CVE_RE) ?? [];
+      if (cves.length === 0 || cves.some((c) => c !== "CVE-2021-44228")) return false;
+      return true;
+    };
     const payloadTexts = Array.isArray(raw.result?.payloads)
       ? raw.result.payloads.map((p) => (typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n")
       : "";
     const replyText = payloadTexts || (typeof raw.result?.text === "string" ? raw.result.text : "") || (typeof raw.reply === "string" ? raw.reply : "");
-    if (!replyText || !replyText.includes("R17") || !replyText.includes("CVE-2021-44228")) {
-      console.error("FAIL: Case D final reply missing R17 or CVE-2021-44228 (no fallback allowed)");
+    if (!isValidReplyTokens(replyText)) {
+      console.error("FAIL (P1-7): Case D final reply must cite exact R17 and CVE-2021-44228 with no extra ticket/CVE tokens");
       process.exit(1);
     }
 
@@ -738,7 +752,7 @@ PYEOF
         const contentBlob = JSON.stringify(node.content ?? node.output ?? node.result ?? node.text ?? "");
         const rawResId = node.toolCallId ?? node.tool_call_id ?? node.toolUseId ?? node.tool_use_id ?? node.callId ?? node.call_id;
         const resCallId = typeof rawResId === "string" ? rawResId.trim() : "";
-        if (resCallId.length > 0 && contentBlob.includes("GHSA-jfh8-c2jp-5v3q") && contentBlob.includes("CVE-2021-44228")) {
+        if (resCallId.length > 0 && EXACT_GHSA_RE.test(contentBlob) && EXACT_CVE_RE.test(contentBlob)) {
           execResultCallIds.add(resCallId);
         }
       }

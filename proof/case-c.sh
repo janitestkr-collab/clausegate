@@ -261,7 +261,7 @@ else:
       /\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || "")) &&
       !/\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || ""));
 
-    const SAFE_PROC_RE = /^(\/usr\/(?:local\/)?bin\/[A-Za-z0-9._-]+|\/bin\/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)$/;
+    const ALLOWED_CASE_C_NON_CURL_PROC_RE = /^\/(?:usr\/)?bin\/python3(?:\.\d+)?$/;
     const isValidCaseCAllowed = (res) => {
       if (typeof res !== "string") return false;
       const tokens = res.trim().split(/\s+/);
@@ -295,7 +295,7 @@ else:
         const v = tokens[i].slice(eq + 1);
         if (seen.has(k)) return false;
         seen.add(k);
-        if ((k === "process" || k === "binary") && (!SAFE_PROC_RE.test(v) || v === "/usr/bin/curl" || v === "curl")) return false;
+        if ((k === "process" || k === "binary") && !ALLOWED_CASE_C_NON_CURL_PROC_RE.test(v)) return false;
         else if (k === "host" && v !== "api.osv.dev") return false;
         else if (k === "method" && v !== "GET") return false;
         else if (k === "path" && v !== "/v1/vulns/GHSA-jfh8-c2jp-5v3q") return false;

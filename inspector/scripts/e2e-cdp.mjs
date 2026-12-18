@@ -298,6 +298,7 @@ async function run() {
       ciBundle = JSON.parse(fs.readFileSync(ciBundlePath, 'utf8'));
     } else {
       const ciPayload = structuredClone(sampleObj.payload);
+      ciPayload.run.id = '50316555210';
       ciPayload.run.source = 'Recorded in CI';
       ciPayload.run.workflowUrl =
         'https://github.com/clausegate/clausegate/actions/runs/50316555210';

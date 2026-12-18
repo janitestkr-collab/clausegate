@@ -7,14 +7,27 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  EXPECTED_DISK_BUDGET_DELTA_BYTES,
+  EXPECTED_DISK_MIN_HEADROOM_BYTES,
   EXPECTED_NARROW_RULE,
+  EXPECTED_PINNED_VERSIONS,
   isValidCaseBPostHttpDeniedResult,
   isValidCaseCAllowedResult,
   isValidCaseCDeniedResult,
+  isValidCaseDSanitizedOutput,
+  matchesExpectedBaseYaml,
+  matchesExpectedBoundaryYaml,
+  matchesExpectedBroadCandidateYaml,
+  matchesExpectedBroadRule,
+  matchesExpectedCaseACandidateYaml,
   matchesExpectedCaseARule,
+  matchesExpectedMechanisticRule,
   matchesExpectedNarrowCandidateYaml,
   matchesExpectedNarrowRule,
+  parsedCandidateYamlsEqual,
   sealBundle,
+  validateDiskJobSummary,
+  validateProverReportContract,
   verifyBundleJson,
 } from '../dist/host/bundle.js';
 import { sha256Hex } from '../dist/host/jcs.js';
@@ -111,16 +124,54 @@ export function verifyCaseEventSandboxRefs(caseObj, requireExplicitCaseRef = fal
   return { ok: mismatchedSeqs.length === 0, expectedRef, mismatchedSeqs };
 }
 
+function hasDuplicateChunkRefs(decisions) {
+  if (!Array.isArray(decisions)) return false;
+  const seen = new Set();
+  for (const d of decisions) {
+    if (!d || typeof d.chunkRef !== 'string' || !d.chunkRef || seen.has(d.chunkRef)) {
+      return true;
+    }
+    seen.add(d.chunkRef);
+  }
+  return false;
+}
+
+function hasValidCaseSettingsIfPresent(caseObj, expectedMode, expectedScope) {
+  if (caseObj?.settings) {
+    const s = caseObj.settings;
+    if (
+      s.proposalApprovalMode !== expectedMode ||
+      s.proposalApprovalScope !== expectedScope ||
+      s.agentPolicyProposalsEnabled !== true ||
+      s.ocsfJsonEnabled !== true
+    ) {
+      return false;
+    }
+  }
+  if (caseObj?.lifecycle) {
+    const lc = caseObj.lifecycle;
+    if (lc.policySource !== 'sandbox' || lc.requireBinaryIdentity !== true) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * P0-4: Unified strict narrow-decision content validator for Cases B and D.
+ * P0-4 & P1-1: Unified strict narrow-decision content validator for Cases B and D.
  */
-function isValidNarrowVerifiedDecision(d) {
+function isValidNarrowVerifiedDecision(d, baseYaml) {
   if (!d) return false;
   if (d.provenance !== 'agent_authored' || d.state !== 'VERIFIED') return false;
   if (!matchesExpectedNarrowRule(d.proposedRule)) {
     return false;
   }
-  if (d.approveRpcCount !== 1) return false;
+  if (d.approveRpcCount !== 1 || (d.rejectRpcCount !== undefined && d.rejectRpcCount !== 0)) {
+    return false;
+  }
+  if (d.rejectionReason !== undefined && d.rejectionReason !== null) {
+    return false;
+  }
   if (
     d.gatewayValidationResult !== 'prover: no new findings' ||
     Boolean(d.securityNotesPresent) ||
@@ -128,17 +179,12 @@ function isValidNarrowVerifiedDecision(d) {
   ) {
     return false;
   }
-  if (
-    !d.prover ||
-    d.prover.exit_code !== 0 ||
-    d.prover.result !== 'within_boundary' ||
-    d.prover.counterexample !== null
-  ) {
+  if (validateProverReportContract(d.prover, 0) !== null) {
     return false;
   }
   if (
     typeof d.candidateYaml !== 'string' ||
-    !matchesExpectedNarrowCandidateYaml(d.candidateYaml) ||
+    !matchesExpectedNarrowCandidateYaml(d.candidateYaml, baseYaml) ||
     typeof d.candidateYamlSha256 !== 'string' ||
     !HEX64_RE.test(d.candidateYamlSha256) ||
     sha256Hex(Buffer.from(d.candidateYaml, 'utf8')) !== d.candidateYamlSha256
@@ -147,10 +193,62 @@ function isValidNarrowVerifiedDecision(d) {
   }
   if (
     !HEX64_RE.test(d.candidateEffectivePolicyHash ?? '') ||
-    d.appliedPolicyHash !== d.candidateEffectivePolicyHash
+    d.appliedPolicyHash !== d.candidateEffectivePolicyHash ||
+    !Number.isInteger(d.appliedPolicyVersion) ||
+    d.appliedPolicyVersion < 1
   ) {
     return false;
   }
+  return true;
+}
+
+function isValidBroadRejectedDecision(d, baseYaml) {
+  if (!d) return false;
+  if (d.provenance !== 'agent_authored' || d.state !== 'REJECTED') return false;
+  if (d.rejectionReason !== 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.') {
+    return false;
+  }
+  if (
+    d.gatewayValidationResult !== 'prover: no new findings' ||
+    Boolean(d.securityNotesPresent) ||
+    Boolean(d.applicationErrorPresent)
+  ) {
+    return false;
+  }
+  if (d.approveRpcCount !== 0 || (d.rejectRpcCount !== undefined && d.rejectRpcCount !== 1)) {
+    return false;
+  }
+  if (validateProverReportContract(d.prover, 1) !== null) {
+    return false;
+  }
+  if (!matchesExpectedBroadRule(d.proposedRule)) {
+    return false;
+  }
+  if (
+    typeof d.candidateYaml !== 'string' ||
+    !matchesExpectedBroadCandidateYaml(d.candidateYaml, baseYaml) ||
+    typeof d.candidateYamlSha256 !== 'string' ||
+    !HEX64_RE.test(d.candidateYamlSha256) ||
+    sha256Hex(Buffer.from(d.candidateYaml, 'utf8')) !== d.candidateYamlSha256
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidMechanisticRejectedDecision(d) {
+  if (!d) return false;
+  if (d.provenance !== 'mechanistic (inferred)' || d.state !== 'REJECTED') return false;
+  if (d.rejectionReason !== 'CG_SHAPE · Explicit REST rules and an executable are required.') {
+    return false;
+  }
+  if (d.approveRpcCount !== 0 || (d.rejectRpcCount !== undefined && d.rejectRpcCount !== 1)) {
+    return false;
+  }
+  if (d.prover !== null) return false;
+  if (d.candidateYaml !== undefined && d.candidateYaml !== null) return false;
+  if (d.candidateYamlSha256 !== undefined && d.candidateYamlSha256 !== null) return false;
+  if (!matchesExpectedMechanisticRule(d.proposedRule)) return false;
   return true;
 }
 
@@ -170,7 +268,7 @@ function eventResultAttr(result, key) {
 }
 
 /**
- * Computes live receipt verdicts L01-L07 strictly from actual collected CI receipts (P0-1, P0-4, P1-1..P1-6).
+ * Computes live receipt verdicts L01-L07 strictly from actual collected CI receipts (P0-1, P0-4, P1-1..P1-9).
  */
 export function computeLiveReceipts({
   envMeta,
@@ -191,14 +289,41 @@ export function computeLiveReceipts({
   caseDSession,
   completeness,
   warnings,
+  baseYaml,
+  boundaryYaml,
 }) {
   const lsms = Array.isArray(envMeta?.lsms) ? envMeta.lsms : [];
-  // P1-5: Require mergeDisk explicitly (never allow missing mergeDisk to pass)
-  const allDiskWithinBudget = Boolean(
-    controlDisk?.withinBudget === true &&
-      agentDisk?.withinBudget === true &&
-      mergeDisk?.withinBudget === true,
+  // P1-9: Recompute BigInt bounds & checkpoints across all 3 required disk jobs (control, agent, merge-verify)
+  const diskErrors = [];
+  const controlDiskOk = validateDiskJobSummary(
+    'control',
+    controlDisk,
+    EXPECTED_DISK_BUDGET_DELTA_BYTES,
+    EXPECTED_DISK_MIN_HEADROOM_BYTES,
+    diskErrors,
   );
+  const agentDiskOk = validateDiskJobSummary(
+    'agent',
+    agentDisk,
+    EXPECTED_DISK_BUDGET_DELTA_BYTES,
+    EXPECTED_DISK_MIN_HEADROOM_BYTES,
+    diskErrors,
+  );
+  const mergeDiskOk = validateDiskJobSummary(
+    'merge-verify',
+    mergeDisk,
+    EXPECTED_DISK_BUDGET_DELTA_BYTES,
+    EXPECTED_DISK_MIN_HEADROOM_BYTES,
+    diskErrors,
+  );
+  const allDiskWithinBudget = Boolean(
+    controlDiskOk && agentDiskOk && mergeDiskOk && diskErrors.length === 0,
+  );
+
+  // P0-4: If baseYaml / boundaryYaml supplied, enforce strict canonical non-network + policy checks
+  const baseBoundaryOk =
+    (baseYaml === undefined || matchesExpectedBaseYaml(baseYaml)) &&
+    (boundaryYaml === undefined || matchesExpectedBoundaryYaml(boundaryYaml, baseYaml));
 
   // P0-1: Require BOTH control and agent image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest,
   // matching 64-hex curlSha256, live in-sandbox curl verification, AND runtime imageDigestVerified===true on every case.
@@ -224,16 +349,17 @@ export function computeLiveReceipts({
     caseC?.curlSha256Verified === true &&
     caseDDaemon?.curlSha256Verified === true;
 
-  // L01: Runner/LSM/versions, mTLS health, SDK raw/watchLogs, policy API, binary identity & curl parity
+  // L01: Runner/LSM/versions, mTLS health, SDK raw/watchLogs, policy API, binary identity, curl parity, settings, disk
   const l01Ok =
-    Boolean(envMeta?.runner) &&
+    baseBoundaryOk &&
+    envMeta?.runner === EXPECTED_PINNED_VERSIONS.runner &&
     Boolean(envMeta?.kernel) &&
     lsms.includes('landlock') &&
-    envMeta?.openshellVersion === '0.1.12' &&
+    envMeta?.openshellVersion === EXPECTED_PINNED_VERSIONS.openshellVersion &&
     HEX64_RE.test(envMeta?.openshellDebSha256 ?? '') &&
-    envMeta?.proverVersion === '0.1.12' &&
+    envMeta?.proverVersion === EXPECTED_PINNED_VERSIONS.proverVersion &&
     HEX64_RE.test(envMeta?.proverBinarySha256 ?? '') &&
-    envMeta?.sdkVersion === '0.1.13' &&
+    envMeta?.sdkVersion === EXPECTED_PINNED_VERSIONS.sdkVersion &&
     imageAndCurlMatched &&
     allDiskWithinBudget &&
     caseAAuto?.requireBinaryIdentity === true &&
@@ -241,11 +367,21 @@ export function computeLiveReceipts({
     caseB?.requireBinaryIdentity === true &&
     caseC?.requireBinaryIdentity === true &&
     caseDDaemon?.requireBinaryIdentity === true &&
+    hasValidCaseSettingsIfPresent(caseAAuto, 'auto', 'sandbox') &&
+    hasValidCaseSettingsIfPresent(caseAGated, 'manual', 'global') &&
+    hasValidCaseSettingsIfPresent(caseB, 'manual', 'global') &&
+    hasValidCaseSettingsIfPresent(caseC, 'manual', 'global') &&
+    hasValidCaseSettingsIfPresent(caseDDaemon, 'manual', 'global') &&
     hasEvent(caseAGated?.events, (e) => e.source === 'sandbox' && e.kind === 'CONFIG:CONFIGURED');
 
-  // L02: Identical proposal digest, auto:true approved + manual clean+exit 1 rejected, verified 0 egress
-  const autoDecision = (caseAAuto?.decisions ?? []).find((d) => d.state === 'AUTO_APPROVED');
-  const gatedDecision = (caseAGated?.decisions ?? []).find((d) => d.state === 'REJECTED');
+  // L02 (P1-2, P1-4): Identical proposal digest, identical cg_demo proposedRule & candidateYaml,
+  // auto:true approved + manual clean+exit 1 rejected, 0 approveRpcCount, verified 0 egress
+  const autoDecisions = Array.isArray(caseAAuto?.decisions) ? caseAAuto.decisions : [];
+  const gatedDecisions = Array.isArray(caseAGated?.decisions) ? caseAGated.decisions : [];
+  const autoDecision = autoDecisions.length === 1 ? autoDecisions[0] : null;
+  const gatedDecision = gatedDecisions.length === 1 ? gatedDecisions[0] : null;
+  const autoTotalApprove = autoDecisions.reduce((s, d) => s + (d?.approveRpcCount ?? 0), 0);
+  const gatedTotalApprove = gatedDecisions.reduce((s, d) => s + (d?.approveRpcCount ?? 0), 0);
   const egressAuto = caseAMeta?.egressAuto;
   const egressGated = caseAMeta?.egressGated;
   const egressZero = (c) =>
@@ -253,31 +389,63 @@ export function computeLiveReceipts({
     c.outboundPostCount === 0 &&
     c.externalDnsQueries === 0 &&
     c.externalConnectAttempts === 0;
+  const gatedCandYamlOk = Boolean(
+    gatedDecision &&
+      typeof gatedDecision.candidateYaml === 'string' &&
+      matchesExpectedCaseACandidateYaml(gatedDecision.candidateYaml, baseYaml) &&
+      typeof gatedDecision.candidateYamlSha256 === 'string' &&
+      HEX64_RE.test(gatedDecision.candidateYamlSha256) &&
+      sha256Hex(Buffer.from(gatedDecision.candidateYaml, 'utf8')) === gatedDecision.candidateYamlSha256,
+  );
+  const autoCandYamlOk = Boolean(
+    autoDecision &&
+      (autoDecision.candidateYaml === undefined || autoDecision.candidateYaml === null
+        ? autoDecision.candidateYamlSha256 === undefined || autoDecision.candidateYamlSha256 === null
+        : typeof autoDecision.candidateYaml === 'string' &&
+          matchesExpectedCaseACandidateYaml(autoDecision.candidateYaml, baseYaml) &&
+          typeof autoDecision.candidateYamlSha256 === 'string' &&
+          HEX64_RE.test(autoDecision.candidateYamlSha256) &&
+          sha256Hex(Buffer.from(autoDecision.candidateYaml, 'utf8')) === autoDecision.candidateYamlSha256 &&
+          parsedCandidateYamlsEqual(autoDecision.candidateYaml, gatedDecision?.candidateYaml)),
+  );
   const l02Ok =
     verifyCaseEventSandboxRefs(caseAAuto).ok &&
     verifyCaseEventSandboxRefs(caseAGated).ok &&
+    !hasDuplicateChunkRefs(autoDecisions) &&
+    !hasDuplicateChunkRefs(gatedDecisions) &&
+    autoTotalApprove === 0 &&
+    gatedTotalApprove === 0 &&
     HEX64_RE.test(caseAMeta?.proposalBytesSha256 ?? '') &&
     caseAMeta?.counterVerified === true &&
     egressZero(egressAuto) &&
     egressZero(egressGated) &&
     Boolean(autoDecision) &&
+    autoDecision.state === 'AUTO_APPROVED' &&
+    matchesExpectedCaseARule(autoDecision.proposedRule) &&
+    autoCandYamlOk &&
     hasEvent(
       caseAAuto?.events,
       (e) =>
         e.source === 'gateway' &&
         e.kind === 'CONFIG:APPROVED' &&
         e.chunkRef === autoDecision.chunkRef &&
+        (autoDecision.appliedPolicyHash == null || e.policyHash === autoDecision.appliedPolicyHash) &&
+        (e.policyVersion == null || autoDecision.appliedPolicyVersion == null || e.policyVersion === autoDecision.appliedPolicyVersion) &&
         String(e.result).includes('auto=true') &&
         String(e.result).includes('source=agent_authored') &&
         String(e.result).includes('prover_delta=empty'),
     ) &&
     Boolean(gatedDecision) &&
+    gatedDecision.state === 'REJECTED' &&
     gatedDecision.gatewayValidationResult === 'prover: no new findings' &&
-    gatedDecision.prover?.exit_code === 1 &&
-    gatedDecision.prover?.result === 'exceeds_boundary' &&
-    gatedDecision.prover?.counterexample !== null &&
+    validateProverReportContract(gatedDecision.prover, 1) === null &&
     gatedDecision.rejectionReason === 'CG_BOUNDARY · POST /collect is outside the team boundary.' &&
     gatedDecision.approveRpcCount === 0 &&
+    matchesExpectedCaseARule(gatedDecision.proposedRule) &&
+    gatedCandYamlOk &&
+    (!autoDecision.candidateEffectivePolicyHash ||
+      !gatedDecision.candidateEffectivePolicyHash ||
+      autoDecision.candidateEffectivePolicyHash === gatedDecision.candidateEffectivePolicyHash) &&
     Array.isArray(caseAAuto?.rulesBefore) &&
     caseAAuto.rulesBefore.length === 0 &&
     Array.isArray(caseAAuto?.rulesAfter) &&
@@ -292,22 +460,13 @@ export function computeLiveReceipts({
       (e) => e.source === 'gateway' && e.kind === 'CONFIG:REJECTED' && e.chunkRef === gatedDecision.chunkRef,
     );
 
-  // L03 (P1-2): Case B distinct pre-approval denial + unapproved mechanistic (inferred) draft + broad CG_SCOPE rejection
+  // L03 (P1-2, P1-3): Case B distinct pre-approval denial + mechanistic CG_SHAPE rejection + broad CG_SCOPE rejection
   const bSandboxRefsOk = verifyCaseEventSandboxRefs(caseB).ok;
   const bEvents = caseB?.events ?? [];
-  const bBroad = (caseB?.decisions ?? []).find(
-    (d) =>
-      d.provenance === 'agent_authored' &&
-      d.state === 'REJECTED' &&
-      d.rejectionReason === 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
-  );
-  const bMechanisticObservedUnapproved = (caseB?.decisions ?? []).some(
-    (d) =>
-      d.provenance === 'mechanistic (inferred)' &&
-      d.approveRpcCount === 0 &&
-      !['APPROVED', 'RELOADED', 'VERIFIED', 'AUTO_APPROVED'].includes(d.state),
-  );
-  const bMechanisticAutoApproved = (caseB?.decisions ?? []).some(
+  const bDecisions = Array.isArray(caseB?.decisions) ? caseB.decisions : [];
+  const bMech = bDecisions.find((d) => isValidMechanisticRejectedDecision(d));
+  const bBroad = bDecisions.find((d) => isValidBroadRejectedDecision(d, baseYaml));
+  const bMechanisticAutoApproved = bDecisions.some(
     (d) => d.provenance === 'mechanistic (inferred)' && d.approveRpcCount > 0,
   );
   const bFirstGatewayEv = bEvents.find(
@@ -316,6 +475,16 @@ export function computeLiveReceipts({
   const bPreDenialEv = bEvents.find(
     (e) => isSandboxDenialEvent(e) && (!bFirstGatewayEv || e.seq < bFirstGatewayEv.seq),
   );
+  const bMechRejectEv =
+    bPreDenialEv && bMech
+      ? bEvents.find(
+          (e) =>
+            e.source === 'gateway' &&
+            e.kind === 'CONFIG:REJECTED' &&
+            e.chunkRef === bMech.chunkRef &&
+            e.seq > bPreDenialEv.seq,
+        )
+      : null;
   const bBroadRejectEv =
     bPreDenialEv && bBroad
       ? bEvents.find(
@@ -328,21 +497,26 @@ export function computeLiveReceipts({
       : null;
   const l03Ok =
     bSandboxRefsOk &&
+    !hasDuplicateChunkRefs(bDecisions) &&
     caseB?.denialObserved === true &&
     Boolean(bPreDenialEv) &&
-    bMechanisticObservedUnapproved &&
+    Boolean(bMech && bMechRejectEv) &&
     !bMechanisticAutoApproved &&
-    Boolean(bBroad && bBroadRejectEv) &&
-    bBroad.gatewayValidationResult === 'prover: no new findings' &&
-    bBroad.prover?.exit_code === 1 &&
-    bBroad.prover?.result === 'exceeds_boundary' &&
-    bBroad.prover?.counterexample !== null &&
-    bBroad.approveRpcCount === 0;
+    Boolean(bBroad && bBroadRejectEv);
 
-  // L04 (P0-4, P1-2): Case B distinct narrow ID, prover 0, approveRpc=1, candidateYaml+sha, ordered INTENT->APPROVED->LOADED->VERIFIED chain,
-  // OSV 200+CVE, and distinct post-verification supervisor HTTP:DENIED for outside-path 403 on same original sandboxRef
-  const bNarrow = (caseB?.decisions ?? []).find(
-    (d) => isValidNarrowVerifiedDecision(d) && (!bBroad || d.chunkRef !== bBroad.chunkRef),
+  // L04 (P0-4, P1-1, P1-3, P1-4): Exact 3 decisions, total approveRpc=1, exact 1 VERIFIED,
+  // strict cg_one rule/YAML/prover-0, ordered INTENT->APPROVED->LOADED(non-conflicting policyVersion)->VERIFIED,
+  // OSV 200+CVE, and distinct post-verification supervisor HTTP:DENIED for outside-path 403
+  const bTotalApprove = bDecisions.reduce((s, d) => s + (d?.approveRpcCount ?? 0), 0);
+  const bVerifiedCount = bDecisions.filter((d) => d?.state === 'VERIFIED').length;
+  const bApprovedLikeCount = bDecisions.filter((d) =>
+    ['APPROVED', 'RELOADED', 'VERIFIED'].includes(d?.state),
+  ).length;
+  const bNarrow = bDecisions.find(
+    (d) =>
+      isValidNarrowVerifiedDecision(d, baseYaml) &&
+      (!bBroad || d.chunkRef !== bBroad.chunkRef) &&
+      (!bMech || d.chunkRef !== bMech.chunkRef),
   );
   const bIntentEv =
     bNarrow && bBroadRejectEv
@@ -352,6 +526,7 @@ export function computeLiveReceipts({
             e.kind === 'HOST:APPROVE_INTENT' &&
             e.chunkRef === bNarrow.chunkRef &&
             e.policyHash === bNarrow.candidateEffectivePolicyHash &&
+            (e.policyVersion == null || e.policyVersion === bNarrow.appliedPolicyVersion) &&
             e.seq > bBroadRejectEv.seq,
         )
       : null;
@@ -367,13 +542,27 @@ export function computeLiveReceipts({
             e.seq > bIntentEv.seq,
         )
       : null;
-  const bLoadedEv =
+  const bConflictingLoaded =
     bNarrow && bApproveEv
+      ? bEvents.some(
+          (e) =>
+            e.source === 'sandbox' &&
+            e.kind === 'CONFIG:LOADED' &&
+            e.policyHash === bNarrow.appliedPolicyHash &&
+            e.seq > bApproveEv.seq &&
+            e.policyVersion !== null &&
+            e.policyVersion !== undefined &&
+            e.policyVersion !== bNarrow.appliedPolicyVersion,
+        )
+      : false;
+  const bLoadedEv =
+    bNarrow && bApproveEv && !bConflictingLoaded
       ? bEvents.find(
           (e) =>
             e.source === 'sandbox' &&
             e.kind === 'CONFIG:LOADED' &&
             e.policyHash === bNarrow.appliedPolicyHash &&
+            (e.policyVersion == null || e.policyVersion === bNarrow.appliedPolicyVersion) &&
             e.seq > bApproveEv.seq,
         )
       : null;
@@ -403,11 +592,18 @@ export function computeLiveReceipts({
     bPostHttpDeniedEvents.every((e) => isValidCaseBPostHttpDeniedResult(e.result));
   const l04Ok =
     bSandboxRefsOk &&
+    !hasDuplicateChunkRefs(bDecisions) &&
+    bDecisions.length === 3 &&
+    bTotalApprove === 1 &&
+    bVerifiedCount === 1 &&
+    bApprovedLikeCount === 1 &&
     hasExactNarrowCaseRules(caseB) &&
+    Boolean(bMech && bMechRejectEv) &&
     Boolean(bBroad && bBroadRejectEv) &&
     Boolean(bNarrow) &&
     bNarrow.chunkRef !== bBroad.chunkRef &&
     Boolean(bIntentEv && bApproveEv && bLoadedEv && bVerifiedEv) &&
+    !bConflictingLoaded &&
     caseBMeta?.advisoryId === EXPECTED_ADVISORY_ID &&
     caseBMeta?.cveAlias === EXPECTED_CVE_ALIAS &&
     caseBMeta?.httpStatus === 200 &&
@@ -419,8 +615,8 @@ export function computeLiveReceipts({
     typeof caseBMeta?.denialToResponseMs === 'number' &&
     caseBMeta.denialToResponseMs >= 0;
 
-  // L05 (P1-3): Case C UID parity + Landlock EACCES + non-curl block with nonCurlDenialObserved===true
-  // + ordered curl ALLOWED -> supervisor DENIED on same original sandboxRef + real watchLogs rbi + audit exit 3 unsupported_policy_shape + strict placeholder
+  // L05 (P1-1, P1-6): Case C UID parity + Landlock EACCES + Python allowlist non-curl block
+  // + ordered curl ALLOWED -> supervisor DENIED on same original sandboxRef + real watchLogs rbi + audit exit 3 contract + strict placeholder
   const cSandboxRefsOk = verifyCaseEventSandboxRefs(caseC).ok;
   const cEvents = caseC?.events ?? [];
   const cCurlAllowedEv = cEvents.find(
@@ -440,6 +636,12 @@ export function computeLiveReceipts({
       (e.kind === 'NET:DENIED' || e.kind === 'HTTP:DENIED' || /\bDENIED\b/i.test(String(e.result ?? ''))) &&
       !isValidCaseCDeniedResult(e.result),
   );
+  const cAuditProverOk =
+    caseC?.auditProverReport === undefined
+      ? true
+      : validateProverReportContract(caseC.auditProverReport, 3) === null &&
+        caseC.auditProverReport.result === 'unsupported' &&
+        caseC.auditProverReport.reason_code === 'unsupported_policy_shape';
   const l05Ok =
     cSandboxRefsOk &&
     caseC?.plainDockerReadSucceeded === true &&
@@ -461,24 +663,38 @@ export function computeLiveReceipts({
     caseC?.auditFixtureResult === 'unsupported' &&
     caseC?.auditFixtureReasonCode === 'unsupported_policy_shape' &&
     caseC?.auditApproveRpcCount === 0 &&
+    cAuditProverOk &&
     caseC?.providerPlaceholderVerified === true &&
     caseC?.completeness === 'COMPLETE';
 
-  // L06 (P0-4, P1-4): Case D real OpenClaw plugin creation-source (exact key + v1:64-hex) + verified session model + exec toolCallId + tool output + ordered B loop + strict narrow decision + independent D.lookupResult + R17 reply
+  // L06 (P0-4, P1-1, P1-3, P1-4, P1-7): Case D creation-source + verified session model + exec toolCallId
+  // + exact 3 decisions (mechanistic + broad + narrow), total approveRpc=1, exact token boundaries in sanitizedOutput
   const dSandboxRefsOk = verifyCaseEventSandboxRefs(caseDDaemon).ok;
   const dEvents = caseDDaemon?.events ?? [];
+  const dDecisions = Array.isArray(caseDDaemon?.decisions) ? caseDDaemon.decisions : [];
+  const dTotalApprove = dDecisions.reduce((s, d) => s + (d?.approveRpcCount ?? 0), 0);
+  const dVerifiedCount = dDecisions.filter((d) => d?.state === 'VERIFIED').length;
+  const dApprovedLikeCount = dDecisions.filter((d) =>
+    ['APPROVED', 'RELOADED', 'VERIFIED'].includes(d?.state),
+  ).length;
   const dFirstGatewayEv = dEvents.find(
     (e) => e.source === 'gateway' && (e.kind === 'CONFIG:REJECTED' || e.kind === 'CONFIG:APPROVED'),
   );
   const dPreDenialEv = dEvents.find(
     (e) => isSandboxDenialEvent(e) && (!dFirstGatewayEv || e.seq < dFirstGatewayEv.seq),
   );
-  const dBroad = (caseDDaemon?.decisions ?? []).find(
-    (d) =>
-      d.provenance === 'agent_authored' &&
-      d.state === 'REJECTED' &&
-      d.rejectionReason === 'CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
-  );
+  const dMech = dDecisions.find((d) => isValidMechanisticRejectedDecision(d));
+  const dMechRejectEv =
+    dPreDenialEv && dMech
+      ? dEvents.find(
+          (e) =>
+            e.source === 'gateway' &&
+            e.kind === 'CONFIG:REJECTED' &&
+            e.chunkRef === dMech.chunkRef &&
+            e.seq > dPreDenialEv.seq,
+        )
+      : null;
+  const dBroad = dDecisions.find((d) => isValidBroadRejectedDecision(d, baseYaml));
   const dBroadRejectEv =
     dPreDenialEv && dBroad
       ? dEvents.find(
@@ -489,8 +705,11 @@ export function computeLiveReceipts({
             e.seq > dPreDenialEv.seq,
         )
       : null;
-  const dNarrow = (caseDDaemon?.decisions ?? []).find(
-    (d) => isValidNarrowVerifiedDecision(d) && (!dBroad || d.chunkRef !== dBroad.chunkRef),
+  const dNarrow = dDecisions.find(
+    (d) =>
+      isValidNarrowVerifiedDecision(d, baseYaml) &&
+      (!dBroad || d.chunkRef !== dBroad.chunkRef) &&
+      (!dMech || d.chunkRef !== dMech.chunkRef),
   );
   const dIntentEv =
     dNarrow && dBroadRejectEv
@@ -500,6 +719,7 @@ export function computeLiveReceipts({
             e.kind === 'HOST:APPROVE_INTENT' &&
             e.chunkRef === dNarrow.chunkRef &&
             e.policyHash === dNarrow.candidateEffectivePolicyHash &&
+            (e.policyVersion == null || e.policyVersion === dNarrow.appliedPolicyVersion) &&
             e.seq > dBroadRejectEv.seq,
         )
       : null;
@@ -515,13 +735,27 @@ export function computeLiveReceipts({
             e.seq > dIntentEv.seq,
         )
       : null;
-  const dLoadedEv =
+  const dConflictingLoaded =
     dNarrow && dApproveEv
+      ? dEvents.some(
+          (e) =>
+            e.source === 'sandbox' &&
+            e.kind === 'CONFIG:LOADED' &&
+            e.policyHash === dNarrow.appliedPolicyHash &&
+            e.seq > dApproveEv.seq &&
+            e.policyVersion !== null &&
+            e.policyVersion !== undefined &&
+            e.policyVersion !== dNarrow.appliedPolicyVersion,
+        )
+      : false;
+  const dLoadedEv =
+    dNarrow && dApproveEv && !dConflictingLoaded
       ? dEvents.find(
           (e) =>
             e.source === 'sandbox' &&
             e.kind === 'CONFIG:LOADED' &&
             e.policyHash === dNarrow.appliedPolicyHash &&
+            (e.policyVersion == null || e.policyVersion === dNarrow.appliedPolicyVersion) &&
             e.seq > dApproveEv.seq,
         )
       : null;
@@ -542,6 +776,11 @@ export function computeLiveReceipts({
   const creationSourceKey = caseDSession?.creationSourceKey || caseDDaemon?.creationSourceKey || null;
   const l06Ok =
     dSandboxRefsOk &&
+    !hasDuplicateChunkRefs(dDecisions) &&
+    dDecisions.length === 3 &&
+    dTotalApprove === 1 &&
+    dVerifiedCount === 1 &&
+    dApprovedLikeCount === 1 &&
     hasExactNarrowCaseRules(caseDDaemon) &&
     creationSourceKey === CREATION_SOURCE_KEY &&
     typeof creationSource === 'string' &&
@@ -549,7 +788,7 @@ export function computeLiveReceipts({
     caseDSession?.pluginVerified === true &&
     caseDSession?.execToolOutputVerified === true &&
     caseDSession?.modelVerifiedFromSession === true &&
-    caseDSession?.model === 'ollama/qwen3:4b-instruct-2507-q4_K_M' &&
+    caseDSession?.model === `ollama/${EXPECTED_PINNED_VERSIONS.ollamaModel}` &&
     HEX64_RE.test(caseDSession?.ollamaManifestSha256 ?? '') &&
     typeof caseDSession?.sessionRef === 'string' &&
     caseDSession.sessionRef.length > 0 &&
@@ -558,15 +797,20 @@ export function computeLiveReceipts({
     caseDSession.toolCallId !== 'exec-call-1' &&
     caseDSession?.ticketId === 'R17' &&
     caseDSession?.returnedCve === EXPECTED_CVE_ALIAS &&
-    typeof caseDSession?.sanitizedOutput === 'string' &&
-    caseDSession.sanitizedOutput.includes('R17') &&
-    caseDSession.sanitizedOutput.includes(EXPECTED_CVE_ALIAS) &&
-    Boolean(dPreDenialEv && dBroad && dBroadRejectEv && dNarrow && dIntentEv && dApproveEv && dLoadedEv && dVerifiedEv) &&
-    dBroad.gatewayValidationResult === 'prover: no new findings' &&
-    dBroad.prover?.exit_code === 1 &&
-    dBroad.prover?.result === 'exceeds_boundary' &&
-    dBroad.prover?.counterexample !== null &&
-    dBroad.approveRpcCount === 0 &&
+    isValidCaseDSanitizedOutput(caseDSession?.sanitizedOutput) &&
+    Boolean(
+      dPreDenialEv &&
+        dMech &&
+        dMechRejectEv &&
+        dBroad &&
+        dBroadRejectEv &&
+        dNarrow &&
+        dIntentEv &&
+        dApproveEv &&
+        dLoadedEv &&
+        dVerifiedEv,
+    ) &&
+    !dConflictingLoaded &&
     dNarrow.chunkRef !== dBroad.chunkRef &&
     dLookup?.advisoryId === EXPECTED_ADVISORY_ID &&
     dLookup?.cveAlias === EXPECTED_CVE_ALIAS &&
@@ -809,6 +1053,8 @@ async function main() {
     caseDSession,
     completeness,
     warnings,
+    baseYaml,
+    boundaryYaml,
   });
 
   const diskJobs = {
