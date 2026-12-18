@@ -1,0 +1,24 @@
+{
+  "name": "clausegate-inspector",
+  "version": "0.1.0",
+  "description": "Static offline evidence inspector for ClauseGate dual-prover OpenShell bundles",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.16.0 <25 || >=26.1.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "preview": "vite preview",
+    "stage-bundle": "node scripts/stage-bundle.mjs",
+    "test": "npm run typecheck && npm run build && node --test tests/inspector.test.mjs",
+    "e2e:cdp": "node scripts/e2e-cdp.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "vite": "6.3.5"
+  }
+}

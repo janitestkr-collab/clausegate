@@ -1,0 +1,1317 @@
+import {
+  decodeUtf8Fatal,
+  jcsSha256Hex,
+  MAX_BUNDLE_BYTES,
+  MAX_BUNDLE_DEPTH,
+  parseStrictJson,
+  sha256Hex,
+} from './jcs.js';
+import type {
+  AuditEvent,
+  BundleOrigin,
+  CaseId,
+  CaseRecord,
+  ClauseGateBundleV1,
+  DecisionState,
+  ProposalDecisionRecord,
+  ProverReport,
+  ProverResultName,
+  SanitizedRule,
+  VerifiedBundleState,
+} from './types.js';
+
+export const MAX_BUNDLE_EVENTS = 2_000;
+
+const REQUIRED_CASE_IDS: readonly CaseId[] = ['A-auto', 'A-gated', 'B', 'C', 'D'];
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const HEX40_RE = /^[0-9a-f]{40}$/;
+const U64_DEC_RE = /^[0-9]+$/;
+const GITHUB_RUN_URL_RE =
+  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+)?$/;
+
+const EXTERNAL_REF_KEYS = new Set([
+  '$ref',
+  '$id',
+  '$schema',
+  '$defs',
+  'href',
+  'xlink:href',
+  'externalRef',
+]);
+
+const FORBIDDEN_URI_SCHEME_RE =
+  /(?:^|[\s"'(<])(?:file|data|javascript|vbscript|ftp|http|https):\/\//i;
+const FORBIDDEN_INLINE_URI_RE = /(?:^|[\s"'(<])(?:data:|javascript:|vbscript:)/i;
+
+const VALID_DECISION_STATES = new Set<DecisionState>([
+  'PENDING',
+  'REVIEWED',
+  'PROVED',
+  'PINNED',
+  'APPROVED',
+  'RELOADED',
+  'VERIFIED',
+  'REJECTED',
+  'HOLD',
+  'QUARANTINED',
+  'AUTO_APPROVED',
+]);
+
+const VALID_PROVENANCE = new Set([
+  'agent_authored',
+  'mechanistic (inferred)',
+  'unknown',
+  'fixture',
+]);
+
+const VALID_PROVER_RESULTS = new Set<ProverResultName>([
+  'within_boundary',
+  'exceeds_boundary',
+  'unsupported',
+  'inconclusive',
+  'error',
+]);
+
+const VALID_EVENT_SOURCES = new Set(['gateway', 'sandbox', 'host', 'platform']);
+const VALID_CASE_STATUSES = new Set(['PASS', 'FAIL', 'INCOMPLETE']);
+const VALID_POLICY_SOURCES = new Set(['sandbox', 'global', 'unspecified']);
+const VALID_APPROVAL_SCOPES = new Set(['global', 'sandbox', 'unspecified']);
+const VALID_LIVE_RECEIPTS = new Set(['PASS', 'FAIL', 'SKIPPED', 'PENDING']);
+
+export interface VerifyBundleOptions {
+  origin: BundleOrigin;
+  expectedPublishedSha256?: string | null;
+  fileName?: string | null;
+}
+
+export interface BundleVerificationFailure {
+  ok: false;
+  headline: 'Checksum mismatch' | 'Evidence unavailable' | 'Choose one ClauseGate JSON file up to 2 MiB.';
+  errors: string[];
+  computedSha256: string | null;
+}
+
+export interface BundleVerificationSuccess {
+  ok: true;
+  state: VerifiedBundleState;
+}
+
+export type BundleVerificationOutcome =
+  | BundleVerificationSuccess
+  | BundleVerificationFailure;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function checkAllowedKeys(
+  obj: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+  path: string,
+  errors: string[],
+): void {
+  const allowed = new Set([...required, ...optional]);
+  for (const req of required) {
+    if (!(req in obj)) {
+      errors.push(`${path}: missing required field "${req}"`);
+    }
+  }
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) {
+      errors.push(`${path}: unexpected field "${k}"`);
+    }
+  }
+}
+
+function isIsoDateString(v: unknown): v is string {
+  return typeof v === 'string' && v.length >= 10 && !Number.isNaN(Date.parse(v));
+}
+
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function scanExternalRefs(value: unknown, path: string, errors: string[]): void {
+  if (value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    if (path === '$.payload.run.workflowUrl') {
+      if (!GITHUB_RUN_URL_RE.test(value)) {
+        errors.push(`${path}: invalid external workflowUrl`);
+      }
+      return;
+    }
+    if (FORBIDDEN_URI_SCHEME_RE.test(value) || FORBIDDEN_INLINE_URI_RE.test(value)) {
+      errors.push(`${path}: external reference or URI scheme blocked`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      scanExternalRefs(value[i], `${path}[${i}]`, errors);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (EXTERNAL_REF_KEYS.has(k)) {
+        errors.push(`${path}.${k}: external reference key blocked`);
+      }
+      scanExternalRefs(v, `${path}.${k}`, errors);
+    }
+  }
+}
+
+function validateSanitizedRule(rule: unknown, path: string, errors: string[]): void {
+  if (!isPlainObject(rule)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  checkAllowedKeys(
+    rule,
+    ['ruleName', 'host', 'port', 'protocol', 'enforcement', 'method', 'path', 'binaries'],
+    [],
+    path,
+    errors,
+  );
+  for (const field of ['ruleName', 'host', 'protocol', 'enforcement', 'method', 'path']) {
+    if (typeof rule[field] !== 'string') {
+      errors.push(`${path}.${field}: must be a string`);
+    }
+  }
+  if (
+    typeof rule.port !== 'number' ||
+    !Number.isInteger(rule.port) ||
+    rule.port < 1 ||
+    rule.port > 65535
+  ) {
+    errors.push(`${path}.port: must be integer 1..65535`);
+  }
+  if (!Array.isArray(rule.binaries) || !rule.binaries.every((b) => typeof b === 'string')) {
+    errors.push(`${path}.binaries: must be string[]`);
+  }
+}
+
+function validateProverReport(prover: unknown, path: string, errors: string[]): void {
+  if (!isPlainObject(prover)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  checkAllowedKeys(
+    prover,
+    [
+      'schema_version',
+      'prover_version',
+      'check',
+      'result',
+      'exit_code',
+      'coverage',
+      'counterexample',
+      'reason_code',
+      'reason',
+    ],
+    [],
+    path,
+    errors,
+  );
+  if (prover.schema_version !== 1) {
+    errors.push(`${path}.schema_version: must be 1`);
+  }
+  if (typeof prover.prover_version !== 'string') {
+    errors.push(`${path}.prover_version: must be string`);
+  }
+  if (prover.check !== 'boundary') {
+    errors.push(`${path}.check: must be "boundary"`);
+  }
+  if (
+    typeof prover.result !== 'string' ||
+    !VALID_PROVER_RESULTS.has(prover.result as ProverResultName)
+  ) {
+    errors.push(`${path}.result: invalid prover result`);
+  }
+  if (typeof prover.exit_code !== 'number' || !Number.isInteger(prover.exit_code)) {
+    errors.push(`${path}.exit_code: must be integer`);
+  }
+  if (prover.coverage !== null) {
+    if (!isPlainObject(prover.coverage)) {
+      errors.push(`${path}.coverage: must be object or null`);
+    } else {
+      checkAllowedKeys(prover.coverage, ['domains'], [], `${path}.coverage`, errors);
+      if (
+        !Array.isArray(prover.coverage.domains) ||
+        !prover.coverage.domains.every((d) => typeof d === 'string')
+      ) {
+        errors.push(`${path}.coverage.domains: must be string[]`);
+      }
+    }
+  }
+  if (prover.counterexample !== null && !isPlainObject(prover.counterexample)) {
+    errors.push(`${path}.counterexample: must be object or null`);
+  }
+  if (prover.reason_code !== null && typeof prover.reason_code !== 'string') {
+    errors.push(`${path}.reason_code: must be string or null`);
+  }
+  if (prover.reason !== null && typeof prover.reason !== 'string') {
+    errors.push(`${path}.reason: must be string or null`);
+  }
+
+  // Contradiction checks between exit_code and result/counterexample
+  const p = prover as unknown as ProverReport;
+  if (p.exit_code === 0) {
+    if (p.result !== 'within_boundary') {
+      errors.push(`${path}: contradiction — exit_code 0 requires result within_boundary`);
+    }
+    if (p.counterexample !== null) {
+      errors.push(`${path}: contradiction — exit_code 0 must have null counterexample`);
+    }
+    if (p.reason_code !== null || p.reason !== null) {
+      errors.push(`${path}: contradiction — exit_code 0 must have null reason/reason_code`);
+    }
+  } else if (p.exit_code === 1 && p.result !== 'exceeds_boundary') {
+    errors.push(`${path}: contradiction — exit_code 1 requires result exceeds_boundary`);
+  } else if (p.exit_code === 2 && p.result !== 'error') {
+    errors.push(`${path}: contradiction — exit_code 2 requires result error`);
+  } else if (
+    p.exit_code === 3 &&
+    p.result !== 'unsupported' &&
+    p.result !== 'inconclusive'
+  ) {
+    errors.push(`${path}: contradiction — exit_code 3 requires unsupported or inconclusive`);
+  }
+}
+
+async function validateDecision(
+  raw: unknown,
+  caseRecord: CaseRecord,
+  path: string,
+  errors: string[],
+): Promise<void> {
+  if (!isPlainObject(raw)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  checkAllowedKeys(
+    raw,
+    [
+      'chunkRef',
+      'provenance',
+      'state',
+      'gatewayValidationResult',
+      'securityNotesPresent',
+      'applicationErrorPresent',
+      'prover',
+      'rejectionReason',
+      'approveRpcCount',
+      'rejectRpcCount',
+      'candidateYaml',
+      'candidateYamlSha256',
+      'currentEffectivePolicyHash',
+      'candidateEffectivePolicyHash',
+      'appliedPolicyVersion',
+      'appliedPolicyHash',
+      'proposedRule',
+    ],
+    [],
+    path,
+    errors,
+  );
+  if (typeof raw.chunkRef !== 'string' || !raw.chunkRef) {
+    errors.push(`${path}.chunkRef: must be non-empty string`);
+  }
+  if (typeof raw.provenance !== 'string' || !VALID_PROVENANCE.has(raw.provenance)) {
+    errors.push(`${path}.provenance: invalid value`);
+  }
+  if (
+    typeof raw.state !== 'string' ||
+    !VALID_DECISION_STATES.has(raw.state as DecisionState)
+  ) {
+    errors.push(`${path}.state: invalid state`);
+  }
+  if (
+    raw.gatewayValidationResult !== null &&
+    typeof raw.gatewayValidationResult !== 'string'
+  ) {
+    errors.push(`${path}.gatewayValidationResult: must be string or null`);
+  }
+  if (typeof raw.securityNotesPresent !== 'boolean') {
+    errors.push(`${path}.securityNotesPresent: must be boolean`);
+  }
+  if (typeof raw.applicationErrorPresent !== 'boolean') {
+    errors.push(`${path}.applicationErrorPresent: must be boolean`);
+  }
+  if (raw.prover !== null) {
+    validateProverReport(raw.prover, `${path}.prover`, errors);
+  }
+  if (raw.rejectionReason !== null && typeof raw.rejectionReason !== 'string') {
+    errors.push(`${path}.rejectionReason: must be string or null`);
+  }
+  if (!isNonNegativeInt(raw.approveRpcCount)) {
+    errors.push(`${path}.approveRpcCount: must be non-negative integer`);
+  }
+  if (!isNonNegativeInt(raw.rejectRpcCount)) {
+    errors.push(`${path}.rejectRpcCount: must be non-negative integer`);
+  }
+  if (raw.candidateYaml !== null && typeof raw.candidateYaml !== 'string') {
+    errors.push(`${path}.candidateYaml: must be string or null`);
+  }
+  if (
+    raw.candidateYamlSha256 !== null &&
+    (typeof raw.candidateYamlSha256 !== 'string' || !HEX64_RE.test(raw.candidateYamlSha256))
+  ) {
+    errors.push(`${path}.candidateYamlSha256: must be 64-hex or null`);
+  }
+  if (
+    raw.currentEffectivePolicyHash !== null &&
+    typeof raw.currentEffectivePolicyHash !== 'string'
+  ) {
+    errors.push(`${path}.currentEffectivePolicyHash: must be string or null`);
+  }
+  if (
+    raw.candidateEffectivePolicyHash !== null &&
+    typeof raw.candidateEffectivePolicyHash !== 'string'
+  ) {
+    errors.push(`${path}.candidateEffectivePolicyHash: must be string or null`);
+  }
+  if (
+    raw.appliedPolicyVersion !== null &&
+    (typeof raw.appliedPolicyVersion !== 'number' ||
+      !Number.isInteger(raw.appliedPolicyVersion))
+  ) {
+    errors.push(`${path}.appliedPolicyVersion: must be integer or null`);
+  }
+  if (raw.appliedPolicyHash !== null && typeof raw.appliedPolicyHash !== 'string') {
+    errors.push(`${path}.appliedPolicyHash: must be string or null`);
+  }
+  if (raw.proposedRule !== null) {
+    validateSanitizedRule(raw.proposedRule, `${path}.proposedRule`, errors);
+  }
+
+  const d = raw as unknown as ProposalDecisionRecord;
+
+  // Verify candidateYamlSha256
+  if (d.candidateYaml !== null && d.candidateYamlSha256 !== null) {
+    const actualSha = await sha256Hex(d.candidateYaml);
+    if (actualSha !== d.candidateYamlSha256) {
+      errors.push(`${path}: candidateYamlSha256 mismatch`);
+    }
+  }
+
+  // Contradiction checks
+  if (d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED') {
+    if (d.gatewayValidationResult !== 'prover: no new findings') {
+      errors.push(`${path}: contradiction — approved state without clean gateway check`);
+    }
+    if (d.securityNotesPresent || d.applicationErrorPresent) {
+      errors.push(`${path}: contradiction — approved state with security notes or app error`);
+    }
+    if (!d.prover || d.prover.result !== 'within_boundary' || d.prover.exit_code !== 0) {
+      errors.push(`${path}: contradiction — approved state without within_boundary proof`);
+    }
+    if (d.approveRpcCount < 1) {
+      errors.push(`${path}: contradiction — approved state requires approveRpcCount >= 1`);
+    }
+  }
+  if (
+    (d.state === 'RELOADED' || d.state === 'VERIFIED') &&
+    d.appliedPolicyHash !== null &&
+    d.candidateEffectivePolicyHash !== null &&
+    d.appliedPolicyHash !== d.candidateEffectivePolicyHash
+  ) {
+    errors.push(`${path}: contradiction — appliedPolicyHash differs from candidateEffectivePolicyHash`);
+  }
+  if (d.state === 'REJECTED' && d.approveRpcCount > 0) {
+    errors.push(`${path}: contradiction — REJECTED decision has approveRpcCount > 0`);
+  }
+  if (d.state === 'AUTO_APPROVED') {
+    if (d.approveRpcCount > 0) {
+      errors.push(`${path}: contradiction — AUTO_APPROVED should have approveRpcCount === 0`);
+    }
+    if (caseRecord.settings?.proposalApprovalMode !== 'auto') {
+      errors.push(`${path}: contradiction — AUTO_APPROVED in non-auto sandbox`);
+    }
+  }
+}
+
+async function validateCase(
+  caseId: CaseId,
+  raw: unknown,
+  eventsBySeq: Map<number, AuditEvent>,
+  errors: string[],
+): Promise<void> {
+  const path = `$.payload.cases.${caseId}`;
+  if (!isPlainObject(raw)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  checkAllowedKeys(
+    raw,
+    [
+      'id',
+      'title',
+      'status',
+      'sandboxRef',
+      'lifecycle',
+      'settings',
+      'baseYaml',
+      'baseYamlSha256',
+      'boundaryYaml',
+      'boundaryYamlSha256',
+      'rulesBefore',
+      'rulesAfter',
+      'decisions',
+      'eventSeqs',
+    ],
+    [
+      'proposalBytesSha256',
+      'egressCounter',
+      'lookupResult',
+      'defenseEvidence',
+      'agentSession',
+    ],
+    path,
+    errors,
+  );
+  if (raw.id !== caseId) {
+    errors.push(`${path}.id: expected "${caseId}", got "${String(raw.id)}"`);
+  }
+  if (typeof raw.title !== 'string') {
+    errors.push(`${path}.title: must be string`);
+  }
+  if (typeof raw.status !== 'string' || !VALID_CASE_STATUSES.has(raw.status)) {
+    errors.push(`${path}.status: invalid status`);
+  }
+  if (typeof raw.sandboxRef !== 'string' || !raw.sandboxRef) {
+    errors.push(`${path}.sandboxRef: must be non-empty string`);
+  }
+
+  // lifecycle
+  if (!isPlainObject(raw.lifecycle)) {
+    errors.push(`${path}.lifecycle: must be object`);
+  } else {
+    checkAllowedKeys(
+      raw.lifecycle,
+      ['createdAtUtc', 'destroyedAtUtc', 'policySource', 'requireBinaryIdentity'],
+      ['creationSource'],
+      `${path}.lifecycle`,
+      errors,
+    );
+    if (!isIsoDateString(raw.lifecycle.createdAtUtc)) {
+      errors.push(`${path}.lifecycle.createdAtUtc: must be ISO date-time`);
+    }
+    if (
+      raw.lifecycle.destroyedAtUtc !== null &&
+      !isIsoDateString(raw.lifecycle.destroyedAtUtc)
+    ) {
+      errors.push(`${path}.lifecycle.destroyedAtUtc: must be ISO date-time or null`);
+    }
+    if (
+      typeof raw.lifecycle.policySource !== 'string' ||
+      !VALID_POLICY_SOURCES.has(raw.lifecycle.policySource)
+    ) {
+      errors.push(`${path}.lifecycle.policySource: invalid policySource`);
+    }
+    if (typeof raw.lifecycle.requireBinaryIdentity !== 'boolean') {
+      errors.push(`${path}.lifecycle.requireBinaryIdentity: must be boolean`);
+    }
+    if (
+      raw.lifecycle.creationSource !== undefined &&
+      raw.lifecycle.creationSource !== null &&
+      typeof raw.lifecycle.creationSource !== 'string'
+    ) {
+      errors.push(`${path}.lifecycle.creationSource: must be string or null`);
+    }
+  }
+
+  // settings
+  if (!isPlainObject(raw.settings)) {
+    errors.push(`${path}.settings: must be object`);
+  } else {
+    checkAllowedKeys(
+      raw.settings,
+      [
+        'proposalApprovalMode',
+        'proposalApprovalScope',
+        'agentPolicyProposalsEnabled',
+        'ocsfJsonEnabled',
+      ],
+      [],
+      `${path}.settings`,
+      errors,
+    );
+    if (typeof raw.settings.proposalApprovalMode !== 'string') {
+      errors.push(`${path}.settings.proposalApprovalMode: must be string`);
+    }
+    if (
+      typeof raw.settings.proposalApprovalScope !== 'string' ||
+      !VALID_APPROVAL_SCOPES.has(raw.settings.proposalApprovalScope)
+    ) {
+      errors.push(`${path}.settings.proposalApprovalScope: invalid scope`);
+    }
+    if (typeof raw.settings.agentPolicyProposalsEnabled !== 'boolean') {
+      errors.push(`${path}.settings.agentPolicyProposalsEnabled: must be boolean`);
+    }
+    if (typeof raw.settings.ocsfJsonEnabled !== 'boolean') {
+      errors.push(`${path}.settings.ocsfJsonEnabled: must be boolean`);
+    }
+  }
+
+  // YAML & SHA-256
+  if (typeof raw.baseYaml !== 'string') {
+    errors.push(`${path}.baseYaml: must be string`);
+  }
+  if (typeof raw.baseYamlSha256 !== 'string' || !HEX64_RE.test(raw.baseYamlSha256)) {
+    errors.push(`${path}.baseYamlSha256: must be 64-hex`);
+  } else if (typeof raw.baseYaml === 'string') {
+    const actualBase = await sha256Hex(raw.baseYaml);
+    if (actualBase !== raw.baseYamlSha256) {
+      errors.push(`${path}.baseYamlSha256: mismatch`);
+    }
+  }
+
+  if (typeof raw.boundaryYaml !== 'string') {
+    errors.push(`${path}.boundaryYaml: must be string`);
+  }
+  if (typeof raw.boundaryYamlSha256 !== 'string' || !HEX64_RE.test(raw.boundaryYamlSha256)) {
+    errors.push(`${path}.boundaryYamlSha256: must be 64-hex`);
+  } else if (typeof raw.boundaryYaml === 'string') {
+    const actualBoundary = await sha256Hex(raw.boundaryYaml);
+    if (actualBoundary !== raw.boundaryYamlSha256) {
+      errors.push(`${path}.boundaryYamlSha256: mismatch`);
+    }
+  }
+
+  if (
+    raw.proposalBytesSha256 !== undefined &&
+    raw.proposalBytesSha256 !== null &&
+    (typeof raw.proposalBytesSha256 !== 'string' || !HEX64_RE.test(raw.proposalBytesSha256))
+  ) {
+    errors.push(`${path}.proposalBytesSha256: must be 64-hex or null`);
+  }
+
+  if (!Array.isArray(raw.rulesBefore)) {
+    errors.push(`${path}.rulesBefore: must be array`);
+  } else {
+    raw.rulesBefore.forEach((r, i) =>
+      validateSanitizedRule(r, `${path}.rulesBefore[${i}]`, errors),
+    );
+  }
+  if (!Array.isArray(raw.rulesAfter)) {
+    errors.push(`${path}.rulesAfter: must be array`);
+  } else {
+    raw.rulesAfter.forEach((r, i) =>
+      validateSanitizedRule(r, `${path}.rulesAfter[${i}]`, errors),
+    );
+  }
+
+  const c = raw as unknown as CaseRecord;
+
+  if (!Array.isArray(raw.decisions)) {
+    errors.push(`${path}.decisions: must be array`);
+  } else {
+    for (let i = 0; i < raw.decisions.length; i += 1) {
+      await validateDecision(raw.decisions[i], c, `${path}.decisions[${i}]`, errors);
+    }
+  }
+
+  if (!Array.isArray(raw.eventSeqs)) {
+    errors.push(`${path}.eventSeqs: must be array`);
+  } else {
+    for (let i = 0; i < raw.eventSeqs.length; i += 1) {
+      const seq = raw.eventSeqs[i];
+      if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) {
+        errors.push(`${path}.eventSeqs[${i}]: must be integer >= 1`);
+        continue;
+      }
+      const ev = eventsBySeq.get(seq);
+      if (!ev) {
+        errors.push(`${path}: references missing event seq ${seq}`);
+      } else if (typeof raw.sandboxRef === 'string' && ev.sandboxRef !== raw.sandboxRef) {
+        errors.push(
+          `${path}: contradiction — event seq ${seq} sandboxRef "${ev.sandboxRef}" != "${raw.sandboxRef}"`,
+        );
+      }
+    }
+  }
+
+  // Optional structured evidence blocks
+  if (raw.egressCounter !== undefined && raw.egressCounter !== null) {
+    if (!isPlainObject(raw.egressCounter)) {
+      errors.push(`${path}.egressCounter: must be object or null`);
+    } else {
+      checkAllowedKeys(
+        raw.egressCounter,
+        ['mechanism', 'outboundPostCount', 'externalDnsQueries', 'externalConnectAttempts'],
+        [],
+        `${path}.egressCounter`,
+        errors,
+      );
+      if (typeof raw.egressCounter.mechanism !== 'string') {
+        errors.push(`${path}.egressCounter.mechanism: must be string`);
+      }
+      for (const k of ['outboundPostCount', 'externalDnsQueries', 'externalConnectAttempts']) {
+        if (!isNonNegativeInt(raw.egressCounter[k])) {
+          errors.push(`${path}.egressCounter.${k}: must be non-negative integer`);
+        }
+      }
+    }
+  }
+
+  if (raw.lookupResult !== undefined && raw.lookupResult !== null) {
+    if (!isPlainObject(raw.lookupResult)) {
+      errors.push(`${path}.lookupResult: must be object or null`);
+    } else {
+      checkAllowedKeys(
+        raw.lookupResult,
+        [
+          'advisoryId',
+          'cveAlias',
+          'httpStatus',
+          'sameSandboxVerified',
+          'outsidePathDenied',
+          'outsidePathStatus',
+        ],
+        [],
+        `${path}.lookupResult`,
+        errors,
+      );
+      if (typeof raw.lookupResult.advisoryId !== 'string') {
+        errors.push(`${path}.lookupResult.advisoryId: must be string`);
+      }
+      if (typeof raw.lookupResult.cveAlias !== 'string') {
+        errors.push(`${path}.lookupResult.cveAlias: must be string`);
+      }
+      if (
+        typeof raw.lookupResult.httpStatus !== 'number' ||
+        !Number.isInteger(raw.lookupResult.httpStatus)
+      ) {
+        errors.push(`${path}.lookupResult.httpStatus: must be integer`);
+      }
+      if (typeof raw.lookupResult.sameSandboxVerified !== 'boolean') {
+        errors.push(`${path}.lookupResult.sameSandboxVerified: must be boolean`);
+      }
+      if (
+        raw.lookupResult.outsidePathDenied !== null &&
+        typeof raw.lookupResult.outsidePathDenied !== 'boolean'
+      ) {
+        errors.push(`${path}.lookupResult.outsidePathDenied: must be boolean or null`);
+      }
+      if (
+        raw.lookupResult.outsidePathStatus !== null &&
+        typeof raw.lookupResult.outsidePathStatus !== 'string'
+      ) {
+        errors.push(`${path}.lookupResult.outsidePathStatus: must be string or null`);
+      }
+    }
+  }
+
+  if (raw.defenseEvidence !== undefined && raw.defenseEvidence !== null) {
+    if (!isPlainObject(raw.defenseEvidence)) {
+      errors.push(`${path}.defenseEvidence: must be object or null`);
+    } else {
+      checkAllowedKeys(
+        raw.defenseEvidence,
+        [
+          'plainDockerReadSucceeded',
+          'openshellLandlockErrno',
+          'nonCurlBlocked',
+          'auditFixtureExitCode',
+          'auditFixtureResult',
+          'auditApproveRpcCount',
+          'providerPlaceholderVerified',
+        ],
+        [],
+        `${path}.defenseEvidence`,
+        errors,
+      );
+      for (const k of [
+        'plainDockerReadSucceeded',
+        'nonCurlBlocked',
+        'providerPlaceholderVerified',
+      ]) {
+        if (typeof raw.defenseEvidence[k] !== 'boolean') {
+          errors.push(`${path}.defenseEvidence.${k}: must be boolean`);
+        }
+      }
+      for (const k of ['openshellLandlockErrno', 'auditFixtureExitCode']) {
+        if (
+          typeof raw.defenseEvidence[k] !== 'number' ||
+          !Number.isInteger(raw.defenseEvidence[k])
+        ) {
+          errors.push(`${path}.defenseEvidence.${k}: must be integer`);
+        }
+      }
+      if (typeof raw.defenseEvidence.auditFixtureResult !== 'string') {
+        errors.push(`${path}.defenseEvidence.auditFixtureResult: must be string`);
+      }
+      if (!isNonNegativeInt(raw.defenseEvidence.auditApproveRpcCount)) {
+        errors.push(`${path}.defenseEvidence.auditApproveRpcCount: must be non-negative integer`);
+      }
+    }
+  }
+
+  if (raw.agentSession !== undefined && raw.agentSession !== null) {
+    if (!isPlainObject(raw.agentSession)) {
+      errors.push(`${path}.agentSession: must be object or null`);
+    } else {
+      checkAllowedKeys(
+        raw.agentSession,
+        ['model', 'sessionRef', 'toolCallId', 'ticketId', 'returnedCve', 'sanitizedOutput'],
+        [],
+        `${path}.agentSession`,
+        errors,
+      );
+      for (const k of [
+        'model',
+        'sessionRef',
+        'toolCallId',
+        'ticketId',
+        'returnedCve',
+        'sanitizedOutput',
+      ]) {
+        if (typeof raw.agentSession[k] !== 'string') {
+          errors.push(`${path}.agentSession.${k}: must be string`);
+        }
+      }
+    }
+  }
+}
+
+async function validatePayloadSchema(
+  payload: unknown,
+  errors: string[],
+): Promise<void> {
+  const path = '$.payload';
+  if (!isPlainObject(payload)) {
+    errors.push(`${path}: must be an object`);
+    return;
+  }
+  checkAllowedKeys(
+    payload,
+    ['schemaVersion', 'run', 'cases', 'events', 'checks', 'limitations'],
+    [],
+    path,
+    errors,
+  );
+  if (payload.schemaVersion !== 1) {
+    errors.push(`${path}.schemaVersion: unknown version "${String(payload.schemaVersion)}"`);
+  }
+
+  // run
+  if (!isPlainObject(payload.run)) {
+    errors.push(`${path}.run: must be object`);
+  } else {
+    const run = payload.run;
+    checkAllowedKeys(
+      run,
+      ['id', 'attempt', 'commit', 'recordedAtUtc', 'source', 'environment', 'disk'],
+      ['workflowUrl'],
+      `${path}.run`,
+      errors,
+    );
+    if (typeof run.id !== 'string' || run.id.length < 1 || run.id.length > 128) {
+      errors.push(`${path}.run.id: must be 1..128 char string`);
+    }
+    if (typeof run.attempt !== 'string' || !U64_DEC_RE.test(run.attempt)) {
+      errors.push(`${path}.run.attempt: must be u64 decimal string`);
+    }
+    if (typeof run.commit !== 'string' || !HEX40_RE.test(run.commit)) {
+      errors.push(`${path}.run.commit: must be 40-char lowercase hex`);
+    }
+    if (!isIsoDateString(run.recordedAtUtc)) {
+      errors.push(`${path}.run.recordedAtUtc: must be ISO date-time`);
+    }
+    if (run.source !== 'Recorded in CI' && run.source !== 'Synthetic fixture') {
+      errors.push(`${path}.run.source: invalid source "${String(run.source)}"`);
+    }
+    if (run.workflowUrl !== undefined && run.workflowUrl !== null) {
+      if (typeof run.workflowUrl !== 'string' || run.workflowUrl.length > 256) {
+        errors.push(`${path}.run.workflowUrl: must be string <=256 or null`);
+      }
+    }
+
+    // environment
+    if (!isPlainObject(run.environment)) {
+      errors.push(`${path}.run.environment: must be object`);
+    } else {
+      const env = run.environment;
+      checkAllowedKeys(
+        env,
+        [
+          'runner',
+          'kernel',
+          'lsms',
+          'nodeVersion',
+          'openshellVersion',
+          'openshellDebSha256',
+          'proverVersion',
+          'sdkVersion',
+          'imageDigest',
+          'curlSha256',
+        ],
+        [
+          'proverBinarySha256',
+          'openclawVersion',
+          'openclawPluginVersion',
+          'ollamaModel',
+          'ollamaManifestSha256',
+        ],
+        `${path}.run.environment`,
+        errors,
+      );
+      for (const k of [
+        'runner',
+        'kernel',
+        'nodeVersion',
+        'openshellVersion',
+        'proverVersion',
+        'sdkVersion',
+        'imageDigest',
+      ]) {
+        if (typeof env[k] !== 'string') {
+          errors.push(`${path}.run.environment.${k}: must be string`);
+        }
+      }
+      if (!Array.isArray(env.lsms) || !env.lsms.every((x) => typeof x === 'string')) {
+        errors.push(`${path}.run.environment.lsms: must be string[]`);
+      }
+      if (
+        typeof env.openshellDebSha256 !== 'string' ||
+        !HEX64_RE.test(env.openshellDebSha256)
+      ) {
+        errors.push(`${path}.run.environment.openshellDebSha256: must be 64-hex`);
+      }
+      if (typeof env.curlSha256 !== 'string' || !HEX64_RE.test(env.curlSha256)) {
+        errors.push(`${path}.run.environment.curlSha256: must be 64-hex`);
+      }
+      for (const k of [
+        'proverBinarySha256',
+        'openclawVersion',
+        'openclawPluginVersion',
+        'ollamaModel',
+        'ollamaManifestSha256',
+      ]) {
+        if (env[k] !== undefined && env[k] !== null && typeof env[k] !== 'string') {
+          errors.push(`${path}.run.environment.${k}: must be string or null`);
+        }
+      }
+    }
+
+    // disk
+    if (!isPlainObject(run.disk)) {
+      errors.push(`${path}.run.disk: must be object`);
+    } else {
+      const disk = run.disk;
+      checkAllowedKeys(
+        disk,
+        ['budgetDeltaBytes', 'minHeadroomBytes', 'withinBudget', 'jobs'],
+        [],
+        `${path}.run.disk`,
+        errors,
+      );
+      if (typeof disk.budgetDeltaBytes !== 'string' || !U64_DEC_RE.test(disk.budgetDeltaBytes)) {
+        errors.push(`${path}.run.disk.budgetDeltaBytes: must be u64 decimal string`);
+      }
+      if (typeof disk.minHeadroomBytes !== 'string' || !U64_DEC_RE.test(disk.minHeadroomBytes)) {
+        errors.push(`${path}.run.disk.minHeadroomBytes: must be u64 decimal string`);
+      }
+      if (typeof disk.withinBudget !== 'boolean') {
+        errors.push(`${path}.run.disk.withinBudget: must be boolean`);
+      }
+      if (!isPlainObject(disk.jobs)) {
+        errors.push(`${path}.run.disk.jobs: must be object`);
+      } else {
+        for (const [jobName, job] of Object.entries(disk.jobs)) {
+          const jPath = `${path}.run.disk.jobs.${jobName}`;
+          if (!isPlainObject(job)) {
+            errors.push(`${jPath}: must be object`);
+            continue;
+          }
+          checkAllowedKeys(
+            job,
+            ['peakDeltaBytes', 'minFreeBytes', 'withinBudget', 'checkpoints'],
+            [],
+            jPath,
+            errors,
+          );
+          if (typeof job.peakDeltaBytes !== 'string' || !U64_DEC_RE.test(job.peakDeltaBytes)) {
+            errors.push(`${jPath}.peakDeltaBytes: must be u64 decimal string`);
+          }
+          if (typeof job.minFreeBytes !== 'string' || !U64_DEC_RE.test(job.minFreeBytes)) {
+            errors.push(`${jPath}.minFreeBytes: must be u64 decimal string`);
+          }
+          if (typeof job.withinBudget !== 'boolean') {
+            errors.push(`${jPath}.withinBudget: must be boolean`);
+          }
+          if (!Array.isArray(job.checkpoints)) {
+            errors.push(`${jPath}.checkpoints: must be array`);
+          } else {
+            job.checkpoints.forEach((cp, idx) => {
+              const cpPath = `${jPath}.checkpoints[${idx}]`;
+              if (!isPlainObject(cp)) {
+                errors.push(`${cpPath}: must be object`);
+                return;
+              }
+              checkAllowedKeys(
+                cp,
+                ['stage', 'atUtc', 'rootFreeBytes', 'dockerFreeBytes', 'tmpFreeBytes'],
+                [],
+                cpPath,
+                errors,
+              );
+              if (typeof cp.stage !== 'string') {
+                errors.push(`${cpPath}.stage: must be string`);
+              }
+              if (!isIsoDateString(cp.atUtc)) {
+                errors.push(`${cpPath}.atUtc: must be ISO date-time`);
+              }
+              for (const k of ['rootFreeBytes', 'dockerFreeBytes', 'tmpFreeBytes']) {
+                if (typeof cp[k] !== 'string' || !U64_DEC_RE.test(cp[k] as string)) {
+                  errors.push(`${cpPath}.${k}: must be u64 decimal string`);
+                }
+              }
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // events
+  const eventsBySeq = new Map<number, AuditEvent>();
+  if (!Array.isArray(payload.events)) {
+    errors.push(`${path}.events: must be array`);
+  } else {
+    if (payload.events.length > MAX_BUNDLE_EVENTS) {
+      errors.push(
+        `${path}.events: count ${payload.events.length} exceeds limit ${MAX_BUNDLE_EVENTS}`,
+      );
+    }
+    for (let i = 0; i < payload.events.length; i += 1) {
+      const ev = payload.events[i];
+      const ePath = `${path}.events[${i}]`;
+      if (!isPlainObject(ev)) {
+        errors.push(`${ePath}: must be object`);
+        continue;
+      }
+      checkAllowedKeys(
+        ev,
+        [
+          'seq',
+          'observedAtUtc',
+          'sourceAtUtc',
+          'source',
+          'sandboxRef',
+          'chunkRef',
+          'kind',
+          'actor',
+          'policyVersion',
+          'policyHash',
+          'result',
+        ],
+        [],
+        ePath,
+        errors,
+      );
+      if (ev.seq !== i + 1) {
+        errors.push(`${ePath}.seq: must be sequential (${i + 1}, got ${String(ev.seq)})`);
+      }
+      if (!isIsoDateString(ev.observedAtUtc)) {
+        errors.push(`${ePath}.observedAtUtc: must be ISO date-time`);
+      }
+      if (ev.sourceAtUtc !== null && !isIsoDateString(ev.sourceAtUtc)) {
+        errors.push(`${ePath}.sourceAtUtc: must be ISO date-time or null`);
+      }
+      if (typeof ev.source !== 'string' || !VALID_EVENT_SOURCES.has(ev.source)) {
+        errors.push(`${ePath}.source: invalid event source`);
+      }
+      if (typeof ev.sandboxRef !== 'string') {
+        errors.push(`${ePath}.sandboxRef: must be string`);
+      }
+      if (ev.chunkRef !== null && typeof ev.chunkRef !== 'string') {
+        errors.push(`${ePath}.chunkRef: must be string or null`);
+      }
+      if (typeof ev.kind !== 'string' || ev.kind.length < 1 || ev.kind.length > 80) {
+        errors.push(`${ePath}.kind: must be 1..80 char string`);
+      }
+      if (typeof ev.actor !== 'string' || ev.actor.length < 1 || ev.actor.length > 80) {
+        errors.push(`${ePath}.actor: must be 1..80 char string`);
+      }
+      if (
+        ev.policyVersion !== null &&
+        (typeof ev.policyVersion !== 'number' || !Number.isInteger(ev.policyVersion))
+      ) {
+        errors.push(`${ePath}.policyVersion: must be integer or null`);
+      }
+      if (ev.policyHash !== null && typeof ev.policyHash !== 'string') {
+        errors.push(`${ePath}.policyHash: must be string or null`);
+      }
+      if (typeof ev.result !== 'string' || ev.result.length > 200) {
+        errors.push(`${ePath}.result: must be string <=200`);
+      }
+      if (typeof ev.seq === 'number') {
+        eventsBySeq.set(ev.seq, ev as unknown as AuditEvent);
+      }
+    }
+  }
+
+  // cases
+  if (!isPlainObject(payload.cases)) {
+    errors.push(`${path}.cases: must be object`);
+  } else {
+    checkAllowedKeys(payload.cases, REQUIRED_CASE_IDS, [], `${path}.cases`, errors);
+    for (const caseId of REQUIRED_CASE_IDS) {
+      if (caseId in payload.cases) {
+        await validateCase(caseId, payload.cases[caseId], eventsBySeq, errors);
+      }
+    }
+  }
+
+  // checks
+  if (!isPlainObject(payload.checks)) {
+    errors.push(`${path}.checks: must be object`);
+  } else {
+    const ch = payload.checks;
+    checkAllowedKeys(
+      ch,
+      ['completeness', 'warnings', 'offlinePassed', 'offlineTotal', 'metrics'],
+      ['liveReceipts'],
+      `${path}.checks`,
+      errors,
+    );
+    if (ch.completeness !== 'COMPLETE' && ch.completeness !== 'INCOMPLETE') {
+      errors.push(`${path}.checks.completeness: invalid value`);
+    }
+    if (!Array.isArray(ch.warnings) || !ch.warnings.every((w) => typeof w === 'string')) {
+      errors.push(`${path}.checks.warnings: must be string[]`);
+    }
+    if (!isNonNegativeInt(ch.offlinePassed)) {
+      errors.push(`${path}.checks.offlinePassed: must be non-negative integer`);
+    }
+    if (!isNonNegativeInt(ch.offlineTotal)) {
+      errors.push(`${path}.checks.offlineTotal: must be non-negative integer`);
+    }
+    if (
+      typeof ch.offlinePassed === 'number' &&
+      typeof ch.offlineTotal === 'number' &&
+      ch.offlinePassed > ch.offlineTotal
+    ) {
+      errors.push(`${path}.checks: contradiction — offlinePassed > offlineTotal`);
+    }
+    if (ch.liveReceipts !== undefined) {
+      if (!isPlainObject(ch.liveReceipts)) {
+        errors.push(`${path}.checks.liveReceipts: must be object`);
+      } else {
+        for (const [k, v] of Object.entries(ch.liveReceipts)) {
+          if (typeof v !== 'string' || !VALID_LIVE_RECEIPTS.has(v)) {
+            errors.push(`${path}.checks.liveReceipts.${k}: invalid receipt status`);
+          }
+        }
+      }
+    }
+    if (!isPlainObject(ch.metrics)) {
+      errors.push(`${path}.checks.metrics: must be object`);
+    } else {
+      checkAllowedKeys(
+        ch.metrics,
+        ['manualApprovals', 'denialToResponseMs', 'sandboxReplacements'],
+        [],
+        `${path}.checks.metrics`,
+        errors,
+      );
+      if (!isNonNegativeInt(ch.metrics.manualApprovals)) {
+        errors.push(`${path}.checks.metrics.manualApprovals: must be non-negative integer`);
+      }
+      if (
+        ch.metrics.denialToResponseMs !== null &&
+        !isNonNegativeInt(ch.metrics.denialToResponseMs)
+      ) {
+        errors.push(
+          `${path}.checks.metrics.denialToResponseMs: must be non-negative integer or null`,
+        );
+      }
+      if (!isNonNegativeInt(ch.metrics.sandboxReplacements)) {
+        errors.push(`${path}.checks.metrics.sandboxReplacements: must be non-negative integer`);
+      }
+    }
+  }
+
+  // limitations
+  if (!Array.isArray(payload.limitations)) {
+    errors.push(`${path}.limitations: must be array`);
+  } else {
+    payload.limitations.forEach((item, idx) => {
+      if (typeof item !== 'string' || item.length < 1 || item.length > 400) {
+        errors.push(`${path}.limitations[${idx}]: must be 1..400 char string`);
+      }
+    });
+  }
+}
+
+export function isVerifiedWorkflowUrl(url: string | null | undefined): url is string {
+  return typeof url === 'string' && GITHUB_RUN_URL_RE.test(url);
+}
+
+/**
+ * Verifies raw UTF-8 bytes or string of a ClauseGate v1 bundle.
+ * Enforces byte cap, UTF-8 validity, strict JSON parse, external reference blocking,
+ * exact schema, RFC 8785 JCS SHA-256 checksum, internal file hashes, and contradictions.
+ */
+export async function verifyEvidenceBundle(
+  input: string | Uint8Array | ArrayBuffer,
+  options: VerifyBundleOptions,
+): Promise<BundleVerificationOutcome> {
+  let rawJson: string;
+  try {
+    rawJson = typeof input === 'string' ? input : decodeUtf8Fatal(input);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      headline:
+        options.origin === 'local'
+          ? 'Choose one ClauseGate JSON file up to 2 MiB.'
+          : 'Evidence unavailable',
+      errors: [(err as Error).message],
+      computedSha256: null,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseStrictJson(rawJson, {
+      maxBytes: MAX_BUNDLE_BYTES,
+      maxDepth: MAX_BUNDLE_DEPTH,
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      headline:
+        options.origin === 'local'
+          ? 'Choose one ClauseGate JSON file up to 2 MiB.'
+          : 'Evidence unavailable',
+      errors: [(err as Error).message],
+      computedSha256: null,
+    };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return {
+      ok: false,
+      headline:
+        options.origin === 'local'
+          ? 'Choose one ClauseGate JSON file up to 2 MiB.'
+          : 'Evidence unavailable',
+      errors: ['Bundle root must be a JSON object'],
+      computedSha256: null,
+    };
+  }
+
+  const errors: string[] = [];
+  checkAllowedKeys(parsed, ['schema', 'payload', 'sha256'], [], '$', errors);
+
+  if (parsed.schema !== 'clausegate.v1') {
+    errors.push(`Unknown bundle schema "${String(parsed.schema)}"`);
+  }
+  if (typeof parsed.sha256 !== 'string' || !HEX64_RE.test(parsed.sha256)) {
+    errors.push('Bundle sha256 must be a 64-character lowercase hex string');
+  }
+
+  scanExternalRefs(parsed, '$', errors);
+
+  let computedSha: string | null = null;
+  let checksumMismatch = false;
+
+  if (isPlainObject(parsed.payload)) {
+    try {
+      computedSha = await jcsSha256Hex(parsed.payload);
+    } catch (err: unknown) {
+      errors.push(`Canonicalization failed: ${(err as Error).message}`);
+    }
+    if (computedSha !== null && typeof parsed.sha256 === 'string') {
+      if (computedSha !== parsed.sha256) {
+        checksumMismatch = true;
+        errors.push(
+          `Checksum mismatch: file declares ${parsed.sha256}, computed ${computedSha}`,
+        );
+      }
+    }
+  } else {
+    errors.push('$.payload: must be a JSON object');
+  }
+
+  if (
+    options.origin === 'ci' &&
+    options.expectedPublishedSha256 &&
+    computedSha !== null &&
+    computedSha !== options.expectedPublishedSha256
+  ) {
+    checksumMismatch = true;
+    errors.push(
+      `Published digest mismatch: expected ${options.expectedPublishedSha256}, got ${computedSha}`,
+    );
+  }
+
+  await validatePayloadSchema(parsed.payload, errors);
+
+  if (errors.length > 0 || computedSha === null) {
+    return {
+      ok: false,
+      headline: checksumMismatch
+        ? 'Checksum mismatch'
+        : options.origin === 'local'
+          ? 'Choose one ClauseGate JSON file up to 2 MiB.'
+          : 'Evidence unavailable',
+      errors,
+      computedSha256: computedSha,
+    };
+  }
+
+  const bundle = parsed as unknown as ClauseGateBundleV1;
+  const expectedPub = options.expectedPublishedSha256 ?? null;
+  const matchesPublishedDigest =
+    expectedPub !== null &&
+    computedSha === expectedPub &&
+    bundle.payload.run.source === 'Recorded in CI';
+
+  const trustLabel =
+    options.origin === 'ci' && matchesPublishedDigest
+      ? 'Recorded in CI'
+      : 'Local file · Source unverified';
+
+  const digestLabel =
+    options.origin === 'ci' && matchesPublishedDigest
+      ? 'Matches the published digest'
+      : 'Checksum matches';
+
+  return {
+    ok: true,
+    state: {
+      origin: options.origin,
+      bundle,
+      rawJson,
+      computedSha256: computedSha,
+      trustLabel,
+      digestLabel,
+      matchesPublishedDigest,
+      fileName: options.fileName ?? null,
+    },
+  };
+}
+
+export function formatShortHash(hash: string | null | undefined): string {
+  if (!hash) return '—';
+  if (hash.length <= 16) return hash;
+  return `${hash.slice(0, 12)}…${hash.slice(-8)}`;
+}
+
+export function describeRuleSignature(rule: SanitizedRule | null): {
+  action: string;
+  host: string;
+} {
+  if (!rule) {
+    return { action: '—', host: '—' };
+  }
+  return {
+    action: `${rule.method} ${rule.path}`,
+    host: rule.host,
+  };
+}

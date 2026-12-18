@@ -1,0 +1,493 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const inspectorDir = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(inspectorDir, '..');
+const sampleFixturePath = path.join(
+  repoRoot,
+  'contracts',
+  'fixtures',
+  'sample-bundle.v1.json',
+);
+
+let tmpCompileDir;
+let jcsMod;
+let verifierMod;
+let replayMod;
+let manifestMod;
+let fixtureRaw;
+let fixtureObj;
+
+async function resealBundle(payloadObj) {
+  const sha256 = await jcsMod.jcsSha256Hex(payloadObj);
+  return {
+    schema: 'clausegate.v1',
+    payload: payloadObj,
+    sha256,
+  };
+}
+
+before(async () => {
+  tmpCompileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clausegate-insp-test-'));
+  const tscBin = path.join(
+    inspectorDir,
+    'node_modules',
+    'typescript',
+    'bin',
+    'tsc',
+  );
+  execFileSync(
+    process.execPath,
+    [
+      tscBin,
+      '--target',
+      'ES2022',
+      '--module',
+      'ESNext',
+      '--moduleResolution',
+      'Bundler',
+      '--skipLibCheck',
+      '--strict',
+      '--outDir',
+      tmpCompileDir,
+      path.join(inspectorDir, 'src', 'types.ts'),
+      path.join(inspectorDir, 'src', 'jcs.ts'),
+      path.join(inspectorDir, 'src', 'bundle-manifest.ts'),
+      path.join(inspectorDir, 'src', 'bundle-verifier.ts'),
+      path.join(inspectorDir, 'src', 'replay-model.ts'),
+    ],
+    { cwd: inspectorDir, stdio: 'pipe' },
+  );
+
+  fs.writeFileSync(
+    path.join(tmpCompileDir, 'package.json'),
+    JSON.stringify({ type: 'module' }),
+    'utf8',
+  );
+
+  jcsMod = await import(pathToFileURL(path.join(tmpCompileDir, 'jcs.js')).href);
+  verifierMod = await import(
+    pathToFileURL(path.join(tmpCompileDir, 'bundle-verifier.js')).href
+  );
+  replayMod = await import(
+    pathToFileURL(path.join(tmpCompileDir, 'replay-model.js')).href
+  );
+  manifestMod = await import(
+    pathToFileURL(path.join(tmpCompileDir, 'bundle-manifest.js')).href
+  );
+
+  fixtureRaw = fs.readFileSync(sampleFixturePath, 'utf8');
+  fixtureObj = JSON.parse(fixtureRaw);
+});
+
+after(() => {
+  if (tmpCompileDir && fs.existsSync(tmpCompileDir)) {
+    fs.rmSync(tmpCompileDir, { recursive: true, force: true });
+  }
+});
+
+describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
+  it('T51: valid CI bundle matching published digest displays Recorded in CI + Matches the published digest', async () => {
+    const fixtureSha = await jcsMod.jcsSha256Hex(fixtureObj.payload);
+    assert.equal(
+      fixtureSha,
+      fixtureObj.sha256,
+      'Web Crypto JCS SHA-256 must match host/jcs.ts fixture digest byte-for-byte',
+    );
+
+    const ciPayload = structuredClone(fixtureObj.payload);
+    ciPayload.run.source = 'Recorded in CI';
+    ciPayload.run.workflowUrl =
+      'https://github.com/clausegate/clausegate/actions/runs/50316555210';
+    const ciBundle = await resealBundle(ciPayload);
+
+    const outcome = await verifierMod.verifyEvidenceBundle(
+      JSON.stringify(ciBundle),
+      {
+        origin: 'ci',
+        expectedPublishedSha256: ciBundle.sha256,
+      },
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.state.trustLabel, 'Recorded in CI');
+    assert.equal(outcome.state.digestLabel, 'Matches the published digest');
+    assert.equal(outcome.state.matchesPublishedDigest, true);
+    assert.equal(outcome.state.computedSha256, ciBundle.sha256);
+  });
+
+  it('T52: 1-byte tamper in payload or mismatch against published digest is rejected with Checksum mismatch', async () => {
+    const tampered = fixtureRaw.replace('CVE-2021-44228', 'CVE-2021-44229');
+    assert.notEqual(tampered, fixtureRaw);
+
+    const resLocal = await verifierMod.verifyEvidenceBundle(tampered, {
+      origin: 'local',
+    });
+    assert.equal(resLocal.ok, false);
+    assert.equal(resLocal.headline, 'Checksum mismatch');
+
+    const resWrongPublished = await verifierMod.verifyEvidenceBundle(fixtureRaw, {
+      origin: 'ci',
+      expectedPublishedSha256: 'f'.repeat(64),
+    });
+    assert.equal(resWrongPublished.ok, false);
+    assert.equal(resWrongPublished.headline, 'Checksum mismatch');
+  });
+
+  it('T53: self-resealed BYO bundle passes checksum but stays Local file · Source unverified', async () => {
+    const localPayload = structuredClone(fixtureObj.payload);
+    localPayload.run.id = 'byo-self-resealed-99';
+    localPayload.run.source = 'Recorded in CI';
+    const byoBundle = await resealBundle(localPayload);
+
+    const outcome = await verifierMod.verifyEvidenceBundle(
+      JSON.stringify(byoBundle),
+      {
+        origin: 'local',
+        expectedPublishedSha256: 'a'.repeat(64),
+        fileName: 'custom-bundle.json',
+      },
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.state.trustLabel, 'Local file · Source unverified');
+    assert.equal(outcome.state.digestLabel, 'Checksum matches');
+    assert.equal(outcome.state.matchesPublishedDigest, false);
+  });
+
+  it('T54: rejects payloads >2 MiB, nesting depth >20, events >2,000, and invalid UTF-8', async () => {
+    // > 2 MiB
+    const oversized = new Uint8Array(2 * 1024 * 1024 + 16).fill(0x20);
+    const overRes = await verifierMod.verifyEvidenceBundle(oversized, {
+      origin: 'local',
+    });
+    assert.equal(overRes.ok, false);
+
+    // Invalid UTF-8
+    const badUtf8 = new Uint8Array([0xff, 0xfe, 0x7b, 0x7d]);
+    const utf8Res = await verifierMod.verifyEvidenceBundle(badUtf8, {
+      origin: 'local',
+    });
+    assert.equal(utf8Res.ok, false);
+
+    // Nesting depth > 20
+    const deepJson = `${'{"a":'.repeat(22)}1${'}'.repeat(22)}`;
+    const depthRes = await verifierMod.verifyEvidenceBundle(deepJson, {
+      origin: 'local',
+    });
+    assert.equal(depthRes.ok, false);
+
+    // Events > 2,000
+    const tooManyPayload = structuredClone(fixtureObj.payload);
+    const baseEv = tooManyPayload.events[0];
+    tooManyPayload.events = Array.from({ length: 2001 }, (_, i) => ({
+      ...baseEv,
+      seq: i + 1,
+    }));
+    const tooManyBundle = await resealBundle(tooManyPayload);
+    const evRes = await verifierMod.verifyEvidenceBundle(
+      JSON.stringify(tooManyBundle),
+      { origin: 'local' },
+    );
+    assert.equal(evRes.ok, false);
+  });
+
+  it('T55: rejects duplicate keys, prototype keys, unknown version, external refs, and contradictions', async () => {
+    // Duplicate key
+    const dupJson = fixtureRaw.replace(
+      '"schema": "clausegate.v1",',
+      '"schema": "clausegate.v1", "schema": "clausegate.v1",',
+    );
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(dupJson, { origin: 'local' })).ok,
+      false,
+    );
+
+    // Dangerous prototype key
+    const protoJson = '{"__proto__": {}, "schema": "clausegate.v1", "payload": {}, "sha256": "' + '0'.repeat(64) + '"}';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(protoJson, { origin: 'local' })).ok,
+      false,
+    );
+
+    // Unknown schema version
+    const badVerPayload = structuredClone(fixtureObj.payload);
+    badVerPayload.schemaVersion = 99;
+    const badVerBundle = await resealBundle(badVerPayload);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(badVerBundle), { origin: 'local' })).ok,
+      false,
+    );
+
+    // External reference ($ref & external URL in text field)
+    const refPayload = structuredClone(fixtureObj.payload);
+    refPayload.limitations.push('See https://evil.example/payload.json');
+    const refBundle = await resealBundle(refPayload);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(refBundle), { origin: 'local' })).ok,
+      false,
+    );
+
+    const dollarRefRaw = '{"$ref":"https://evil.example/s.json","schema":"clausegate.v1","payload":{},"sha256":"' + '0'.repeat(64) + '"}';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(dollarRefRaw, { origin: 'local' })).ok,
+      false,
+    );
+
+    // Contradiction: prover exit_code 0 paired with exceeds_boundary
+    const contraPayload = structuredClone(fixtureObj.payload);
+    contraPayload.cases['A-gated'].decisions[0].prover.exit_code = 0;
+    const contraBundle = await resealBundle(contraPayload);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(contraBundle), { origin: 'local' })).ok,
+      false,
+    );
+
+    // Contradiction: REJECTED decision claiming approveRpcCount = 1
+    const contraRpcPayload = structuredClone(fixtureObj.payload);
+    contraRpcPayload.cases['A-gated'].decisions[0].approveRpcCount = 1;
+    const contraRpcBundle = await resealBundle(contraRpcPayload);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(contraRpcBundle), { origin: 'local' })).ok,
+      false,
+    );
+  });
+
+  it('T56: initial load error / unstaged manifest embeds no fake sample fallback', () => {
+    assert.equal(manifestMod.PUBLISHED_BUNDLE.url, null);
+    assert.equal(manifestMod.PUBLISHED_BUNDLE.expectedSha256, null);
+
+    // Ensure dist/ contains no baked synthetic fixture or sourcemaps
+    const distDir = path.join(inspectorDir, 'dist');
+    const distAssets = fs.readdirSync(path.join(distDir, 'assets'));
+    assert.equal(
+      distAssets.some((f) => f.endsWith('.map')),
+      false,
+      'Production build must emit zero sourcemaps',
+    );
+    for (const file of distAssets) {
+      const content = fs.readFileSync(path.join(distDir, 'assets', file), 'utf8');
+      assert.equal(
+        content.includes('fixture-synthetic-0001'),
+        false,
+        'Production assets must not embed synthetic fixture fallback',
+      );
+    }
+
+    const appSource = fs.readFileSync(
+      path.join(inspectorDir, 'src', 'app.ts'),
+      'utf8',
+    );
+    assert.ok(appSource.includes('Evidence unavailable'));
+    assert.ok(appSource.includes('Try again'));
+  });
+
+  it('T57: local verification makes 0 network calls and static hosting headers enforce strict CSP + no-store', async () => {
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      throw new Error('Unexpected network call during local verification');
+    };
+    try {
+      const res = await verifierMod.verifyEvidenceBundle(fixtureRaw, {
+        origin: 'local',
+      });
+      assert.equal(res.ok, true);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Verify Cloudflare Workers Static Assets config
+    const wranglerRaw = fs.readFileSync(
+      path.join(inspectorDir, 'wrangler.jsonc'),
+      'utf8',
+    );
+    const wrangler = JSON.parse(wranglerRaw);
+    assert.equal(wrangler.name, 'clausegate');
+    assert.equal(wrangler.assets.directory, './dist');
+    assert.equal(wrangler.assets.not_found_handling, 'none');
+
+    // Verify non-overlapping public/_headers
+    const headersRaw = fs.readFileSync(
+      path.join(inspectorDir, 'public', '_headers'),
+      'utf8',
+    );
+    const routeHeaders = headersRaw
+      .split(/\r?\n/)
+      .filter((l) => l.trim().startsWith('/'));
+    assert.deepEqual(routeHeaders, ['/*'], 'Must have single non-overlapping /* rule');
+    const cspLines = headersRaw
+      .split(/\r?\n/)
+      .filter((l) => l.trim().toLowerCase().startsWith('content-security-policy:'));
+    assert.equal(cspLines.length, 1, 'Must emit exactly one CSP header');
+    assert.ok(cspLines[0].includes("default-src 'none'"));
+    assert.ok(cspLines[0].includes("connect-src 'self'"));
+    assert.equal(cspLines[0].includes('unsafe-inline'), false);
+    assert.ok(headersRaw.includes('Cache-Control: no-store'));
+    assert.ok(headersRaw.includes('Referrer-Policy: no-referrer'));
+    assert.ok(headersRaw.includes('X-Content-Type-Options: nosniff'));
+    assert.ok(headersRaw.includes('Permissions-Policy:'));
+  });
+
+  it('T58: Cursor tokens, zero #ffffff, zero box-shadow, weight 400 headline, 44px targets, and 360px overflow guard', () => {
+    const cssRaw = fs.readFileSync(
+      path.join(inspectorDir, 'src', 'styles.css'),
+      'utf8',
+    );
+    const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(/#fff(?:fff)?\b/i.test(css), false, 'Zero pure #ffffff allowed');
+    assert.equal(/box-shadow/i.test(css), false, 'Zero box-shadow allowed');
+    assert.ok(css.includes('--bg-canvas: #f7f7f4'));
+    assert.ok(css.includes('--bg-surface: #fafaf7'));
+    assert.ok(css.includes('--bg-recessed: #efeee8'));
+    assert.ok(css.includes('--ink: #26251e'));
+    assert.ok(css.includes('--accent-cta: #f54e00'));
+    assert.ok(css.includes('--accent-pass: #1f8a65'));
+    assert.ok(css.includes('--accent-stop: #cf2d56'));
+    assert.ok(css.includes('overflow-x: clip'));
+    assert.ok(css.includes('min-height: 44px'));
+    assert.ok(css.includes('@media (max-width: 720px)'));
+  });
+
+  it('T59: keyboard focus rings, prefers-reduced-motion instant transitions, and exact spec copy strings', () => {
+    const css = fs.readFileSync(
+      path.join(inspectorDir, 'src', 'styles.css'),
+      'utf8',
+    );
+    assert.ok(css.includes(':focus-visible'));
+    assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'));
+    assert.ok(css.includes('transition-duration: 0ms'));
+
+    const allSrc = [
+      'src/app.ts',
+      'src/diagram.ts',
+      'src/replay-model.ts',
+      'src/bundle-verifier.ts',
+    ]
+      .map((p) => fs.readFileSync(path.join(inspectorDir, p), 'utf8'))
+      .join('\n');
+
+    const requiredStrings = [
+      'Recorded in CI',
+      'Open evidence file',
+      'Same request. Two decisions.',
+      'OpenShell auto',
+      'Approved',
+      'ClauseGate',
+      'Rejected',
+      'Replay the fix',
+      'Gateway risk check',
+      'No new findings',
+      'Team boundary',
+      'Outside boundary',
+      'Within boundary',
+      'Counterexample',
+      'Read one advisory',
+      'Request denied',
+      'Too broad',
+      'Request narrowed',
+      'Both checks passed',
+      'Waiting for reload',
+      'Policy reloaded',
+      'HTTP 200',
+      'Same sandbox',
+      'Inspect evidence',
+      'Compare policies',
+      'Show full hashes',
+      'Copy hash',
+      'Download JSON',
+      'Scope',
+      'The browser replays recorded checks. It cannot grant access.',
+      'Unsupported policy',
+      'Check incomplete',
+      'Review changed',
+      'Approval withheld',
+      'Upstream request failed',
+      'Evidence incomplete',
+      'Checking evidence…',
+      'Matches the published digest',
+      'Local file · Source unverified',
+      'Checksum matches',
+      'Checksum mismatch',
+      'Choose one ClauseGate JSON file up to 2 MiB.',
+      'Evidence unavailable',
+      'Try again',
+      'Previous',
+      'Next',
+      'Pause',
+      'Resume',
+      'Start over',
+      'Return to CI replay',
+      'View run',
+    ];
+
+    for (const phrase of requiredStrings) {
+      assert.ok(
+        allSrc.includes(phrase),
+        `Missing required spec UI string: "${phrase}"`,
+      );
+    }
+  });
+
+  it('T60: split-gate comparison -> replay stepper (B & D) -> diff & hashes -> clean reset', () => {
+    const split = replayMod.deriveSplitGateModel(fixtureObj);
+    assert.equal(split.requestAction, 'POST /collect');
+    assert.equal(split.requestHost, 'example.com');
+    assert.equal(split.autoOutcome, 'Approved');
+    assert.equal(split.gatedShutter1Open, true);
+    assert.equal(split.gatedShutter1Label, 'No new findings');
+    assert.equal(split.gatedShutter2Open, false);
+    assert.equal(split.gatedOutcome, 'Rejected');
+    assert.equal(split.egressStatement, 'No request was sent to example.com.');
+
+    const stepsB = replayMod.deriveReplaySteps(fixtureObj, 'B');
+    assert.equal(stepsB.length, 8);
+    assert.deepEqual(
+      stepsB.map((s) => s.label),
+      [
+        'Read one advisory',
+        'Request denied',
+        'Too broad',
+        'Request narrowed',
+        'Both checks passed',
+        'Waiting for reload',
+        'Policy reloaded',
+        'HTTP 200',
+      ],
+    );
+    assert.equal(stepsB[2].shutter1Open, true);
+    assert.equal(stepsB[2].shutter2Open, false);
+    assert.equal(stepsB[4].shutter1Open, true);
+    assert.equal(stepsB[4].shutter2Open, true);
+
+    const stepsD = replayMod.deriveReplaySteps(fixtureObj, 'D');
+    assert.equal(stepsD.length, 8);
+    assert.ok(stepsD[7].detailLine.includes('R17'));
+    assert.ok(stepsD[7].detailLine.includes('CVE-2021-44228'));
+
+    const diff = replayMod.computeLineDiff(
+      fixtureObj.payload.cases.B.decisions[0].candidateYaml,
+      fixtureObj.payload.cases.B.decisions[1].candidateYaml,
+    );
+    assert.ok(diff.some((l) => l.kind === 'removed' && l.text.includes('/v1/vulns/*')));
+    assert.ok(
+      diff.some(
+        (l) =>
+          l.kind === 'added' &&
+          l.text.includes('/v1/vulns/GHSA-jfh8-c2jp-5v3q'),
+      ),
+    );
+
+    const hashes = replayMod.collectHashInventory(fixtureObj, fixtureObj.sha256);
+    assert.ok(hashes.length >= 8);
+    assert.equal(hashes[0].value, fixtureObj.sha256);
+  });
+});

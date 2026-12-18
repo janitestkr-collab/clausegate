@@ -1,0 +1,8 @@
+{
+  "name": "clausegate",
+  "compatibility_date": "2026-12-18",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "none"
+  }
+}
