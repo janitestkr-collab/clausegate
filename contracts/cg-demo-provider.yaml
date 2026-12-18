@@ -1,0 +1,28 @@
+# Case C synthetic provider profile (isolated sandbox only).
+# Lint & import:
+#   openshell profile lint -f contracts/cg-demo-provider.yaml
+#   openshell profile import -f contracts/cg-demo-provider.yaml --global
+id: cg-demo
+display_name: ClauseGate Demo Provider
+description: Synthetic bearer credential placeholder proof profile for ClauseGate Case C
+category: custom
+credentials:
+  - name: demo_token
+    description: Synthetic ephemeral bearer token for placeholder verification
+    env_vars: [CG_DEMO_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+discovery:
+  credentials: [demo_token]
+endpoints:
+  - host: example.invalid
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow:
+          method: GET
+          path: /proof
+binaries:
+  - /usr/bin/curl

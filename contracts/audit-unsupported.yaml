@@ -1,0 +1,38 @@
+# Non-applied Case C fixture: valid OpenShell REST policy using enforcement: audit.
+# Passed directly to openshell-prover check --boundary contracts/boundary.yaml --output json
+# to verify fail-closed exit 3 (unsupported / unsupported_policy_shape) with 0 approve RPCs.
+version: 1
+filesystem_policy:
+  include_workdir: false
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /etc
+    - /proc
+    - /dev/urandom
+  read_write:
+    - /sandbox
+    - /agent
+    - /tmp
+    - /dev/null
+landlock:
+  compatibility: hard_requirement
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  cg_audit_fixture:
+    name: cg_audit_fixture
+    endpoints:
+      - host: api.osv.dev
+        port: 443
+        protocol: rest
+        enforcement: audit
+        rules:
+          - allow:
+              method: GET
+              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q
+    binaries:
+      - path: /usr/bin/curl

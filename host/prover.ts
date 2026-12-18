@@ -1,0 +1,464 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  REQUIRED_PROVER_DOMAINS,
+  type ProverReport,
+  type ProverResultName,
+} from '../contracts/types.js';
+import { parseStrictJson, sha256Hex } from './jcs.js';
+
+export const PROVER_EXPECTED_VERSION = '0.1.12';
+export const PROVER_TIMEOUT_MS = 15_000;
+export const PROVER_MAX_STDOUT_BYTES = 256 * 1024;
+
+export type ProverEvaluation =
+  | {
+      status: 'WITHIN_BOUNDARY';
+      report: ProverReport;
+      candidateSha256: string;
+      boundarySha256: string;
+      proverBinarySha256: string | null;
+    }
+  | {
+      status: 'EXCEEDS_BOUNDARY';
+      report: ProverReport;
+      candidateSha256: string;
+      boundarySha256: string;
+      proverBinarySha256: string | null;
+    }
+  | {
+      status: 'UNSUPPORTED' | 'INCONCLUSIVE' | 'ERROR' | 'ABORTED';
+      report: ProverReport | null;
+      reason: string;
+      candidateSha256: string;
+      boundarySha256: string;
+      proverBinarySha256: string | null;
+    };
+
+export interface RawExecResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+export interface ProverExecHooks {
+  /** Overrides child_process.execFile for offline unit tests. */
+  execProver?: (
+    proverPath: string,
+    args: readonly string[],
+    timeoutMs: number,
+    maxBufferBytes: number,
+  ) => Promise<RawExecResult>;
+  /** Optional hook executed right after execFile to test post-exec tampering detection (T35). */
+  afterExecHook?: (candidatePath: string, boundaryPath: string) => Promise<void>;
+}
+
+export interface ProverRunner {
+  checkBoundary(candidateYaml: string, boundaryPath: string): Promise<ProverEvaluation>;
+}
+
+/**
+ * Validates raw stdout + process exit code from openshell-prover against §2.2 step 4.
+ */
+export function parseAndValidateProverOutput(
+  execRes: RawExecResult,
+  candidateSha256: string,
+  boundarySha256: string,
+  proverBinarySha256: string | null,
+): ProverEvaluation {
+  if (execRes.timedOut) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover timed out (>15s)',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (execRes.signal) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Prover terminated by signal ${execRes.signal}`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (execRes.exitCode === 130) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover cancelled (exit 130)',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (execRes.exitCode === null) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover exited without exit code',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (Buffer.byteLength(execRes.stdout, 'utf8') > PROVER_MAX_STDOUT_BYTES) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Prover stdout exceeded ${PROVER_MAX_STDOUT_BYTES} bytes`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseStrictJson(execRes.stdout.trim(), {
+      maxBytes: PROVER_MAX_STDOUT_BYTES,
+      maxDepth: 20,
+    });
+  } catch (err: unknown) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Malformed or truncated prover JSON: ${(err as Error).message}`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: 'Prover output is not a JSON object',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema_version !== 1) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Unexpected prover schema_version: ${String(obj.schema_version)}`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (obj.prover_version !== PROVER_EXPECTED_VERSION) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Unexpected prover_version: ${String(obj.prover_version)} (expected ${PROVER_EXPECTED_VERSION})`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (obj.check !== 'boundary') {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Unexpected prover check type: ${String(obj.check)}`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+  if (typeof obj.exit_code !== 'number' || obj.exit_code !== execRes.exitCode) {
+    return {
+      status: 'ABORTED',
+      report: null,
+      reason: `Process exit code (${execRes.exitCode}) contradicts JSON exit_code (${String(obj.exit_code)})`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  const resultName = obj.result as ProverResultName;
+  const coverageObj =
+    obj.coverage && typeof obj.coverage === 'object' && !Array.isArray(obj.coverage)
+      ? (obj.coverage as { domains?: unknown })
+      : null;
+  const domains =
+    coverageObj && Array.isArray(coverageObj.domains)
+      ? coverageObj.domains.filter((d): d is string => typeof d === 'string')
+      : null;
+
+  const report: ProverReport = {
+    schema_version: 1,
+    prover_version: String(obj.prover_version),
+    check: 'boundary',
+    result: resultName,
+    exit_code: obj.exit_code,
+    coverage: domains ? { domains } : null,
+    counterexample:
+      obj.counterexample && typeof obj.counterexample === 'object' && !Array.isArray(obj.counterexample)
+        ? (obj.counterexample as ProverReport['counterexample'])
+        : null,
+    reason_code: typeof obj.reason_code === 'string' ? obj.reason_code : null,
+    reason: typeof obj.reason === 'string' ? obj.reason : null,
+  };
+
+  if (execRes.exitCode === 0) {
+    if (resultName !== 'within_boundary') {
+      return {
+        status: 'ABORTED',
+        report,
+        reason: `Exit 0 must report within_boundary (got ${String(resultName)})`,
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    if (report.counterexample !== null || report.reason_code !== null || report.reason !== null) {
+      return {
+        status: 'ABORTED',
+        report,
+        reason: 'Exit 0 within_boundary must have null counterexample, reason_code, and reason',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    if (!domains || !REQUIRED_PROVER_DOMAINS.every((d) => domains.includes(d))) {
+      return {
+        status: 'INCONCLUSIVE',
+        report,
+        reason: `Incomplete prover domain coverage: [${(domains ?? []).join(', ')}]`,
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    return {
+      status: 'WITHIN_BOUNDARY',
+      report,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  if (execRes.exitCode === 1) {
+    if (resultName !== 'exceeds_boundary' || report.counterexample === null) {
+      return {
+        status: 'ABORTED',
+        report,
+        reason: 'Exit 1 must report exceeds_boundary with a structured counterexample',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    return {
+      status: 'EXCEEDS_BOUNDARY',
+      report,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  if (execRes.exitCode === 2) {
+    return {
+      status: 'ERROR',
+      report,
+      reason: report.reason ?? 'Prover reported input/execution error (exit 2)',
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  if (execRes.exitCode === 3) {
+    if (resultName === 'unsupported') {
+      return {
+        status: 'UNSUPPORTED',
+        report,
+        reason: report.reason ?? report.reason_code ?? 'Unsupported policy shape (exit 3)',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    if (resultName === 'inconclusive') {
+      return {
+        status: 'INCONCLUSIVE',
+        report,
+        reason: report.reason ?? report.reason_code ?? 'Prover inconclusive (exit 3)',
+        candidateSha256,
+        boundarySha256,
+        proverBinarySha256,
+      };
+    }
+    return {
+      status: 'ABORTED',
+      report,
+      reason: `Exit 3 had unexpected result "${String(resultName)}"`,
+      candidateSha256,
+      boundarySha256,
+      proverBinarySha256,
+    };
+  }
+
+  return {
+    status: 'ABORTED',
+    report,
+    reason: `Unexpected prover exit code: ${execRes.exitCode}`,
+    candidateSha256,
+    boundarySha256,
+    proverBinarySha256,
+  };
+}
+
+function defaultExecProver(
+  proverPath: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxBufferBytes: number,
+): Promise<RawExecResult> {
+  return new Promise((resolve) => {
+    execFile(
+      proverPath,
+      [...args],
+      {
+        shell: false,
+        timeout: timeoutMs,
+        maxBuffer: maxBufferBytes,
+        encoding: 'utf8',
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            stdout: stdout ?? '',
+            stderr: stderr ?? '',
+          });
+          return;
+        }
+        const execErr = err as NodeJS.ErrnoException & {
+          code?: number | string;
+          signal?: NodeJS.Signals | null;
+          killed?: boolean;
+        };
+        const timedOut = Boolean(execErr.killed && (execErr.signal === 'SIGTERM' || execErr.signal === 'SIGKILL'));
+        const exitCode = typeof execErr.code === 'number' ? execErr.code : null;
+        resolve({
+          exitCode,
+          signal: execErr.signal ?? null,
+          timedOut,
+          stdout: stdout ?? '',
+          stderr: stderr ?? '',
+        });
+      },
+    );
+  });
+}
+
+/**
+ * Host-side openshell-prover runner using execFile (zero shell interpolation),
+ * 0700 host temp dir, unique 0600 candidate file, pre/post input SHA-256 check,
+ * 15s cap, <=256 KiB JSON cap, and guaranteed per-run temp cleanup.
+ */
+export class OpenShellProverRunner implements ProverRunner {
+  private readonly proverPath: string;
+  private readonly hooks: ProverExecHooks;
+
+  constructor(proverPath = '/usr/bin/openshell-prover', hooks: ProverExecHooks = {}) {
+    this.proverPath = proverPath;
+    this.hooks = hooks;
+  }
+
+  async checkBoundary(candidateYaml: string, boundaryPath: string): Promise<ProverEvaluation> {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'clausegate-prover-'));
+    try {
+      await fs.chmod(tmpBase, 0o700);
+    } catch {
+      // Best-effort on Windows
+    }
+
+    const uniqueName = `candidate-${crypto.randomUUID()}.yaml`;
+    const candidatePath = path.join(tmpBase, uniqueName);
+    let candidatePreSha = '';
+    let boundaryPreSha = '';
+    let proverBinarySha: string | null = null;
+
+    try {
+      try {
+        const binBytes = await fs.readFile(this.proverPath);
+        proverBinarySha = sha256Hex(binBytes);
+      } catch {
+        proverBinarySha = null;
+      }
+
+      const boundaryPreBytes = await fs.readFile(boundaryPath);
+      boundaryPreSha = sha256Hex(boundaryPreBytes);
+
+      const candidateBytes = Buffer.from(candidateYaml, 'utf8');
+      candidatePreSha = sha256Hex(candidateBytes);
+      const handle = await fs.open(candidatePath, 'wx', 0o600);
+      try {
+        await handle.writeFile(candidateBytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      try {
+        await fs.chmod(candidatePath, 0o600);
+      } catch {
+        // Best-effort on Windows
+      }
+
+      const args = ['check', candidatePath, '--boundary', boundaryPath, '--output', 'json'] as const;
+      const runner = this.hooks.execProver ?? defaultExecProver;
+      const execRes = await runner(this.proverPath, args, PROVER_TIMEOUT_MS, PROVER_MAX_STDOUT_BYTES);
+
+      if (this.hooks.afterExecHook) {
+        await this.hooks.afterExecHook(candidatePath, boundaryPath);
+      }
+
+      // Post-exec input byte integrity check (T35)
+      const [candidatePostBytes, boundaryPostBytes] = await Promise.all([
+        fs.readFile(candidatePath),
+        fs.readFile(boundaryPath),
+      ]);
+      const candidatePostSha = sha256Hex(candidatePostBytes);
+      const boundaryPostSha = sha256Hex(boundaryPostBytes);
+      if (candidatePostSha !== candidatePreSha || boundaryPostSha !== boundaryPreSha) {
+        return {
+          status: 'ABORTED',
+          report: null,
+          reason: 'Input file bytes mutated during prover execution (pre/post SHA-256 mismatch)',
+          candidateSha256: candidatePreSha,
+          boundarySha256: boundaryPreSha,
+          proverBinarySha256: proverBinarySha,
+        };
+      }
+
+      return parseAndValidateProverOutput(execRes, candidatePreSha, boundaryPreSha, proverBinarySha);
+    } finally {
+      await fs.rm(candidatePath, { force: true }).catch(() => undefined);
+      await fs.rm(tmpBase, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}

@@ -1,0 +1,390 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clausegate.invalid/schemas/clausegate.v1.schema.json",
+  "title": "ClauseGate Evidence Bundle v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "payload", "sha256"],
+  "properties": {
+    "schema": {
+      "const": "clausegate.v1"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "run", "cases", "events", "checks", "limitations"],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "attempt", "commit", "recordedAtUtc", "source", "environment", "disk"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "attempt": { "type": "string", "pattern": "^[0-9]+$" },
+            "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+            "recordedAtUtc": { "type": "string", "format": "date-time" },
+            "source": { "enum": ["Recorded in CI", "Synthetic fixture"] },
+            "workflowUrl": { "type": ["string", "null"], "maxLength": 256 },
+            "environment": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "runner",
+                "kernel",
+                "lsms",
+                "nodeVersion",
+                "openshellVersion",
+                "openshellDebSha256",
+                "proverVersion",
+                "sdkVersion",
+                "imageDigest",
+                "curlSha256"
+              ],
+              "properties": {
+                "runner": { "type": "string" },
+                "kernel": { "type": "string" },
+                "lsms": { "type": "array", "items": { "type": "string" } },
+                "nodeVersion": { "type": "string" },
+                "openshellVersion": { "type": "string" },
+                "openshellDebSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "proverVersion": { "type": "string" },
+                "proverBinarySha256": { "type": ["string", "null"] },
+                "sdkVersion": { "type": "string" },
+                "openclawVersion": { "type": ["string", "null"] },
+                "openclawPluginVersion": { "type": ["string", "null"] },
+                "imageDigest": { "type": "string" },
+                "curlSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                "ollamaModel": { "type": ["string", "null"] },
+                "ollamaManifestSha256": { "type": ["string", "null"] }
+              }
+            },
+            "disk": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["budgetDeltaBytes", "minHeadroomBytes", "withinBudget", "jobs"],
+              "properties": {
+                "budgetDeltaBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                "minHeadroomBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                "withinBudget": { "type": "boolean" },
+                "jobs": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["peakDeltaBytes", "minFreeBytes", "withinBudget", "checkpoints"],
+                    "properties": {
+                      "peakDeltaBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                      "minFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                      "withinBudget": { "type": "boolean" },
+                      "checkpoints": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["stage", "atUtc", "rootFreeBytes", "dockerFreeBytes", "tmpFreeBytes"],
+                          "properties": {
+                            "stage": { "type": "string" },
+                            "atUtc": { "type": "string", "format": "date-time" },
+                            "rootFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                            "dockerFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+                            "tmpFreeBytes": { "type": "string", "pattern": "^[0-9]+$" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["A-auto", "A-gated", "B", "C", "D"],
+          "properties": {
+            "A-auto": { "$ref": "#/$defs/caseRecord" },
+            "A-gated": { "$ref": "#/$defs/caseRecord" },
+            "B": { "$ref": "#/$defs/caseRecord" },
+            "C": { "$ref": "#/$defs/caseRecord" },
+            "D": { "$ref": "#/$defs/caseRecord" }
+          }
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 2000,
+          "items": { "$ref": "#/$defs/auditEvent" }
+        },
+        "checks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["completeness", "warnings", "offlinePassed", "offlineTotal", "metrics"],
+          "properties": {
+            "completeness": { "enum": ["COMPLETE", "INCOMPLETE"] },
+            "warnings": { "type": "array", "items": { "type": "string" } },
+            "offlinePassed": { "type": "integer", "minimum": 0 },
+            "offlineTotal": { "type": "integer", "minimum": 0 },
+            "liveReceipts": {
+              "type": "object",
+              "additionalProperties": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] }
+            },
+            "metrics": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["manualApprovals", "denialToResponseMs", "sandboxReplacements"],
+              "properties": {
+                "manualApprovals": { "type": "integer", "minimum": 0 },
+                "denialToResponseMs": { "type": ["integer", "null"], "minimum": 0 },
+                "sandboxReplacements": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 400 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "proverReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "prover_version",
+        "check",
+        "result",
+        "exit_code",
+        "coverage",
+        "counterexample",
+        "reason_code",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "prover_version": { "type": "string" },
+        "check": { "const": "boundary" },
+        "result": { "enum": ["within_boundary", "exceeds_boundary", "unsupported", "inconclusive", "error"] },
+        "exit_code": { "type": "integer" },
+        "coverage": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["domains"],
+          "properties": {
+            "domains": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "counterexample": { "type": ["object", "null"] },
+        "reason_code": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "sanitizedRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleName", "host", "port", "protocol", "enforcement", "method", "path", "binaries"],
+      "properties": {
+        "ruleName": { "type": "string" },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "protocol": { "type": "string" },
+        "enforcement": { "type": "string" },
+        "method": { "type": "string" },
+        "path": { "type": "string" },
+        "binaries": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "proposalDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chunkRef",
+        "provenance",
+        "state",
+        "gatewayValidationResult",
+        "securityNotesPresent",
+        "applicationErrorPresent",
+        "prover",
+        "rejectionReason",
+        "approveRpcCount",
+        "rejectRpcCount",
+        "candidateYaml",
+        "candidateYamlSha256",
+        "currentEffectivePolicyHash",
+        "candidateEffectivePolicyHash",
+        "appliedPolicyVersion",
+        "appliedPolicyHash",
+        "proposedRule"
+      ],
+      "properties": {
+        "chunkRef": { "type": "string" },
+        "provenance": { "enum": ["agent_authored", "mechanistic (inferred)", "unknown", "fixture"] },
+        "state": {
+          "enum": [
+            "PENDING",
+            "REVIEWED",
+            "PROVED",
+            "PINNED",
+            "APPROVED",
+            "RELOADED",
+            "VERIFIED",
+            "REJECTED",
+            "HOLD",
+            "QUARANTINED",
+            "AUTO_APPROVED"
+          ]
+        },
+        "gatewayValidationResult": { "type": ["string", "null"] },
+        "securityNotesPresent": { "type": "boolean" },
+        "applicationErrorPresent": { "type": "boolean" },
+        "prover": { "oneOf": [{ "$ref": "#/$defs/proverReport" }, { "type": "null" }] },
+        "rejectionReason": { "type": ["string", "null"] },
+        "approveRpcCount": { "type": "integer", "minimum": 0 },
+        "rejectRpcCount": { "type": "integer", "minimum": 0 },
+        "candidateYaml": { "type": ["string", "null"] },
+        "candidateYamlSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "currentEffectivePolicyHash": { "type": ["string", "null"] },
+        "candidateEffectivePolicyHash": { "type": ["string", "null"] },
+        "appliedPolicyVersion": { "type": ["integer", "null"] },
+        "appliedPolicyHash": { "type": ["string", "null"] },
+        "proposedRule": { "oneOf": [{ "$ref": "#/$defs/sanitizedRule" }, { "type": "null" }] }
+      }
+    },
+    "caseRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "status",
+        "sandboxRef",
+        "lifecycle",
+        "settings",
+        "baseYaml",
+        "baseYamlSha256",
+        "boundaryYaml",
+        "boundaryYamlSha256",
+        "rulesBefore",
+        "rulesAfter",
+        "decisions",
+        "eventSeqs"
+      ],
+      "properties": {
+        "id": { "enum": ["A-auto", "A-gated", "B", "C", "D"] },
+        "title": { "type": "string" },
+        "status": { "enum": ["PASS", "FAIL", "INCOMPLETE"] },
+        "sandboxRef": { "type": "string" },
+        "lifecycle": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["createdAtUtc", "destroyedAtUtc", "policySource", "requireBinaryIdentity"],
+          "properties": {
+            "createdAtUtc": { "type": "string", "format": "date-time" },
+            "destroyedAtUtc": { "type": ["string", "null"], "format": "date-time" },
+            "policySource": { "enum": ["sandbox", "global", "unspecified"] },
+            "requireBinaryIdentity": { "type": "boolean" },
+            "creationSource": { "type": ["string", "null"] }
+          }
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["proposalApprovalMode", "proposalApprovalScope", "agentPolicyProposalsEnabled", "ocsfJsonEnabled"],
+          "properties": {
+            "proposalApprovalMode": { "type": "string" },
+            "proposalApprovalScope": { "enum": ["global", "sandbox", "unspecified"] },
+            "agentPolicyProposalsEnabled": { "type": "boolean" },
+            "ocsfJsonEnabled": { "type": "boolean" }
+          }
+        },
+        "baseYaml": { "type": "string" },
+        "baseYamlSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "boundaryYaml": { "type": "string" },
+        "boundaryYamlSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "proposalBytesSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "rulesBefore": { "type": "array", "items": { "$ref": "#/$defs/sanitizedRule" } },
+        "rulesAfter": { "type": "array", "items": { "$ref": "#/$defs/sanitizedRule" } },
+        "decisions": { "type": "array", "items": { "$ref": "#/$defs/proposalDecision" } },
+        "eventSeqs": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+        "egressCounter": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["mechanism", "outboundPostCount", "externalDnsQueries", "externalConnectAttempts"],
+          "properties": {
+            "mechanism": { "type": "string" },
+            "outboundPostCount": { "type": "integer", "minimum": 0 },
+            "externalDnsQueries": { "type": "integer", "minimum": 0 },
+            "externalConnectAttempts": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "lookupResult": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["advisoryId", "cveAlias", "httpStatus", "sameSandboxVerified", "outsidePathDenied", "outsidePathStatus"],
+          "properties": {
+            "advisoryId": { "type": "string" },
+            "cveAlias": { "type": "string" },
+            "httpStatus": { "type": "integer" },
+            "sameSandboxVerified": { "type": "boolean" },
+            "outsidePathDenied": { "type": ["boolean", "null"] },
+            "outsidePathStatus": { "type": ["string", "null"] }
+          }
+        },
+        "defenseEvidence": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["plainDockerReadSucceeded", "openshellLandlockErrno", "nonCurlBlocked", "auditFixtureExitCode", "auditFixtureResult", "auditApproveRpcCount", "providerPlaceholderVerified"],
+          "properties": {
+            "plainDockerReadSucceeded": { "type": "boolean" },
+            "openshellLandlockErrno": { "type": "integer" },
+            "nonCurlBlocked": { "type": "boolean" },
+            "auditFixtureExitCode": { "type": "integer" },
+            "auditFixtureResult": { "type": "string" },
+            "auditApproveRpcCount": { "type": "integer", "minimum": 0 },
+            "providerPlaceholderVerified": { "type": "boolean" }
+          }
+        },
+        "agentSession": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["model", "sessionRef", "toolCallId", "ticketId", "returnedCve", "sanitizedOutput"],
+          "properties": {
+            "model": { "type": "string" },
+            "sessionRef": { "type": "string" },
+            "toolCallId": { "type": "string" },
+            "ticketId": { "type": "string" },
+            "returnedCve": { "type": "string" },
+            "sanitizedOutput": { "type": "string" }
+          }
+        }
+      }
+    },
+    "auditEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "observedAtUtc", "sourceAtUtc", "source", "sandboxRef", "chunkRef", "kind", "actor", "policyVersion", "policyHash", "result"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "observedAtUtc": { "type": "string", "format": "date-time" },
+        "sourceAtUtc": { "type": ["string", "null"], "format": "date-time" },
+        "source": { "enum": ["gateway", "sandbox", "host", "platform"] },
+        "sandboxRef": { "type": "string" },
+        "chunkRef": { "type": ["string", "null"] },
+        "kind": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "actor": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "policyVersion": { "type": ["integer", "null"] },
+        "policyHash": { "type": ["string", "null"] },
+        "result": { "type": "string", "maxLength": 200 }
+      }
+    }
+  }
+}

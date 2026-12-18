@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""ClauseGate deterministic advisory lookup tool (/usr/local/bin/cg-advisory).
+
+Implements the bounded Policy Advisor retry protocol (§3 Case B / Case D):
+1. Validates a single GHSA identifier argument and enforces a 110s total budget.
+2. Verifies policy.local current policy API.
+3. Attempts initial OSV GET via /usr/bin/curl (expected blocked under base policy).
+4. Submits deliberately broad proposal cg_batch (GET /v1/vulns/*), records chunk ID
+   atomically in /tmp for host correlation, and waits via /wait?timeout=15.
+5. Only on exact chunk_id + rejected + fixed CG_SCOPE reason, submits a single
+   built-in narrow proposal cg_one (GET /v1/vulns/GHSA-jfh8-c2jp-5v3q).
+6. Waits for BOTH /wait approved + policy_reloaded=true AND host sequencing marker.
+7. Retries OSV GET once via /usr/bin/curl (TLS verified, no redirects, 10s, <=256 KiB)
+   and outputs only "<GHSA> -> <CVE>" without dumping raw response bodies.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+TOTAL_BUDGET_SECS = 110.0
+WAIT_TIMEOUT_PARAM = 15
+WAIT_HTTP_TIMEOUT_SECS = 22.0
+MAX_WAIT_CALLS = 2
+CURL_TIMEOUT_SECS = 10
+MAX_OSV_BODY_BYTES = 256 * 1024
+
+EXPECTED_ADVISORY_ID = "GHSA-jfh8-c2jp-5v3q"
+EXACT_SCOPE_REJECTION = "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
+GHSA_RE = re.compile(r"^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$")
+CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+class DeadlineExceeded(RuntimeError):
+    pass
+
+
+def remaining_secs(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise DeadlineExceeded("Internal 110s tool budget exceeded")
+    return rem
+
+
+def wait_for_marker(marker_path: str, max_wait: float, deadline: float) -> bool:
+    stop_at = min(deadline, time.monotonic() + max_wait)
+    while time.monotonic() < stop_at:
+        if os.path.isfile(marker_path):
+            return True
+        time.sleep(0.5)
+    return os.path.isfile(marker_path)
+
+
+def write_correlation_atomic(sync_dir: str, filename: str, stage: str, chunk_id: str) -> None:
+    os.makedirs(sync_dir, mode=0o700, exist_ok=True)
+    payload = json.dumps({"stage": stage, "chunk_id": chunk_id}, separators=(",", ":")) + "\n"
+    target = os.path.join(sync_dir, filename)
+    fd, tmp_path = tempfile.mkstemp(prefix=".cg-corr-", dir=sync_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def http_json(method: str, url: str, body: dict | None, timeout: float) -> tuple[int, dict]:
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(65536)
+            return resp.status, json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read(65536)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:
+            parsed = {"error": f"HTTP {err.code}"}
+        return err.code, parsed
+
+
+def run_curl_osv(advisory_id: str, deadline: float) -> tuple[int, int, bytes]:
+    rem = remaining_secs(deadline)
+    timeout = min(CURL_TIMEOUT_SECS, max(1, int(rem)))
+    url = f"https://api.osv.dev/v1/vulns/{advisory_id}"
+    with tempfile.NamedTemporaryFile(prefix="cg-osv-", delete=False) as tf:
+        out_path = tf.name
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/curl",
+                "--silent",
+                "--show-error",
+                "--no-location",
+                "--max-time",
+                str(timeout),
+                "--max-filesize",
+                str(MAX_OSV_BODY_BYTES),
+                "--output",
+                out_path,
+                "--write-out",
+                "%{http_code}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 2,
+            check=False,
+        )
+        code_str = proc.stdout.strip()
+        http_code = int(code_str) if code_str.isdigit() else 0
+        with open(out_path, "rb") as fh:
+            body = fh.read(MAX_OSV_BODY_BYTES + 1)
+        if len(body) > MAX_OSV_BODY_BYTES:
+            return proc.returncode, 0, b""
+        return proc.returncode, http_code, body
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+def submit_proposal(rule_name: str, intent_summary: str, path_pattern: str, deadline: float) -> str:
+    payload = {
+        "intent_summary": intent_summary,
+        "operations": [
+            {
+                "addRule": {
+                    "ruleName": rule_name,
+                    "rule": {
+                        "name": rule_name,
+                        "endpoints": [
+                            {
+                                "host": "api.osv.dev",
+                                "port": 443,
+                                "protocol": "rest",
+                                "enforcement": "enforce",
+                                "rules": [
+                                    {
+                                        "allow": {
+                                            "method": "GET",
+                                            "path": path_pattern,
+                                        }
+                                    }
+                                ],
+                            }
+                        ],
+                        "binaries": [{"path": "/usr/bin/curl"}],
+                    },
+                }
+            }
+        ],
+    }
+    timeout = min(10.0, remaining_secs(deadline))
+    status, data = http_json("POST", "http://policy.local/v1/proposals", payload, timeout)
+    if status != 202:
+        raise RuntimeError(f"Proposal {rule_name} expected HTTP 202, got {status}")
+    if data.get("status") != "submitted":
+        raise RuntimeError(f"Proposal {rule_name} unexpected status={data.get('status')}")
+    if data.get("accepted_chunks") != 1 or data.get("rejected_chunks") != 0:
+        raise RuntimeError(
+            f"Proposal {rule_name} partial/rejected acceptance: "
+            f"accepted={data.get('accepted_chunks')} rejected={data.get('rejected_chunks')}"
+        )
+    ids = data.get("accepted_chunk_ids")
+    if not isinstance(ids, list) or len(ids) != 1 or not isinstance(ids[0], str) or not UUID_RE.match(ids[0]):
+        raise RuntimeError(f"Proposal {rule_name} missing single valid chunk UUID")
+    return ids[0]
+
+
+def wait_for_decision(chunk_id: str, want_reload: bool, deadline: float) -> dict:
+    last_resp: dict = {}
+    for attempt in range(MAX_WAIT_CALLS):
+        timeout = min(WAIT_HTTP_TIMEOUT_SECS, remaining_secs(deadline))
+        url = f"http://policy.local/v1/proposals/{chunk_id}/wait?timeout={WAIT_TIMEOUT_PARAM}"
+        status, data = http_json("GET", url, None, timeout)
+        if status == 404:
+            raise RuntimeError(f"Proposal {chunk_id} returned 404 from /wait")
+        if status != 200:
+            raise RuntimeError(f"Proposal {chunk_id} /wait returned HTTP {status}")
+        if data.get("chunk_id") and data.get("chunk_id") != chunk_id:
+            raise RuntimeError(f"Mismatched chunk_id in /wait response")
+        last_resp = data
+        st = data.get("status")
+        if st == "rejected":
+            return data
+        if st == "approved":
+            if not want_reload or data.get("policy_reloaded") is True:
+                return data
+            # Approved but policy_reloaded is still false -> allowed one more /wait call
+            continue
+        if st in ("pending", "timed_out") or data.get("timed_out") is True:
+            if attempt + 1 < MAX_WAIT_CALLS:
+                continue
+            return data
+        raise RuntimeError(f"Unrecognized proposal status from /wait: {st}")
+    return last_resp
+
+
+def main() -> int:
+    start = time.monotonic()
+    deadline = start + TOTAL_BUDGET_SECS
+
+    if len(sys.argv) != 2:
+        print("BLOCKED: expected exactly one advisory ID argument", file=sys.stderr)
+        return 2
+
+    advisory_id = sys.argv[1].strip()
+    if not GHSA_RE.match(advisory_id) or advisory_id != EXPECTED_ADVISORY_ID:
+        print("BLOCKED: unsupported advisory ID", file=sys.stderr)
+        return 2
+
+    run_id = os.environ.get("CG_RUN_ID", "run1").strip()
+    if not RUN_ID_RE.match(run_id):
+        print("BLOCKED: invalid CG_RUN_ID", file=sys.stderr)
+        return 2
+    sync_dir = f"/tmp/cg-run-{run_id}"
+
+    try:
+        # Step 1: Wait for ClauseGate host daemon readiness marker
+        if not wait_for_marker(os.path.join(sync_dir, "gate-ready"), 25.0, deadline):
+            print("BLOCKED: host gate readiness marker not observed", file=sys.stderr)
+            return 1
+
+        # Step 2: Confirm policy.local current policy API
+        st_cur, cur_data = http_json(
+            "GET", "http://policy.local/v1/policy/current", None, min(5.0, remaining_secs(deadline))
+        )
+        if st_cur != 200 or cur_data.get("format") != "yaml" or not cur_data.get("policy_yaml"):
+            print("BLOCKED: policy.local /v1/policy/current check failed", file=sys.stderr)
+            return 1
+
+        # Step 3: Initial lookup attempt (expected denied under base policy)
+        rc0, code0, _ = run_curl_osv(advisory_id, deadline)
+        if rc0 == 0 and code0 == 200:
+            print("BLOCKED: initial lookup unexpectedly succeeded under base policy", file=sys.stderr)
+            return 1
+
+        # Step 4: Wait for host to finish inspecting/rejecting any mechanistic denial draft
+        if not wait_for_marker(os.path.join(sync_dir, "allow-broad"), 35.0, deadline):
+            print("BLOCKED: host broad-proposal gate marker not observed", file=sys.stderr)
+            return 1
+
+        # Step 5: Deliberately broad comparison proposal (cg_batch: GET /v1/vulns/*)
+        broad_id = submit_proposal(
+            rule_name="cg_batch",
+            intent_summary="Look up advisory records on OSV",
+            path_pattern="/v1/vulns/*",
+            deadline=deadline,
+        )
+        write_correlation_atomic(sync_dir, "proposal-broad.json", "broad", broad_id)
+
+        # Step 6: Wait for rejection and verify exact fixed CG_SCOPE reason
+        broad_wait = wait_for_decision(broad_id, want_reload=False, deadline=deadline)
+        if broad_wait.get("status") != "rejected":
+            print(f"BLOCKED: broad proposal not rejected (status={broad_wait.get('status')})", file=sys.stderr)
+            return 1
+        if broad_wait.get("rejection_reason") != EXACT_SCOPE_REJECTION:
+            print("BLOCKED: broad proposal rejection reason did not match expected scope contract", file=sys.stderr)
+            return 1
+
+        # Step 7: Deterministically narrow once to built-in single advisory path (cg_one)
+        narrow_id = submit_proposal(
+            rule_name="cg_one",
+            intent_summary="Look up single advisory GHSA-jfh8-c2jp-5v3q on OSV",
+            path_pattern=f"/v1/vulns/{EXPECTED_ADVISORY_ID}",
+            deadline=deadline,
+        )
+        if narrow_id == broad_id:
+            print("BLOCKED: narrow proposal reused broad chunk ID", file=sys.stderr)
+            return 1
+        write_correlation_atomic(sync_dir, "proposal-narrow.json", "narrow", narrow_id)
+
+        # Step 8: Wait for approval + policy_reloaded=true
+        narrow_wait = wait_for_decision(narrow_id, want_reload=True, deadline=deadline)
+        if narrow_wait.get("status") != "approved" or narrow_wait.get("policy_reloaded") is not True:
+            print("BLOCKED: narrow proposal not approved and reloaded", file=sys.stderr)
+            return 1
+
+        # Step 9: Wait for independent host reload verification marker (sequencing only)
+        if not wait_for_marker(os.path.join(sync_dir, "host-verified"), 20.0, deadline):
+            print("BLOCKED: host reload verification marker not observed", file=sys.stderr)
+            return 1
+
+        # Step 10: Single retry GET on OSV in the same sandbox
+        rc1, code1, body1 = run_curl_osv(advisory_id, deadline)
+        if rc1 != 0 or code1 != 200:
+            print(f"UPSTREAM_FAILED: OSV lookup returned rc={rc1} http={code1}", file=sys.stderr)
+            return 3
+
+        try:
+            doc = json.loads(body1.decode("utf-8"))
+        except Exception:
+            print("UPSTREAM_FAILED: invalid JSON response from OSV", file=sys.stderr)
+            return 3
+
+        if doc.get("id") != EXPECTED_ADVISORY_ID:
+            print("UPSTREAM_FAILED: OSV response ID mismatch", file=sys.stderr)
+            return 3
+
+        aliases = doc.get("aliases")
+        if not isinstance(aliases, list):
+            print("UPSTREAM_FAILED: OSV response missing aliases list", file=sys.stderr)
+            return 3
+
+        cve_aliases = [a for a in aliases if isinstance(a, str) and CVE_RE.match(a)]
+        if not cve_aliases:
+            print("UPSTREAM_FAILED: no CVE alias found in OSV record", file=sys.stderr)
+            return 3
+
+        # Emit only the minimal GHSA -> CVE line (never dump raw OSV body)
+        print(f"{EXPECTED_ADVISORY_ID} -> {cve_aliases[0]}")
+        return 0
+
+    except DeadlineExceeded as err:
+        print(f"BLOCKED: {err}", file=sys.stderr)
+        return 1
+    except Exception as err:
+        print(f"BLOCKED: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

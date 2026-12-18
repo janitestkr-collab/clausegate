@@ -1,0 +1,207 @@
+name: ClauseGate proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    name: control (T01-T50 + Cases A/B/C)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 24.22.3
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Start disk monitor and install dependencies
+        run: |
+          set -euo pipefail
+          source proof/common.sh
+          mkdir -p proof/out/control
+          cg_start_disk_monitor proof/out/control/disk.log /tmp/cg-disk-control.pid
+          cg_disk_checkpoint proof/out/control/disk-checkpoints.jsonl "start"
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          npm test
+          npm run verify-fixture
+
+      - name: Install OpenShell v0.1.12 and start mTLS gateway
+        run: |
+          set -euo pipefail
+          source proof/common.sh
+          cg_install_openshell proof/out/control/env-meta.json
+          cg_disk_checkpoint proof/out/control/disk-checkpoints.jsonl "post_openshell_install"
+          cg_start_gateway
+          cg_build_sandbox_image "$(pwd)" proof/out/control/image-meta.json
+          cg_disk_checkpoint proof/out/control/disk-checkpoints.jsonl "post_image_build"
+
+      - name: Run Case A (auto vs ClauseGate dual-prover)
+        run: |
+          set -euo pipefail
+          bash proof/case-a.sh proof/out/control
+
+      - name: Run Case B (denial, mechanistic draft, broad/narrow loop, live OSV 200, outside DENIED)
+        run: |
+          set -euo pipefail
+          bash proof/case-b.sh proof/out/control
+
+      - name: Run Case C (Landlock EACCES, binary identity, audit exit 3, cg-demo placeholder)
+        run: |
+          set -euo pipefail
+          bash proof/case-c.sh proof/out/control
+
+      - name: Stop disk monitor and verify control disk budget
+        if: always()
+        run: |
+          set -euo pipefail
+          source proof/common.sh
+          cg_disk_checkpoint proof/out/control/disk-checkpoints.jsonl "end"
+          cg_stop_disk_monitor_and_summarize \
+            proof/out/control/disk.log \
+            /tmp/cg-disk-control.pid \
+            proof/out/control/disk-checkpoints.jsonl \
+            proof/out/control/disk-summary.json
+          rm -f proof/out/control/disk.log proof/out/control/disk.log.start
+
+      - name: Upload control artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clausegate-control
+          path: proof/out/control
+          retention-days: 7
+          if-no-files-found: error
+
+  agent:
+    name: agent (Case D OpenClaw + local Ollama)
+    needs: control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 24.22.3
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Start 2s disk monitor, build host, install OpenShell & sandbox image
+        run: |
+          set -euo pipefail
+          source proof/common.sh
+          mkdir -p proof/out/agent
+          cg_start_disk_monitor proof/out/agent/disk.log /tmp/cg-disk-agent.pid
+          cg_disk_checkpoint proof/out/agent/disk-checkpoints.jsonl "start"
+          npm ci --no-audit --no-fund
+          npm run build
+          cg_install_openshell proof/out/agent/env-meta.json
+          cg_start_gateway
+          cg_build_sandbox_image "$(pwd)" proof/out/agent/image-meta.json
+          cg_disk_checkpoint proof/out/agent/disk-checkpoints.jsonl "post_openshell_and_image"
+
+      - name: Run Case D (OpenClaw 2026.12.15 + Ollama qwen3:4b-instruct-2507-q4_K_M ticket R17)
+        run: |
+          set -euo pipefail
+          bash proof/case-d.sh proof/out/agent
+
+      - name: Stop 2s disk monitor and verify agent disk budget (<=12 GB delta, >=1 GB free)
+        if: always()
+        run: |
+          set -euo pipefail
+          source proof/common.sh
+          cg_disk_checkpoint proof/out/agent/disk-checkpoints.jsonl "end"
+          cg_stop_disk_monitor_and_summarize \
+            proof/out/agent/disk.log \
+            /tmp/cg-disk-agent.pid \
+            proof/out/agent/disk-checkpoints.jsonl \
+            proof/out/agent/disk-summary.json
+          rm -f proof/out/agent/disk.log proof/out/agent/disk.log.start
+
+      - name: Upload agent artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clausegate-agent
+          path: proof/out/agent
+          retention-days: 7
+          if-no-files-found: error
+
+  merge-verify:
+    name: merge-verify (Seal & verify clausegate.v1.json + optional inspector T51-T60)
+    needs: [control, agent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 24.22.3
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Download control artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: clausegate-control
+          path: proof/out/control
+
+      - name: Download agent artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: clausegate-agent
+          path: proof/out/agent
+
+      - name: Build, seal, and independently verify clausegate.v1.json
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+          node proof/merge-verify.mjs \
+            --control-dir proof/out/control \
+            --agent-dir proof/out/agent \
+            --out proof/out/clausegate.v1.json \
+            --repo-root "$(pwd)"
+          node dist/host/cli.js verify-bundle proof/out/clausegate.v1.json
+          SHA="$(jq -r '.sha256' proof/out/clausegate.v1.json)"
+          {
+            echo "## ClauseGate Proof Bundle"
+            echo ""
+            echo "- Run ID: \`${GITHUB_RUN_ID}\` (attempt \`${GITHUB_RUN_ATTEMPT}\`)"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- JCS SHA-256: \`${SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Optional inspector verification (T51-T60 when inspector/ exists)
+        run: |
+          set -euo pipefail
+          if [[ -d inspector && -f inspector/package.json ]]; then
+            echo "inspector/ detected; running inspector verification suite (T51-T60)"
+            (cd inspector && npm ci --no-audit --no-fund && npm test)
+          else
+            echo "inspector/ not present in Stage-3 Core; skipping optional T51-T60"
+          fi
+
+      - name: Upload sealed evidence bundle and sanitized transcripts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clausegate-evidence-bundle
+          path: |
+            proof/out/clausegate.v1.json
+            proof/out/control/transcripts
+            proof/out/agent/transcripts
+          retention-days: 14
+          if-no-files-found: error
