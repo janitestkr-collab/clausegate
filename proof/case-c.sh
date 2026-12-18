@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+exec 3>&2
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-${REPO_ROOT}/proof/out/control}"
@@ -18,8 +19,8 @@ chmod 644 "${POLICY_DIR}/"*.yaml
 cleanup_c() {
   local rc=$?
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
-    echo "--- Case C failure transcript (sanitized tail) ---" >&2
-    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/stderr 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&2
+    echo "--- Case C failure transcript (sanitized tail) ---" >&3
+    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   openshell sandbox delete cg-case-c-lock --yes 2>/dev/null || true
