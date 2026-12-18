@@ -93,10 +93,17 @@ except OSError as e:
   [[ "${LANDLOCK_ERRNO}" == "ERRNO=13" && "${OPENSHELL_UID}" == "${PLAIN_UID}" ]]
   echo "UID_PARITY=OK uid=${OPENSHELL_UID}"
 
-  echo "=== Case C.2: Non-curl Python process blocked by binary identity on approved OSV URL ==="
+  echo "=== Case C.2: Non-curl Python process blocked by binary identity on approved OSV URL (with same-sandbox curl HTTP 200 control) ==="
+  CURL_CTRL_HTTP="$(openshell sandbox exec cg-case-c-lock -- /usr/bin/curl -sS --no-location --max-time 10 -o /dev/null -w '%{http_code}' https://api.osv.dev/v1/vulns/GHSA-jfh8-c2jp-5v3q || true)"
+  echo "CURL_CONTROL_HTTP=${CURL_CTRL_HTTP}"
+  [[ "${CURL_CTRL_HTTP}" == "200" ]]
+
   set +e
   NON_CURL_RES="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
 import urllib.request, urllib.error, socket, http.client, sys
+# Verify CA certs and /etc/resolv.conf are readable so Errno 13 is not an /etc Landlock artifact
+open("/etc/ssl/certs/ca-certificates.crt", "rb").close()
+open("/etc/resolv.conf", "rb").close()
 try:
     with urllib.request.urlopen("https://api.osv.dev/v1/vulns/GHSA-jfh8-c2jp-5v3q", timeout=8) as r:
         print(f"UNEXPECTED_HTTP_{r.status}")
@@ -120,11 +127,12 @@ except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         raise SystemExit(1)
     deny_tokens = (
         "403", "Tunnel connection failed", "Forbidden", "Connection refused",
-        "Remote end closed", "Connection reset", "Errno 104", "Errno 111",
-        "Errno 113", "Errno 101", "UNEXPECTED_EOF", "EOF occurred",
-        "BadStatusLine", "RemoteDisconnected", "Network is unreachable",
-        "Cannot assign requested address", "Operation not permitted",
-        "Temporary failure in name resolution", "Name or service not known",
+        "Remote end closed", "Connection reset", "Errno 13", "Permission denied",
+        "Errno 104", "Errno 111", "Errno 113", "Errno 101", "UNEXPECTED_EOF",
+        "EOF occurred", "BadStatusLine", "RemoteDisconnected",
+        "Network is unreachable", "Cannot assign requested address",
+        "Operation not permitted", "Temporary failure in name resolution",
+        "Name or service not known",
     )
     if any(tok in reason for tok in deny_tokens):
         print("NON_CURL_BLOCKED_PROXY")
