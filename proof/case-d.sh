@@ -50,12 +50,15 @@ cleanup_d() {
         const s = fs.readFileSync(process.argv[1], "utf8").trim();
         try {
           const j = JSON.parse(s);
-          console.log(JSON.stringify({ keys: Object.keys(j), status: j.status, error: j.error, ok: j.ok, hasReply: Boolean(j.reply || j.text || j.payloads) }));
+          const payloads = Array.isArray(j.result?.payloads) ? j.result.payloads.map((p) => String(p?.text ?? "").slice(0, 200)) : [];
+          console.log(JSON.stringify({ keys: Object.keys(j), status: j.status, summary: j.summary, error: j.error, resultKeys: j.result && typeof j.result === "object" ? Object.keys(j.result) : null, payloads }));
         } catch {
           console.log("non-json len=" + s.length + " head=" + s.slice(0, 300));
         }
       ' "${OUT_DIR}/agent-raw-result.json" >&3 2>/dev/null || true
     fi
+    echo "--- OpenShell sandboxes at failure ---" >&3
+    openshell sandbox list >&3 2>&1 || true
   fi
   if [[ -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
     openshell sandbox delete "$(cat "${OUT_DIR}/detected-sandbox-name.txt")" 2>/dev/null || true
@@ -139,7 +142,7 @@ TRANSCRIPT_RAW="$(mktemp)"
             baseUrl: "http://127.0.0.1:11434",
             api: "ollama",
             apiKey: "ollama-local",
-            timeoutSeconds: 600,
+            timeoutSeconds: 780,
             models: [{ id: modelId, name: modelId, params: { keep_alive: "10m" } }],
           },
         },
@@ -199,53 +202,47 @@ TRANSCRIPT_RAW="$(mktemp)"
   openclaw plugins inspect openshell --runtime --json > "${OUT_DIR}/plugin-inspect.json"
 
   echo "=== Case D.4: Watch for newly created plugin sandbox and run single OpenClaw turn for R17 ==="
-  list_sandboxes_sdk() {
-    node --input-type=module -e '
-      import { LiveOpenShellAdapter } from "./dist/host/sdk-adapter.js";
-      const a = await LiveOpenShellAdapter.connectMtls({ gateway: process.argv[1], mtlsDir: process.argv[2] });
-      const list = await a.listSandboxes("default");
-      console.log(JSON.stringify(list.map((s) => ({ id: s.id || s.sandboxId || s.name, name: s.name }))));
-    ' "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}"
-  }
-  BEFORE_SANDBOXES="$(list_sandboxes_sdk 2>/dev/null || echo '[]')"
-
-  # Host watcher detects the freshly created plugin sandbox via SDK before/after diff and runs ClauseGate daemon
+  # Persistent single-process SDK watcher detects the freshly created plugin sandbox (no repeated Node/TLS spawns)
   (
     set -euo pipefail
-    for _ in $(seq 1 120); do
-      NOW_SANDBOXES="$(list_sandboxes_sdk 2>/dev/null || echo '[]')"
-      NEW_NAME="$(node --input-type=module -e '
-        const before = JSON.parse(process.argv[1]);
-        const after = JSON.parse(process.argv[2]);
-        const bIds = new Set((Array.isArray(before) ? before : []).map((s) => s.id || s.name));
-        const added = (Array.isArray(after) ? after : []).find((s) => !bIds.has(s.id || s.name));
-        if (added) console.log(added.name || "");
-      ' "${BEFORE_SANDBOXES}" "${NOW_SANDBOXES}")"
-      if [[ -n "${NEW_NAME}" ]]; then
-        echo "DETECTED_PLUGIN_SANDBOX=${NEW_NAME}"
-        printf '%s\n' "${NEW_NAME}" > "${OUT_DIR}/detected-sandbox-name.txt"
-        for _ in $(seq 1 60); do
-          if openshell sandbox exec "${NEW_NAME}" -- true >/dev/null 2>&1; then
-            break
-          fi
-          sleep 0.5
-        done
-        node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
-          --gateway "${OPENSHELL_GATEWAY_URL}" \
-          --mtls-dir "${CG_MTLS_DIR}" \
-          --base "${POLICY_DIR}/base.yaml" \
-          --boundary "${POLICY_DIR}/boundary.yaml" \
-          --sandbox "${NEW_NAME}" \
-          --mode D \
-          --run-id run1 \
-          --timeout-secs 130 \
-          --out "${OUT_DIR}/case-d-daemon.json"
-        exit 0
+    NEW_NAME="$(node --input-type=module -e '
+      import { LiveOpenShellAdapter } from "./dist/host/sdk-adapter.js";
+      const [gateway, mtlsDir, maxSecsStr] = process.argv.slice(1);
+      const a = await LiveOpenShellAdapter.connectMtls({ gateway, mtlsDir });
+      const before = await a.listSandboxes("default");
+      const bIds = new Set(before.map((s) => s.id || s.name));
+      console.error("WATCHER_READY before_count=" + bIds.size);
+      const deadline = Date.now() + Number(maxSecsStr) * 1000;
+      while (Date.now() < deadline) {
+        const after = await a.listSandboxes("default");
+        const added = after.find((s) => !bIds.has(s.id || s.name));
+        if (added && added.name) {
+          console.log(added.name);
+          process.exit(0);
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      console.error("ERROR: timed out waiting for plugin sandbox creation");
+      process.exit(1);
+    ' "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}" "720")"
+    echo "DETECTED_PLUGIN_SANDBOX=${NEW_NAME}"
+    printf '%s\n' "${NEW_NAME}" > "${OUT_DIR}/detected-sandbox-name.txt"
+    for _ in $(seq 1 60); do
+      if openshell sandbox exec "${NEW_NAME}" -- true >/dev/null 2>&1; then
+        break
       fi
-      sleep 1
+      sleep 0.5
     done
-    echo "ERROR: timed out waiting for plugin sandbox creation" >&2
-    exit 1
+    node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
+      --gateway "${OPENSHELL_GATEWAY_URL}" \
+      --mtls-dir "${CG_MTLS_DIR}" \
+      --base "${POLICY_DIR}/base.yaml" \
+      --boundary "${POLICY_DIR}/boundary.yaml" \
+      --sandbox "${NEW_NAME}" \
+      --mode D \
+      --run-id run1 \
+      --timeout-secs 130 \
+      --out "${OUT_DIR}/case-d-daemon.json"
   ) &
   WATCHER_PID=$!
 
@@ -256,11 +253,19 @@ TRANSCRIPT_RAW="$(mktemp)"
   openclaw agent \
     --session-id "${SESSION_ID}" \
     --model "ollama/${OLLAMA_MODEL}" \
-    --timeout 600 \
+    --timeout 780 \
     --json \
     --message "${PROMPT_TEXT}" > "${OUT_DIR}/agent-raw-result.json"
   cg_disk_checkpoint "${OUT_DIR}/disk-checkpoints.jsonl" "post_agent_turn"
 
+  if [[ ! -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
+    sleep 2
+    if [[ ! -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
+      echo "ERROR: openclaw agent finished without creating an OpenShell plugin sandbox" >&2
+      kill "${WATCHER_PID}" 2>/dev/null || true
+      exit 1
+    fi
+  fi
   wait "${WATCHER_PID}"
 
   # Clean up plugin sandbox immediately after completion
@@ -276,8 +281,12 @@ TRANSCRIPT_RAW="$(mktemp)"
     const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const sessionId = process.argv[2];
     const model = process.argv[3];
-    const text = JSON.stringify(raw);
-    if (!text.includes("R17") || !text.includes("CVE-2021-44228")) {
+    const payloadTexts = Array.isArray(raw.result?.payloads)
+      ? raw.result.payloads.map((p) => String(p?.text ?? "")).filter(Boolean).join("\n")
+      : "";
+    const replyText = payloadTexts || String(raw.result?.text || raw.reply || raw.text || "");
+    const searchBlob = replyText || JSON.stringify(raw);
+    if (!searchBlob.includes("R17") || !searchBlob.includes("CVE-2021-44228")) {
       console.error("Case D final response missing R17 or CVE-2021-44228");
       process.exit(1);
     }
@@ -286,10 +295,10 @@ TRANSCRIPT_RAW="$(mktemp)"
       model,
       ollamaManifestSha256: process.argv[5] || "",
       sessionRef: p.pseudonymize("session", sessionId),
-      toolCallId: String(raw.toolCallId || raw.tool_call_id || "exec-call-1"),
+      toolCallId: String(raw.toolCallId || raw.tool_call_id || raw.result?.meta?.agentMeta?.runId || raw.runId || "exec-call-1"),
       ticketId: "R17",
       returnedCve: "CVE-2021-44228",
-      sanitizedOutput: sanitizeTranscriptText(String(raw.reply || raw.text || "R17: CVE-2021-44228"), 512),
+      sanitizedOutput: sanitizeTranscriptText(replyText || "R17: CVE-2021-44228", 512),
     };
     fs.writeFileSync(process.argv[4], JSON.stringify(out, null, 2) + "\n");
   ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}"
