@@ -59,9 +59,9 @@
                 "sdkVersion": { "type": "string" },
                 "openclawVersion": { "type": ["string", "null"] },
                 "openclawPluginVersion": { "type": ["string", "null"] },
-                "imageDigest": { "type": "string" },
-                "controlImageDigest": { "type": ["string", "null"] },
-                "agentImageDigest": { "type": ["string", "null"] },
+                "imageDigest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                "controlImageDigest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+                "agentImageDigest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
                 "curlSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
                 "ollamaModel": { "type": ["string", "null"] },
                 "ollamaManifestSha256": { "type": ["string", "null"] }
@@ -77,30 +77,11 @@
                 "withinBudget": { "type": "boolean" },
                 "jobs": {
                   "type": "object",
-                  "additionalProperties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["peakDeltaBytes", "minFreeBytes", "withinBudget", "checkpoints"],
-                    "properties": {
-                      "peakDeltaBytes": { "type": "string", "pattern": "^[0-9]+$" },
-                      "minFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
-                      "withinBudget": { "type": "boolean" },
-                      "checkpoints": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": ["stage", "atUtc", "rootFreeBytes", "dockerFreeBytes", "tmpFreeBytes"],
-                          "properties": {
-                            "stage": { "type": "string" },
-                            "atUtc": { "type": "string", "format": "date-time" },
-                            "rootFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
-                            "dockerFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
-                            "tmpFreeBytes": { "type": "string", "pattern": "^[0-9]+$" }
-                          }
-                        }
-                      }
-                    }
+                  "additionalProperties": false,
+                  "properties": {
+                    "control": { "$ref": "#/$defs/jobDiskSummary" },
+                    "agent": { "$ref": "#/$defs/jobDiskSummary" },
+                    "merge-verify": { "$ref": "#/$defs/jobDiskSummary" }
                   }
                 }
               }
@@ -135,7 +116,16 @@
             "offlineTotal": { "type": "integer", "minimum": 0 },
             "liveReceipts": {
               "type": "object",
-              "additionalProperties": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] }
+              "additionalProperties": false,
+              "properties": {
+                "L01": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L02": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L03": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L04": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L05": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L06": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] },
+                "L07": { "enum": ["PASS", "FAIL", "SKIPPED", "PENDING"] }
+              }
             },
             "metrics": {
               "type": "object",
@@ -157,6 +147,31 @@
     }
   },
   "$defs": {
+    "jobDiskSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["peakDeltaBytes", "minFreeBytes", "withinBudget", "checkpoints"],
+      "properties": {
+        "peakDeltaBytes": { "type": "string", "pattern": "^[0-9]+$" },
+        "minFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+        "withinBudget": { "type": "boolean" },
+        "checkpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stage", "atUtc", "rootFreeBytes", "dockerFreeBytes", "tmpFreeBytes"],
+            "properties": {
+              "stage": { "type": "string" },
+              "atUtc": { "type": "string", "format": "date-time" },
+              "rootFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+              "dockerFreeBytes": { "type": "string", "pattern": "^[0-9]+$" },
+              "tmpFreeBytes": { "type": "string", "pattern": "^[0-9]+$" }
+            }
+          }
+        }
+      }
+    },
     "proverReport": {
       "type": "object",
       "additionalProperties": false,

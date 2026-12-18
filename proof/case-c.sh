@@ -35,8 +35,9 @@ cleanup_c() {
 }
 trap cleanup_c EXIT
 
-# P0-1: Require valid image-meta.json with 64-hex curlSha256
+# P0-1: Require valid image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest and 64-hex curlSha256
 CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
+EXPECTED_IMAGE_DIGEST="$(cg_get_image_digest "${OUT_DIR}/image-meta.json")"
 
 TRANSCRIPT_RAW="$(mktemp)"
 
@@ -57,6 +58,7 @@ print(f"{status} UID={uid} GID={gid}")
 
   C_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-c-lock --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/boundary.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_image cg-case-c-lock "${EXPECTED_IMAGE_DIGEST}"
   cg_verify_sandbox_curl cg-case-c-lock "${CURL_SHA256}"
 
   # Attach real watchLogs observer BEFORE probing so require_binary_identity=true & denials are recorded (P1-3)
@@ -69,6 +71,7 @@ print(f"{status} UID={uid} GID={gid}")
     --mode C \
     --run-id casec \
     --expected-curl-sha256 "${CURL_SHA256}" \
+    --expected-image-digest "${EXPECTED_IMAGE_DIGEST}" \
     --wait-for-marker /tmp/cg-run-casec/case-c-done \
     --timeout-secs 60 \
     --out "${OUT_DIR}/case-c-watch.json" &
@@ -196,6 +199,7 @@ except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
   CG_DEMO_TOKEN="cg-ephemeral-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
     openshell provider create --name cg-demo --type cg-demo --credential CG_DEMO_TOKEN
   openshell sandbox create --name cg-case-c-prov --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --provider cg-demo --no-auto-providers --detach
+  cg_verify_sandbox_image cg-case-c-prov "${EXPECTED_IMAGE_DIGEST}"
 
   set +e
   PLACEHOLDER_STATUS="$(openshell sandbox exec cg-case-c-prov -- python3 -c '
@@ -232,11 +236,24 @@ else:
     const destroyedAtUtc = process.argv[6];
     const outPath = process.argv[7];
 
+    if (watch.imageDigestVerified !== true) {
+      console.error("FAIL (P0-1): Case C missing verified runtime imageDigestVerified=true");
+      process.exit(1);
+    }
     if (watch.requireBinaryIdentity !== true) {
       console.error("FAIL: Case C watchLogs did not observe require_binary_identity=true");
       process.exit(1);
     }
+    const caseSandboxRef = typeof watch.sandboxRef === "string" ? watch.sandboxRef.trim() : "";
+    if (!caseSandboxRef) {
+      console.error("FAIL (P1-3): Case C watchLogs missing sandboxRef");
+      process.exit(1);
+    }
     const events = watch.events ?? [];
+    if (events.some((e) => e.sandboxRef !== caseSandboxRef)) {
+      console.error("FAIL (P1-3): Case C watchLogs contains event(s) with mismatched sandboxRef");
+      process.exit(1);
+    }
     const isDenied = (res) =>
       /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || "")) &&
       !/\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || ""));
@@ -244,14 +261,15 @@ else:
       /\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || "")) &&
       !/\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || ""));
 
-    // P1-3: Require supervisor ALLOWED (curl control) followed by supervisor DENIED (non-curl Python)
+    // P1-3: Require supervisor ALLOWED (curl control) followed by supervisor DENIED (non-curl Python) on same sandboxRef
     const curlAllowedEv = events.find(
-      (e) => e.source === "sandbox" && e.kind === "NET:OPEN" && isAllowed(e.result),
+      (e) => e.source === "sandbox" && e.sandboxRef === caseSandboxRef && e.kind === "NET:OPEN" && isAllowed(e.result),
     );
     const nonCurlDenialEv = curlAllowedEv
       ? events.find(
           (e) =>
             e.source === "sandbox" &&
+            e.sandboxRef === caseSandboxRef &&
             (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || (e.kind === "NET:OPEN" && isDenied(e.result))) &&
             e.seq > curlAllowedEv.seq,
         )
@@ -263,8 +281,15 @@ else:
       });
       process.exit(1);
     }
+    const deniedProcMatch = /(?:^|\s)(?:process|binary)=([^\s]+)/.exec(String(nonCurlDenialEv.result || ""));
+    if (deniedProcMatch && deniedProcMatch[1] === "/usr/bin/curl") {
+      console.error("FAIL (P1-3): Case C non-curl denial event unexpectedly attributed to /usr/bin/curl");
+      process.exit(1);
+    }
 
     const result = {
+      sandboxRef: caseSandboxRef,
+      imageDigestVerified: Boolean(watch.imageDigestVerified),
       plainDockerReadSucceeded: true,
       plainDockerUid: plainUid,
       openshellUid: openshellUid,
@@ -274,6 +299,10 @@ else:
       nonCurlDenialObserved: true,
       curlAllowedSeq: curlAllowedEv.seq,
       nonCurlDenialSeq: nonCurlDenialEv.seq,
+      curlAllowedEventResult: String(curlAllowedEv.result || ""),
+      nonCurlDenialEventResult: String(nonCurlDenialEv.result || ""),
+      curlProcessPath: "/usr/bin/curl",
+      nonCurlProcessPath: "/usr/bin/python3",
       curlSha256Verified: Boolean(watch.curlSha256Verified),
       requireBinaryIdentity: Boolean(watch.requireBinaryIdentity),
       auditFixtureExitCode: Number(auditOut.report?.exit_code ?? -1),

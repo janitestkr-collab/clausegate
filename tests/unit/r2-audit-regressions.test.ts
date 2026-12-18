@@ -109,18 +109,19 @@ test('R2 P0-1: watch-daemon requires valid 64-hex --expected-curl-sha256 before 
     agentDisk: { withinBudget: true },
     mergeDisk: { withinBudget: true },
     jobProvenanceMatched: true,
-    caseAAuto: { requireBinaryIdentity: true, curlSha256Verified: true, decisions: [], events: [] },
+    caseAAuto: { requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseAGated: {
       requireBinaryIdentity: true,
       curlSha256Verified: true,
+      imageDigestVerified: true,
       decisions: [],
       events: [{ seq: 1, source: 'sandbox', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' }],
     },
     caseAMeta: {},
-    caseB: { requireBinaryIdentity: true, curlSha256Verified: true, decisions: [], events: [] },
+    caseB: { requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseBMeta: {},
-    caseC: { requireBinaryIdentity: true, curlSha256Verified: true, events: [] },
-    caseDDaemon: { requireBinaryIdentity: true, curlSha256Verified: true, decisions: [], events: [] },
+    caseC: { requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, events: [] },
+    caseDDaemon: { requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseDSession: {},
     completeness: 'COMPLETE',
     warnings: [],
@@ -385,14 +386,23 @@ test('R2 P0-4: host sealBundle and verifyBundleJson enforce unified ordered caus
   }
   assert.throws(() => sealBundle(missingIntent), /HOST:APPROVE_INTENT/);
 
-  // 5. Real staged CI bundle still verifies cleanly under unified P0-4 checks
+  // 5. Real staged CI bundle still verifies cleanly under unified P0-4 checks (read dynamically from bundle-manifest.ts)
+  const manifestPath = path.resolve(process.cwd(), 'inspector/src/bundle-manifest.ts');
+  const manifestSrc = await fs.readFile(manifestPath, 'utf8');
+  const urlMatch = /\burl:\s*["']([^"']+)["']/.exec(manifestSrc);
+  const shaMatch = /\bexpectedSha256:\s*["']([0-9a-f]{64})["']/.exec(manifestSrc);
+  assert.ok(urlMatch && urlMatch[1], 'inspector/src/bundle-manifest.ts must declare staged bundle url');
   const stagedPath = path.resolve(
     process.cwd(),
-    'inspector/public/bundles/clausegate-41900798c38178fd.v1.json',
+    'inspector/public',
+    urlMatch[1].replace(/^\/+/, ''),
   );
   const stagedRaw = await fs.readFile(stagedPath, 'utf8');
   const stagedRes = verifyBundleJson(stagedRaw);
   assert.equal(stagedRes.ok, true, `Staged CI bundle failed: ${stagedRes.errors.join('; ')}`);
+  if (shaMatch && shaMatch[1]) {
+    assert.equal(stagedRes.sha256, shaMatch[1], 'Staged CI bundle SHA-256 must match bundle-manifest.ts');
+  }
 });
 
 test('R2 P1-5: sanitizer enforces allowlist-only structured output (rejects/drops unclassified fields)', async () => {
@@ -486,6 +496,8 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
   const h1 = 'a'.repeat(64);
   const h2 = 'b'.repeat(64);
   const h3 = 'c'.repeat(64);
+  const narrowYaml = 'version: 1\nnetwork_policies:\n  cg_one:\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n';
+  const narrowYamlSha = sha256Hex(Buffer.from(narrowYaml, 'utf8'));
   const base: Record<string, any> = {
     envMeta: {
       runner: 'ubuntu-24.04',
@@ -503,17 +515,21 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
     agentDisk: { withinBudget: true },
     mergeDisk: { withinBudget: true },
     jobProvenanceMatched: true,
-    caseAAuto: { requireBinaryIdentity: true, curlSha256Verified: true, decisions: [], events: [] },
+    caseAAuto: { sandboxRef: 'sb-a1', requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseAGated: {
+      sandboxRef: 'sb-a2',
       requireBinaryIdentity: true,
       curlSha256Verified: true,
+      imageDigestVerified: true,
       decisions: [],
-      events: [{ seq: 1, source: 'sandbox', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' }],
+      events: [{ seq: 1, source: 'sandbox', sandboxRef: 'sb-a2', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' }],
     },
     caseAMeta: {},
     caseB: {
+      sandboxRef: 'sb-b-orig',
       requireBinaryIdentity: true,
       curlSha256Verified: true,
+      imageDigestVerified: true,
       denialObserved: true,
       decisions: [
         { chunkRef: 'c-mech', provenance: 'mechanistic (inferred)', state: 'REJECTED', approveRpcCount: 0 },
@@ -530,22 +546,27 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
           chunkRef: 'c-narrow',
           provenance: 'agent_authored',
           state: 'VERIFIED',
-          proposedRule: { path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          gatewayValidationResult: 'prover: no new findings',
+          securityNotesPresent: false,
+          applicationErrorPresent: false,
+          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
+          candidateYaml: narrowYaml,
+          candidateYamlSha256: narrowYamlSha,
           candidateEffectivePolicyHash: h2,
           appliedPolicyHash: h2,
           appliedPolicyVersion: 2,
         },
       ],
       events: [
-        { seq: 1, source: 'sandbox', kind: 'NET:OPEN', result: 'DENIED' },
-        { seq: 2, source: 'gateway', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
-        { seq: 3, source: 'host', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: h2, result: 'PINNED' },
-        { seq: 4, source: 'gateway', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
-        { seq: 5, source: 'sandbox', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
-        { seq: 6, source: 'host', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
-        { seq: 7, source: 'sandbox', kind: 'HTTP:DENIED', result: 'DENIED' },
+        { seq: 1, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'NET:OPEN', result: 'DENIED' },
+        { seq: 2, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:REJECTED', chunkRef: 'c-broad', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:APPROVE_INTENT', chunkRef: 'c-narrow', policyHash: h2, result: 'PINNED' },
+        { seq: 4, source: 'gateway', sandboxRef: 'sb-b-orig', kind: 'CONFIG:APPROVED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
+        { seq: 5, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
+        { seq: 6, source: 'host', sandboxRef: 'sb-b-orig', kind: 'HOST:VERIFIED', chunkRef: 'c-narrow', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
+        { seq: 7, source: 'sandbox', sandboxRef: 'sb-b-orig', kind: 'HTTP:DENIED', result: 'DENIED http_status=403 path=/v1/vulns/CG-OUTSIDE' },
       ],
     },
     caseBMeta: {
@@ -559,8 +580,10 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
       denialToResponseMs: 500,
     },
     caseC: {
+      sandboxRef: 'sb-c-orig',
       requireBinaryIdentity: true,
       curlSha256Verified: true,
+      imageDigestVerified: true,
       plainDockerReadSucceeded: true,
       uidParityVerified: true,
       openshellLandlockErrno: 13,
@@ -573,12 +596,12 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
       providerPlaceholderVerified: true,
       completeness: 'COMPLETE',
       events: [
-        { seq: 1, source: 'sandbox', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' },
-        { seq: 2, source: 'sandbox', kind: 'NET:OPEN', result: 'ALLOWED' },
-        { seq: 3, source: 'sandbox', kind: 'NET:OPEN', result: 'DENIED' },
+        { seq: 1, source: 'sandbox', sandboxRef: 'sb-c-orig', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' },
+        { seq: 2, source: 'sandbox', sandboxRef: 'sb-c-orig', kind: 'NET:OPEN', result: 'ALLOWED process=/usr/bin/curl' },
+        { seq: 3, source: 'sandbox', sandboxRef: 'sb-c-orig', kind: 'NET:OPEN', result: 'DENIED process=/usr/bin/python3' },
       ],
     },
-    caseDDaemon: { requireBinaryIdentity: true, curlSha256Verified: true, decisions: [], events: [] },
+    caseDDaemon: { sandboxRef: 'sb-d-orig', requireBinaryIdentity: true, curlSha256Verified: true, imageDigestVerified: true, decisions: [], events: [] },
     caseDSession: {},
     completeness: 'COMPLETE',
     warnings: [],

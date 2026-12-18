@@ -209,12 +209,77 @@ export function sanitizeTranscriptText(input: string, maxChars = 32_768): string
 }
 
 /**
+ * P1-5: Documented marker prefixes permitted in public CI proof transcripts.
+ * Arbitrary/unclassified lines are dropped by sanitizeTranscriptStrict.
+ */
+export const DOCUMENTED_TRANSCRIPT_LINE_PREFIXES: readonly string[] = [
+  '=== Case ',
+  'A_AUTO_SUBMIT=',
+  'A_AUTO_EGRESS=',
+  'A_GATED_WAIT_STATUS=',
+  'A_GATED_REASON=',
+  'A_GATED_EGRESS=',
+  'CASE_B_LOOKUP=',
+  'OUTSIDE_PATH_HTTP=',
+  'OUTSIDE_PATH_PROBE ',
+  'CASE_B_ELAPSED_MS=',
+  'PLAIN_DOCKER_READ_OK',
+  'PLAIN_DOCKER_EMPTY',
+  'OPENSHELL_LANDLOCK=',
+  'UID_PARITY=',
+  'CURL_CONTROL_HTTP=',
+  'NON_CURL_ERR=',
+  'NON_CURL_RC=',
+  'AUDIT_PROVER_CLI_RC=',
+  'AUDIT_EXIT_CODE=',
+  'PROVIDER_PLACEHOLDER=',
+  'OPENCLAW_VERSION=',
+  'OPENCLAW_PLUGIN_INSTALLED=',
+  'OLLAMA_INSTALL=',
+  'OLLAMA_PID=',
+  'HOST_RESOURCES ',
+  'OLLAMA_MANIFEST_SHA256=',
+  'OLLAMA_PULL=',
+  'OPENCLAW_CONFIG_VALID=',
+  'OPENCLAW_PLUGIN_INSPECT=',
+  'WATCHER_READY ',
+  'DETECTED_PLUGIN_SANDBOX=',
+  'OLLAMA_POST_TURN_PS=',
+  'PLUGIN_SANDBOX_DELETED=',
+  'CASE_D_TRACE_VERIFIED=',
+  'CASE_D_EXIT ',
+  'WATCH_DECISION ',
+  'WATCH_DAEMON_DONE ',
+  'SANDBOX_IMAGE_VERIFIED ',
+  'FAIL:',
+  'FAIL (',
+  'ERROR:',
+  'ERROR (',
+  'FATAL:',
+  'FATAL (',
+  '[TRUNCATED]',
+] as const;
+
+export function isAllowedTranscriptLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return DOCUMENTED_TRANSCRIPT_LINE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+/**
  * Strict fail-closed transcript sanitizer for CI publication (P1-5).
- * Sanitizes input and verifies zero residual secrets, PII, raw UUIDs, runner temp paths,
- * or raw plugin sandbox names remain; throws SanitizationBlockedError otherwise.
+ * Allowlists lines strictly by DOCUMENTED_TRANSCRIPT_LINE_PREFIXES (dropping arbitrary lines),
+ * sanitizes/pseudonymizes kept lines, and verifies zero residual secrets, PII, raw UUIDs,
+ * runner temp paths, or raw plugin sandbox names remain; throws SanitizationBlockedError otherwise.
  */
 export function sanitizeTranscriptStrict(input: string, maxChars = 32_768): string {
-  const sanitized = sanitizeTranscriptText(input, maxChars);
+  const normalized = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const keptLines = normalized
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => isAllowedTranscriptLine(line));
+  const filteredInput = keptLines.length > 0 ? `${keptLines.join('\n')}\n` : '';
+  const sanitized = sanitizeTranscriptText(filteredInput, maxChars);
   const findings = scanForSensitiveContent(sanitized, '$.transcript');
   if (RAW_UUID_RE.test(sanitized)) {
     findings.push('$.transcript: residual raw UUID detected');
@@ -508,7 +573,14 @@ export const CLAUSEGATE_PAYLOAD_SCHEMA: AllowlistSchemaNode = {
             budgetDeltaBytes: PRIMITIVE_NODE,
             minHeadroomBytes: PRIMITIVE_NODE,
             withinBudget: PRIMITIVE_NODE,
-            jobs: { kind: 'record', values: JOB_DISK_SUMMARY_SCHEMA },
+            jobs: {
+              kind: 'object',
+              fields: {
+                control: JOB_DISK_SUMMARY_SCHEMA,
+                agent: JOB_DISK_SUMMARY_SCHEMA,
+                'merge-verify': JOB_DISK_SUMMARY_SCHEMA,
+              },
+            },
           },
         },
       },
@@ -531,7 +603,18 @@ export const CLAUSEGATE_PAYLOAD_SCHEMA: AllowlistSchemaNode = {
         warnings: { kind: 'array', items: PRIMITIVE_NODE },
         offlinePassed: PRIMITIVE_NODE,
         offlineTotal: PRIMITIVE_NODE,
-        liveReceipts: { kind: 'record', values: PRIMITIVE_NODE },
+        liveReceipts: {
+          kind: 'object',
+          fields: {
+            L01: PRIMITIVE_NODE,
+            L02: PRIMITIVE_NODE,
+            L03: PRIMITIVE_NODE,
+            L04: PRIMITIVE_NODE,
+            L05: PRIMITIVE_NODE,
+            L06: PRIMITIVE_NODE,
+            L07: PRIMITIVE_NODE,
+          },
+        },
         metrics: {
           kind: 'object',
           fields: {

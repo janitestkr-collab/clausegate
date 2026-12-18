@@ -13,8 +13,10 @@ export interface ParsedOcsfRecord {
   proverDelta: string | null;
   requireBinaryIdentity: boolean | null;
   verdict: 'DENIED' | 'ALLOWED' | null;
+  method: string | null;
   host: string | null;
   path: string | null;
+  process: string | null;
   httpStatus: string | null;
   result: string;
 }
@@ -140,6 +142,16 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
         if (dstEp && typeof dstEp.hostname === 'string' && !ocsfJsonMeta.host) {
           ocsfJsonMeta.host = dstEp.hostname;
         }
+        const actorObj = parsed.actor as Record<string, unknown> | undefined;
+        const procObj = (actorObj?.process ?? parsed.process) as Record<string, unknown> | undefined;
+        if (procObj && typeof procObj === 'object') {
+          const fileObj = procObj.file as Record<string, unknown> | undefined;
+          if (typeof fileObj?.path === 'string') {
+            ocsfJsonMeta.binary = fileObj.path;
+          } else if (typeof procObj.name === 'string') {
+            ocsfJsonMeta.process = procObj.name;
+          }
+        }
       }
     } catch {
       // Not valid JSON; treat as shorthand text
@@ -202,8 +214,17 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
 
   const sourceTag = getMeta('source') ?? null;
   const proverDelta = getMeta('prover_delta') ?? null;
+  const rawMethod = getMeta('method');
+  const method = rawMethod && /^[A-Z]{3,10}$/.test(rawMethod.trim().toUpperCase())
+    ? rawMethod.trim().toUpperCase()
+    : null;
   const host = getMeta('host') ? sanitizeToken(getMeta('host')!, 80) : null;
   const reqPath = getMeta('path') ? sanitizeToken(getMeta('path')!, 80) : null;
+  const rawProc = getMeta('binary') || getMeta('process') || '';
+  const sanitizedProc =
+    rawProc && /^(\/usr\/(?:local\/)?bin\/[A-Za-z0-9._-]+|\/bin\/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)$/.test(rawProc.trim())
+      ? sanitizeToken(rawProc.trim(), 64)
+      : null;
   const httpStatus = getMeta('http_status') || getMeta('status_code') || null;
 
   // P1-2: Determine explicit denial vs allow verdict; never infer denial from bare NET:OPEN
@@ -266,8 +287,10 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
   if (fields.decision) resultParts.push(`decision=${sanitizeToken(fields.decision, 32)}`);
   if (fields.status) resultParts.push(`status=${sanitizeToken(fields.status, 32)}`);
   if (httpStatus && /^\d{3}$/.test(httpStatus)) resultParts.push(`http_status=${httpStatus}`);
+  if (method) resultParts.push(`method=${method}`);
   if (host) resultParts.push(`host=${host}`);
   if (reqPath) resultParts.push(`path=${reqPath}`);
+  if (sanitizedProc) resultParts.push(`process=${sanitizedProc}`);
   if (auto !== null) resultParts.push(`auto=${String(auto)}`);
   if (sourceTag) resultParts.push(`source=${sanitizeToken(sourceTag, 32)}`);
   if (proverDelta) resultParts.push(`prover_delta=${sanitizeToken(proverDelta, 32)}`);
@@ -289,8 +312,10 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
     proverDelta,
     requireBinaryIdentity,
     verdict,
+    method,
     host,
     path: reqPath,
+    process: sanitizedProc,
     httpStatus,
     result: resultParts.join(' ').slice(0, 200),
   };

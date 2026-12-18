@@ -29,8 +29,9 @@ cleanup_b() {
 }
 trap cleanup_b EXIT
 
-# P0-1: Require valid image-meta.json with 64-hex curlSha256 (fail immediately if missing/malformed)
+# P0-1: Require valid image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest and 64-hex curlSha256
 CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
+EXPECTED_IMAGE_DIGEST="$(cg_get_image_digest "${OUT_DIR}/image-meta.json")"
 
 TRANSCRIPT_RAW="$(mktemp)"
 
@@ -39,6 +40,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell settings set --global --key proposal_approval_mode --value manual --yes
   B_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-b --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_image cg-case-b "${EXPECTED_IMAGE_DIGEST}"
   cg_verify_sandbox_curl cg-case-b "${CURL_SHA256}"
 
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
@@ -50,6 +52,7 @@ TRANSCRIPT_RAW="$(mktemp)"
     --mode B \
     --run-id caseb \
     --expected-curl-sha256 "${CURL_SHA256}" \
+    --expected-image-digest "${EXPECTED_IMAGE_DIGEST}" \
     --wait-for-marker /tmp/cg-run-caseb/case-b-done \
     --timeout-secs 135 \
     --out "${OUT_DIR}/case-b.json" &
@@ -67,6 +70,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   OUTSIDE_HTTP="$(sed -n 's/^__CG_HTTP_CODE__//p' <<< "${OUTSIDE_RAW}" | tail -n1 | tr -d '\r\n')"
   OUTSIDE_RESP_SNIPPET="$(sed '/^__CG_HTTP_CODE__/d' <<< "${OUTSIDE_RAW}" | tr '\r' ' ' | head -c 240)"
   echo "OUTSIDE_PATH_HTTP=${OUTSIDE_HTTP}"
+  echo "OUTSIDE_PATH_PROBE method=GET host=api.osv.dev path=/v1/vulns/CG-OUTSIDE http=${OUTSIDE_HTTP}"
   if [[ "${OUTSIDE_HTTP}" != "403" ]]; then
     echo "FAIL: outside path expected proxy L7 HTTP 403, got http=${OUTSIDE_HTTP}"
     exit 1
@@ -105,8 +109,22 @@ TRANSCRIPT_RAW="$(mktemp)"
       process.exit(1);
     }
 
+    if (daemonJson.imageDigestVerified !== true) {
+      console.error("FAIL (P0-1): Case B missing verified runtime imageDigestVerified=true");
+      process.exit(1);
+    }
+    const caseSandboxRef = typeof daemonJson.sandboxRef === "string" ? daemonJson.sandboxRef.trim() : "";
+    if (!caseSandboxRef) {
+      console.error("FAIL (P1-2): Case B missing sandboxRef");
+      process.exit(1);
+    }
+
     const decisions = daemonJson.decisions ?? [];
     const events = daemonJson.events ?? [];
+    if (events.some((e) => e.sandboxRef !== caseSandboxRef)) {
+      console.error("FAIL (P1-2): Case B contains event(s) with mismatched sandboxRef");
+      process.exit(1);
+    }
     const mechUnapproved = decisions.some(
       (d) =>
         d.provenance === "mechanistic (inferred)" &&
@@ -121,12 +139,13 @@ TRANSCRIPT_RAW="$(mktemp)"
       process.exit(1);
     }
 
-    const approveEv = events.find((e) => e.source === "gateway" && e.kind === "CONFIG:APPROVED");
-    const verifiedEv = events.find((e) => e.source === "host" && e.kind === "HOST:VERIFIED");
+    const approveEv = events.find((e) => e.source === "gateway" && e.kind === "CONFIG:APPROVED" && e.sandboxRef === caseSandboxRef);
+    const verifiedEv = events.find((e) => e.source === "host" && e.kind === "HOST:VERIFIED" && e.sandboxRef === caseSandboxRef);
     const preDenialEv = approveEv
       ? events.find(
           (e) =>
             e.source === "sandbox" &&
+            e.sandboxRef === caseSandboxRef &&
             (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || (e.kind === "NET:OPEN" && isDenied(e.result))) &&
             e.seq < approveEv.seq,
         )
@@ -135,6 +154,7 @@ TRANSCRIPT_RAW="$(mktemp)"
       ? events.find(
           (e) =>
             e.source === "sandbox" &&
+            e.sandboxRef === caseSandboxRef &&
             e.kind === "HTTP:DENIED" &&
             isDenied(e.result) &&
             e.seq > verifiedEv.seq &&
@@ -153,17 +173,25 @@ TRANSCRIPT_RAW="$(mktemp)"
       });
       process.exit(1);
     }
+    const pathMatch = /(?:^|\s)path=([^\s]+)/.exec(String(postHttpDeniedEv.result || ""));
+    if (pathMatch && pathMatch[1] !== "/v1/vulns/CG-OUTSIDE") {
+      console.error("FAIL (P1-2): Case B post-verification HTTP:DENIED attributed to unexpected path:", pathMatch[1]);
+      process.exit(1);
+    }
 
     const outsidePathDenied = outsideHttp === "403" && Boolean(postHttpDeniedEv);
     const meta = {
+      sandboxRef: caseSandboxRef,
       advisoryId: lr.advisoryId,
       cveAlias: lr.cveAlias,
       lookupOut,
       httpStatus: lr.httpStatus,
       sameSandboxVerified: lr.sameSandboxVerified,
+      outsidePath: "/v1/vulns/CG-OUTSIDE",
       outsidePathDenied,
       outsidePathSupervisorDenied: true,
       outsidePathStatus: "proxy_denied_http_" + outsideHttp,
+      outsidePathEventResult: String(postHttpDeniedEv.result || ""),
       preApprovalDenialSeq: preDenialEv.seq,
       postVerifiedDenialSeq: postHttpDeniedEv.seq,
       denialToResponseMs: daemonJson.denialToResponseMs,

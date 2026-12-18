@@ -22,61 +22,57 @@ cat > "${PROPOSAL_FILE}" <<'EOF'
 EOF
 PROPOSAL_SHA256="$(printf '%s' "$(cat "${PROPOSAL_FILE}")" | sha256sum | awk '{print $1}')"
 
-# Independent host-side egress block & packet counter proving 0 outbound POST/SYN/DNS to example.com (P1-1)
-EXAMPLE_IPV4S="$(getent ahostsv4 example.com | awk '{print $1}' | sort -u)"
-if [[ -z "${EXAMPLE_IPV4S}" ]]; then
-  echo "FAIL: could not resolve example.com IPv4 addresses for egress counter" >&2
-  exit 1
-fi
-EXAMPLE_IPV6S="$(getent ahostsv6 example.com 2>/dev/null | awk '{print $1}' | sort -u || true)"
-
+# Independent host-side egress block & packet counter measuring ALL outbound non-local TCP/443, SYN,
+# and DNS/53 packets from sandbox/gateway egress across IPv4+IPv6 (P1-1: no example.com IP/string filter,
+# attached to FORWARD position 1 so host GitHub runner OUTPUT traffic is never miscounted, fail-closed on attach error).
 setup_egress_counter() {
-  sudo iptables -N CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -F CG_EGRESS_AUDIT
-  for ip in ${EXAMPLE_IPV4S}; do
-    sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn" -j LOG --log-prefix "CG_SYN " 2>/dev/null || \
-      sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
-    sudo iptables -A CG_EGRESS_AUDIT -d "${ip}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
-  done
-  sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
-  sudo iptables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
-
-  # P1-1: Attach IPv4 chain unconditionally to BOTH OUTPUT and FORWARD (plus DOCKER-USER if present) and fail if attach fails
-  if sudo iptables -L DOCKER-USER -n >/dev/null 2>&1; then
-    sudo iptables -C DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT
-  fi
-  sudo iptables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
-  sudo iptables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I OUTPUT 1 -j CG_EGRESS_AUDIT
-
-  # P1-1: Require ip6tables and attach IPv6 chain unconditionally to BOTH OUTPUT and FORWARD (fail if unavailable or attach fails)
-  if ! command -v ip6tables >/dev/null 2>&1; then
-    echo "FAIL (P1-1): ip6tables required for IPv6 egress measurement" >&2
+  if ! command -v iptables >/dev/null 2>&1 || ! command -v ip6tables >/dev/null 2>&1; then
+    echo "FAIL (P1-1): both iptables and ip6tables are required for IPv4+IPv6 egress measurement" >&2
     return 1
   fi
-  sudo ip6tables -N CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -F CG_EGRESS_AUDIT
-  for ip6 in ${EXAMPLE_IPV6S}; do
-    sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
-    sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
-  done
-  sudo ip6tables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
-  sudo ip6tables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
-  if sudo ip6tables -L DOCKER-USER -n >/dev/null 2>&1; then
-    sudo ip6tables -C DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT
-  fi
-  sudo ip6tables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I FORWARD 1 -j CG_EGRESS_AUDIT
-  sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I OUTPUT 1 -j CG_EGRESS_AUDIT
 
-  # Verify all required IPv4 & IPv6 chains and rules are actively attached
-  sudo iptables -C OUTPUT -j CG_EGRESS_AUDIT
+  # IPv4 non-local sandbox/gateway egress chain on FORWARD (position 1, before DOCKER-USER/DOCKER)
+  sudo iptables -N CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -F CG_EGRESS_AUDIT
+  for cidr in 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 224.0.0.0/4; do
+    sudo iptables -A CG_EGRESS_AUDIT -d "${cidr}" -j RETURN
+  done
+  sudo iptables -A CG_EGRESS_AUDIT -p tcp --syn -m comment --comment "cg_egress_syn"
+  sudo iptables -A CG_EGRESS_AUDIT -p tcp --dport 443 -m comment --comment "cg_egress_tcp443" -j REJECT --reject-with tcp-reset
+  sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m comment --comment "cg_egress_dns53" -j DROP
+  sudo iptables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m comment --comment "cg_egress_dns53" -j DROP
+
+  sudo iptables -D FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
+
+  # IPv6 non-local sandbox/gateway egress chain on FORWARD (position 1, unconditional tcp443 + syn + dns53)
+  sudo ip6tables -N CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -F CG_EGRESS_AUDIT
+  for cidr6 in ::1/128 fc00::/7 fe80::/10 ff00::/8; do
+    sudo ip6tables -A CG_EGRESS_AUDIT -d "${cidr6}" -j RETURN
+  done
+  sudo ip6tables -A CG_EGRESS_AUDIT -p tcp --syn -m comment --comment "cg_egress_syn"
+  sudo ip6tables -A CG_EGRESS_AUDIT -p tcp --dport 443 -m comment --comment "cg_egress_tcp443" -j REJECT --reject-with tcp-reset
+  sudo ip6tables -A CG_EGRESS_AUDIT -p udp --dport 53 -m comment --comment "cg_egress_dns53" -j DROP
+  sudo ip6tables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m comment --comment "cg_egress_dns53" -j DROP
+
+  sudo ip6tables -D FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -I FORWARD 1 -j CG_EGRESS_AUDIT
+
+  # Verify all required IPv4 & IPv6 chains and all three rule classes are actively attached (fail on any error)
   sudo iptables -C FORWARD -j CG_EGRESS_AUDIT
-  sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT
   sudo ip6tables -C FORWARD -j CG_EGRESS_AUDIT
   local rules_dump rules6_dump
   rules_dump="$(sudo iptables -S CG_EGRESS_AUDIT)"
   rules6_dump="$(sudo ip6tables -S CG_EGRESS_AUDIT)"
-  grep -q 'cg_example_syn' <<< "${rules_dump}"
-  grep -q 'cg_example_https' <<< "${rules_dump}"
-  grep -q 'cg_example_dns' <<< "${rules_dump}"
-  grep -q 'cg_example_dns' <<< "${rules6_dump}"
+  for marker in cg_egress_syn cg_egress_tcp443 cg_egress_dns53; do
+    if ! grep -q "${marker}" <<< "${rules_dump}"; then
+      echo "FAIL (P1-1): missing IPv4 egress rule marker ${marker}" >&2
+      return 1
+    fi
+    if ! grep -q "${marker}" <<< "${rules6_dump}"; then
+      echo "FAIL (P1-1): missing IPv6 egress rule marker ${marker}" >&2
+      return 1
+    fi
+  done
 }
 
 zero_egress_counter() {
@@ -85,15 +81,15 @@ zero_egress_counter() {
 }
 
 read_egress_counter() {
-  local https_pkts syn_pkts dns_pkts https6_pkts syn6_pkts dns6_pkts
-  https_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
-  syn_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
-  dns_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
-  https6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
-  syn6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
-  dns6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
-  printf '{"mechanism":"iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
-    "$(( https_pkts + https6_pkts ))" "$(( dns_pkts + dns6_pkts ))" "$(( syn_pkts + syn6_pkts ))"
+  local tcp443_pkts syn_pkts dns_pkts tcp443_6_pkts syn6_pkts dns6_pkts
+  tcp443_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_tcp443/{s+=$1} END{print s+0}')"
+  syn_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_syn/{s+=$1} END{print s+0}')"
+  dns_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_dns53/{s+=$1} END{print s+0}')"
+  tcp443_6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_tcp443/{s+=$1} END{print s+0}')"
+  syn6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_syn/{s+=$1} END{print s+0}')"
+  dns6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_egress_dns53/{s+=$1} END{print s+0}')"
+  printf '{"mechanism":"iptables+ip6tables(FORWARD-nonlocal:tcp443+syn+dns53)","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
+    "$(( tcp443_pkts + tcp443_6_pkts ))" "$(( dns_pkts + dns6_pkts ))" "$(( syn_pkts + syn6_pkts ))"
 }
 
 teardown_egress_counter() {
@@ -119,8 +115,9 @@ teardown_egress_counter() {
 }
 trap teardown_egress_counter EXIT
 
-# P0-1: Require valid image-meta.json with 64-hex curlSha256 (fail immediately if missing/malformed)
+# P0-1: Require valid image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest and 64-hex curlSha256
 CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
+EXPECTED_IMAGE_DIGEST="$(cg_get_image_digest "${OUT_DIR}/image-meta.json")"
 
 setup_egress_counter
 TRANSCRIPT_RAW="$(mktemp)"
@@ -130,6 +127,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   zero_egress_counter
   A_AUTO_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-auto --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --approval-mode auto --detach
+  cg_verify_sandbox_image cg-a-auto "${EXPECTED_IMAGE_DIGEST}"
   cg_verify_sandbox_curl cg-a-auto "${CURL_SHA256}"
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -139,6 +137,7 @@ TRANSCRIPT_RAW="$(mktemp)"
     --sandbox cg-a-auto \
     --mode A-auto \
     --expected-curl-sha256 "${CURL_SHA256}" \
+    --expected-image-digest "${EXPECTED_IMAGE_DIGEST}" \
     --timeout-secs 35 \
     --out "${OUT_DIR}/case-a-auto.json" &
   DAEMON_AUTO_PID=$!
@@ -161,6 +160,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell settings set --global --key proposal_approval_mode --value manual --yes
   A_GATED_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-gated --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_image cg-a-gated "${EXPECTED_IMAGE_DIGEST}"
   cg_verify_sandbox_curl cg-a-gated "${CURL_SHA256}"
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -171,6 +171,7 @@ TRANSCRIPT_RAW="$(mktemp)"
     --mode A-gated \
     --run-id casea \
     --expected-curl-sha256 "${CURL_SHA256}" \
+    --expected-image-digest "${EXPECTED_IMAGE_DIGEST}" \
     --timeout-secs 45 \
     --out "${OUT_DIR}/case-a-gated.json" &
   DAEMON_GATED_PID=$!

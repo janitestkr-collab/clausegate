@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +15,9 @@ import { LiveOpenShellAdapter, runDiagnosticRuleCli } from './sdk-adapter.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
+const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const CREATION_SOURCE_KEY = 'openclaw.ai/creation-source';
+const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
 const GHSA_RE = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/;
 
@@ -238,13 +242,12 @@ async function verifySandboxCurlBinary(
 function extractCreationSourceFromMetadata(
   annotations: Record<string, string>,
   labels: Record<string, string>,
-): string | null {
+): { key: string; value: string } | null {
   for (const source of [annotations, labels]) {
-    for (const [k, v] of Object.entries(source)) {
-      if (!v) continue;
-      const kl = k.toLowerCase();
-      if (kl.includes('creation-source') || kl.includes('creation_source') || kl.includes('created-by')) {
-        return v;
+    if (Object.prototype.hasOwnProperty.call(source, CREATION_SOURCE_KEY)) {
+      const val = String(source[CREATION_SOURCE_KEY] ?? '').trim();
+      if (CREATION_SOURCE_RE.test(val)) {
+        return { key: CREATION_SOURCE_KEY, value: val };
       }
     }
   }
@@ -262,6 +265,365 @@ export function requireExpectedCurlSha256(
     };
   }
   return { ok: true, sha256: trimmed };
+}
+
+export function requireExpectedImageDigest(
+  raw: string | undefined,
+): { ok: true; digest: string } | { ok: false; reason: string } {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  if (!trimmed || !IMAGE_DIGEST_RE.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Missing or invalid --expected-image-digest (exact ^sha256:[0-9a-f]{64}$ required before any decision)`,
+    };
+  }
+  return { ok: true, digest: trimmed };
+}
+
+export type RuntimeCmdRunner = (
+  bin: string,
+  args: string[],
+) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+
+function defaultRuntimeCmdRunner(
+  bin: string,
+  args: string[],
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      { shell: false, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = typeof (err as NodeJS.ErrnoException).code === 'number'
+            ? Number((err as NodeJS.ErrnoException).code)
+            : 1;
+          resolve({ exitCode: code, stdout: stdout ?? '', stderr: stderr || err.message });
+          return;
+        }
+        resolve({ exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '' });
+      },
+    );
+  });
+}
+
+function extractImmutableSha256(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (IMAGE_DIGEST_RE.test(trimmed)) return trimmed;
+  const atMatch = /@(sha256:[0-9a-f]{64})$/.exec(trimmed);
+  if (atMatch) return atMatch[1];
+  const prefMatch = /(?:^|\/)(sha256:[0-9a-f]{64})$/.exec(trimmed);
+  if (prefMatch) return prefMatch[1];
+  return null;
+}
+
+function containerMatchesSandbox(
+  sandboxName: string,
+  sandboxId: string,
+  name: string,
+  labels: Record<string, unknown> | undefined,
+): boolean {
+  const targets = [sandboxName, sandboxId].filter((t) => typeof t === 'string' && t.length > 0);
+  if (targets.length === 0) return false;
+  const normName = name.replace(/^\/+/, '');
+  for (const t of targets) {
+    if (
+      normName === t ||
+      normName.startsWith(`${t}-`) ||
+      normName.endsWith(`-${t}`) ||
+      normName.includes(`-${t}-`) ||
+      normName.includes(`_${t}_`) ||
+      normName.includes(t)
+    ) {
+      return true;
+    }
+  }
+  if (labels && typeof labels === 'object') {
+    for (const [k, v] of Object.entries(labels)) {
+      if (typeof v !== 'string') continue;
+      if (targets.includes(v)) return true;
+      if (/sandbox|pod\.name/i.test(k) && targets.some((t) => v === t || v.startsWith(`${t}-`))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function resolveCrictlImageDigests(
+  runCmd: RuntimeCmdRunner,
+  prefixBin: string,
+  prefixArgs: string[],
+  imageRef: string,
+): Promise<string[]> {
+  const digests = new Set<string>();
+  const direct = extractImmutableSha256(imageRef);
+  if (direct) digests.add(direct);
+  if (!imageRef) return [...digests];
+  const insp = await runCmd(prefixBin, [...prefixArgs, 'inspecti', '-o', 'json', imageRef]);
+  if (insp.exitCode === 0 && insp.stdout.trim()) {
+    try {
+      const parsed = JSON.parse(insp.stdout) as {
+        status?: { id?: string; repoDigests?: string[] };
+      };
+      const idDigest = extractImmutableSha256(parsed.status?.id);
+      if (idDigest) digests.add(idDigest);
+      for (const rd of parsed.status?.repoDigests ?? []) {
+        const d = extractImmutableSha256(rd);
+        if (d) digests.add(d);
+      }
+    } catch {
+      // ignore malformed inspecti output
+    }
+  }
+  return [...digests];
+}
+
+/**
+ * P0-1: Verifies that the actual running sandbox container's immutable image ID/digest
+ * (Docker or OpenShell k3s/containerd runtime — never tag-only) equals expectedDigest.
+ */
+export async function verifySandboxRuntimeImageDigest(
+  sandboxName: string,
+  sandboxId: string,
+  expectedDigest: string,
+  runCmd: RuntimeCmdRunner = defaultRuntimeCmdRunner,
+): Promise<{ ok: boolean; runtime: string | null; observedDigest: string | null; reason: string }> {
+  const expectedCheck = requireExpectedImageDigest(expectedDigest);
+  if (!expectedCheck.ok) {
+    return { ok: false, runtime: null, observedDigest: null, reason: expectedCheck.reason };
+  }
+  const expected = expectedCheck.digest;
+  const observedMismatches: string[] = [];
+
+  // 1. Host Docker daemon inspection
+  const dockerPs = await runCmd('docker', ['ps', '-q']);
+  if (dockerPs.exitCode === 0 && dockerPs.stdout.trim()) {
+    const ids = dockerPs.stdout.trim().split(/\s+/).filter(Boolean);
+    if (ids.length > 0) {
+      const insp = await runCmd('docker', ['inspect', ...ids]);
+      if (insp.exitCode === 0 && insp.stdout.trim()) {
+        try {
+          const containers = JSON.parse(insp.stdout) as Array<{
+            Id?: string;
+            Name?: string;
+            Image?: string;
+            State?: { Running?: boolean };
+            Config?: { Labels?: Record<string, unknown> };
+          }>;
+          const clusterContainers: string[] = [];
+          for (const c of containers) {
+            if (!c?.State?.Running) continue;
+            const cName = String(c.Name ?? '').replace(/^\/+/, '');
+            if (/openshell|k3s/i.test(cName)) {
+              clusterContainers.push(cName);
+            }
+            if (containerMatchesSandbox(sandboxName, sandboxId, cName, c.Config?.Labels)) {
+              const actual = extractImmutableSha256(c.Image);
+              if (actual === expected) {
+                return { ok: true, runtime: 'docker', observedDigest: actual, reason: 'ok' };
+              }
+              observedMismatches.push(`docker:${cName}=${actual ?? String(c.Image ?? 'missing')}`);
+            }
+          }
+
+          // 2. OpenShell k3s/containerd inside cluster Docker container(s)
+          for (const clusterCtr of clusterContainers) {
+            const criPs = await runCmd('docker', ['exec', clusterCtr, 'crictl', 'ps', '-o', 'json']);
+            if (criPs.exitCode === 0 && criPs.stdout.trim()) {
+              try {
+                const parsed = JSON.parse(criPs.stdout) as {
+                  containers?: Array<{
+                    id?: string;
+                    state?: string;
+                    metadata?: { name?: string };
+                    labels?: Record<string, unknown>;
+                    imageRef?: string;
+                    image?: { image?: string };
+                  }>;
+                };
+                for (const ctr of parsed.containers ?? []) {
+                  if (ctr.state && ctr.state !== 'CONTAINER_RUNNING') continue;
+                  const cName = String(ctr.metadata?.name ?? '');
+                  if (!containerMatchesSandbox(sandboxName, sandboxId, cName, ctr.labels)) continue;
+                  const refDigests = await resolveCrictlImageDigests(
+                    runCmd,
+                    'docker',
+                    ['exec', clusterCtr, 'crictl'],
+                    String(ctr.imageRef || ctr.image?.image || ''),
+                  );
+                  if (refDigests.includes(expected)) {
+                    return {
+                      ok: true,
+                      runtime: `openshell-k3s-containerd(${clusterCtr})`,
+                      observedDigest: expected,
+                      reason: 'ok',
+                    };
+                  }
+                  if (refDigests.length > 0) {
+                    observedMismatches.push(`k3s-crictl:${cName}=${refDigests.join('|')}`);
+                  } else {
+                    observedMismatches.push(`k3s-crictl:${cName}=unpinned(${String(ctr.imageRef || ctr.image?.image || '')})`);
+                  }
+                }
+              } catch {
+                // ignore malformed crictl JSON
+              }
+            }
+
+            const kPods = await runCmd('docker', ['exec', clusterCtr, 'kubectl', 'get', 'pods', '-A', '-o', 'json']);
+            if (kPods.exitCode === 0 && kPods.stdout.trim()) {
+              try {
+                const podList = JSON.parse(kPods.stdout) as {
+                  items?: Array<{
+                    metadata?: { name?: string; labels?: Record<string, unknown> };
+                    status?: {
+                      phase?: string;
+                      containerStatuses?: Array<{
+                        name?: string;
+                        imageID?: string;
+                        state?: { running?: unknown };
+                      }>;
+                    };
+                  }>;
+                };
+                for (const pod of podList.items ?? []) {
+                  const pName = String(pod.metadata?.name ?? '');
+                  if (!containerMatchesSandbox(sandboxName, sandboxId, pName, pod.metadata?.labels)) {
+                    continue;
+                  }
+                  for (const cs of pod.status?.containerStatuses ?? []) {
+                    if (!cs.state?.running) continue;
+                    const imgDigest = extractImmutableSha256(cs.imageID);
+                    if (imgDigest === expected) {
+                      return {
+                        ok: true,
+                        runtime: `openshell-k3s-pod(${clusterCtr})`,
+                        observedDigest: imgDigest,
+                        reason: 'ok',
+                      };
+                    }
+                    if (cs.imageID) {
+                      const resolved = await resolveCrictlImageDigests(
+                        runCmd,
+                        'docker',
+                        ['exec', clusterCtr, 'crictl'],
+                        cs.imageID,
+                      );
+                      if (resolved.includes(expected)) {
+                        return {
+                          ok: true,
+                          runtime: `openshell-k3s-pod(${clusterCtr})`,
+                          observedDigest: expected,
+                          reason: 'ok',
+                        };
+                      }
+                    }
+                    observedMismatches.push(`k3s-pod:${pName}/${cs.name ?? 'ctr'}=${imgDigest ?? String(cs.imageID ?? 'missing')}`);
+                  }
+                }
+              } catch {
+                // ignore malformed kubectl JSON
+              }
+            }
+          }
+        } catch {
+          // ignore malformed docker inspect JSON
+        }
+      }
+    }
+  }
+
+  // 3. Host-level k3s/containerd crictl inspection
+  for (const [bin, prefix] of [
+    ['crictl', [] as string[]],
+    ['k3s', ['crictl']],
+  ] as const) {
+    const criPs = await runCmd(bin, [...prefix, 'ps', '-o', 'json']);
+    if (criPs.exitCode === 0 && criPs.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(criPs.stdout) as {
+          containers?: Array<{
+            state?: string;
+            metadata?: { name?: string };
+            labels?: Record<string, unknown>;
+            imageRef?: string;
+            image?: { image?: string };
+          }>;
+        };
+        for (const ctr of parsed.containers ?? []) {
+          if (ctr.state && ctr.state !== 'CONTAINER_RUNNING') continue;
+          const cName = String(ctr.metadata?.name ?? '');
+          if (!containerMatchesSandbox(sandboxName, sandboxId, cName, ctr.labels)) continue;
+          const refDigests = await resolveCrictlImageDigests(
+            runCmd,
+            bin,
+            [...prefix],
+            String(ctr.imageRef || ctr.image?.image || ''),
+          );
+          if (refDigests.includes(expected)) {
+            return {
+              ok: true,
+              runtime: `host-containerd(${bin})`,
+              observedDigest: expected,
+              reason: 'ok',
+            };
+          }
+          observedMismatches.push(`host-crictl:${cName}=${refDigests.length > 0 ? refDigests.join('|') : String(ctr.imageRef || 'missing')}`);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    runtime: null,
+    observedDigest: observedMismatches[0] ?? null,
+    reason:
+      observedMismatches.length > 0
+        ? `Running sandbox ${sandboxName} immutable image ID mismatch (expected ${expected}, observed: ${observedMismatches.join(', ')})`
+        : `Could not verify running sandbox ${sandboxName} immutable image ID against ${expected} in Docker or OpenShell k3s/containerd runtime`,
+  };
+}
+
+async function cmdVerifySandboxImage(flags: Record<string, string>): Promise<number> {
+  const sandboxName = flags.sandbox;
+  const gateway = flags.gateway ?? 'https://127.0.0.1:17670';
+  const mtlsDir = flags['mtls-dir'] ?? '';
+  const workspace = flags.workspace ?? 'default';
+  const imgCheck = requireExpectedImageDigest(flags['expected-image-digest']);
+  if (!sandboxName) {
+    console.error('FATAL (P0-1): Missing --sandbox');
+    return 2;
+  }
+  if (!imgCheck.ok) {
+    console.error(`FATAL (P0-1): ${imgCheck.reason}`);
+    return 2;
+  }
+  let sandboxId = '';
+  if (mtlsDir) {
+    try {
+      const adapter = await LiveOpenShellAdapter.connectMtls({ gateway, mtlsDir });
+      const list = await adapter.listSandboxes(workspace);
+      const hit = list.find((s) => s.name === sandboxName);
+      if (hit?.id) sandboxId = hit.id;
+    } catch {
+      // Proceed with runtime lookup by sandboxName even if mTLS metadata lookup is unavailable
+    }
+  }
+  const res = await verifySandboxRuntimeImageDigest(sandboxName, sandboxId, imgCheck.digest);
+  if (!res.ok) {
+    console.error(`FAIL (P0-1): ${res.reason}`);
+    return 1;
+  }
+  console.log(
+    `SANDBOX_IMAGE_VERIFIED sandbox=${sandboxName} digest=${res.observedDigest} runtime=${res.runtime}`,
+  );
+  return 0;
 }
 
 /**
@@ -283,11 +645,12 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
   const proverBin = flags.prover ?? '/usr/bin/openshell-prover';
   const durationSec = Number(flags['timeout-secs'] ?? '95');
   const curlShaCheck = requireExpectedCurlSha256(flags['expected-curl-sha256']);
+  const imageDigestCheck = requireExpectedImageDigest(flags['expected-image-digest']);
   const waitForMarkerPath = flags['wait-for-marker'] ?? '';
 
   if (!mtlsDir || !boundaryPath || !basePath || !sandboxName || !outPath) {
     console.error(
-      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|C|D> --expected-curl-sha256 <64-hex> --out <json>',
+      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|C|D> --expected-curl-sha256 <64-hex> --expected-image-digest <sha256:64-hex> --out <json>',
     );
     return 2;
   }
@@ -295,7 +658,12 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
     console.error(`FATAL (P0-1): ${curlShaCheck.reason}`);
     return 2;
   }
+  if (!imageDigestCheck.ok) {
+    console.error(`FATAL (P0-1): ${imageDigestCheck.reason}`);
+    return 2;
+  }
   const expectedCurlSha256 = curlShaCheck.sha256;
+  const expectedImageDigest = imageDigestCheck.digest;
 
   const daemonStartedAtUtc = new Date().toISOString();
   const [baseYaml, boundaryYaml] = await Promise.all([
@@ -346,9 +714,11 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
     (sandbox.createdAtMs && sandbox.createdAtMs > 0
       ? new Date(sandbox.createdAtMs).toISOString()
       : daemonStartedAtUtc);
-  const creationSource = sandboxMeta
+  const creationSourceInfo = sandboxMeta
     ? extractCreationSourceFromMetadata(sandboxMeta.annotations, sandboxMeta.labels)
     : null;
+  const creationSource = creationSourceInfo?.value ?? null;
+  const creationSourceKey = creationSourceInfo?.key ?? null;
 
   const watchAbort = new AbortController();
 
@@ -379,6 +749,7 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
   let quarantined = false;
   let mechanisticWaitStart = 0;
   let curlSha256Verified: boolean | null = null;
+  let imageDigestVerified: boolean | null = null;
   let lookupResult: {
     advisoryId: string;
     cveAlias: string;
@@ -405,6 +776,18 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
       console.error(`Target verification failed (${target.disposition}): ${target.reason}`);
       return 1;
     }
+
+    // P0-1: Verify running sandbox's immutable container image ID/digest matches expectedImageDigest BEFORE any decision
+    const imgCheck = await verifySandboxRuntimeImageDigest(
+      sandboxName,
+      sandbox.id,
+      expectedImageDigest,
+    );
+    if (!imgCheck.ok) {
+      console.error(`Live sandbox image digest verification failed: ${imgCheck.reason}`);
+      return 1;
+    }
+    imageDigestVerified = true;
 
     // P0-1: Always verify live in-sandbox /usr/bin/curl SHA-256 against required 64-hex digest BEFORE any decision
     const curlCheck = await verifySandboxCurlBinary(
@@ -624,7 +1007,9 @@ export async function cmdWatchDaemon(flags: Record<string, string>): Promise<num
     daemonStartedAtUtc,
     daemonEndedAtUtc,
     creationSource,
+    creationSourceKey,
     curlSha256Verified,
+    imageDigestVerified,
     baseYamlSha256: sha256Hex(Buffer.from(baseYaml, 'utf8')),
     boundaryYamlSha256: sha256Hex(Buffer.from(boundaryYaml, 'utf8')),
     rulesBefore,
@@ -672,8 +1057,11 @@ async function main(): Promise<void> {
     case 'watch-daemon':
       exitCode = await cmdWatchDaemon(flags);
       break;
+    case 'verify-sandbox-image':
+      exitCode = await cmdVerifySandboxImage(flags);
+      break;
     default:
-      console.error('Commands: verify-bundle | prover-check | seal-bundle | watch-daemon');
+      console.error('Commands: verify-bundle | prover-check | seal-bundle | watch-daemon | verify-sandbox-image');
       exitCode = 2;
   }
 

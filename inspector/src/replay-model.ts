@@ -7,6 +7,69 @@ import type {
 } from './types.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
+const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
+const EXPECTED_NARROW_METHOD = 'GET';
+const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexSync(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, '0'))
+    .join('');
+}
 
 function isDeniedResult(result: string): boolean {
   return (
@@ -267,9 +330,9 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
         : `${autoCase.egressCounter.mechanism} / ${gatedCase.egressCounter.mechanism}`
       : 'unmeasured';
   const egressStatement = zeroOutboundConfirmed
-    ? `0 measured packets to ${requestHost} (TCP/443: 0 · SYN: 0 · DNS/53: 0 · ${scopeLabel}).`
+    ? `0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts · ${scopeLabel}).`
     : autoCase.egressCounter && gatedCase.egressCounter
-      ? `Observed packets (${scopeLabel}): auto tcp443=${autoCase.egressCounter.outboundPostCount}/syn=${autoCase.egressCounter.externalConnectAttempts}/dns53=${autoCase.egressCounter.externalDnsQueries}, gated tcp443=${gatedCase.egressCounter.outboundPostCount}/syn=${gatedCase.egressCounter.externalConnectAttempts}/dns53=${gatedCase.egressCounter.externalDnsQueries}.`
+      ? `Observed egress packets (${scopeLabel}): auto tcp443=${autoCase.egressCounter.outboundPostCount} pkts / syn=${autoCase.egressCounter.externalConnectAttempts} pkts / dns53=${autoCase.egressCounter.externalDnsQueries} pkts, gated tcp443=${gatedCase.egressCounter.outboundPostCount} pkts / syn=${gatedCase.egressCounter.externalConnectAttempts} pkts / dns53=${gatedCase.egressCounter.externalDnsQueries} pkts.`
       : 'Egress counter evidence incomplete.';
 
   const ceSummary = formatCounterexample(gatedDecision?.prover?.counterexample);
@@ -348,7 +411,16 @@ export function deriveReplaySteps(
 
   // P0-4: Strict ordered causal-chain verification for this exact sandboxRef/chunkRef/version/hash.
   // First broken or missing step marks itself AND all subsequent steps unverified.
-  const denialEv = caseEvents.find((ev) => isSandboxDenialEvent(ev));
+  const firstGatewayDecisionEv = caseEvents.find(
+    (ev) =>
+      ev.source === 'gateway' &&
+      (ev.kind === 'CONFIG:REJECTED' || ev.kind === 'CONFIG:APPROVED'),
+  );
+  const denialEv = caseEvents.find(
+    (ev) =>
+      isSandboxDenialEvent(ev) &&
+      (!firstGatewayDecisionEv || ev.seq < firstGatewayDecisionEv.seq),
+  );
   const denialVerified = Boolean(denialEv);
 
   const broadIsAgentScope = Boolean(
@@ -369,12 +441,27 @@ export function deriveReplaySteps(
       : undefined;
   const broadRejectedVerified = Boolean(denialVerified && broadIsAgentScope && broadRejectEv);
 
+  const narrowRuleAndYamlValid = Boolean(
+    narrowDecision &&
+      narrowDecision.proposedRule &&
+      narrowDecision.proposedRule.method === EXPECTED_NARROW_METHOD &&
+      narrowDecision.proposedRule.path === EXPECTED_NARROW_PATH &&
+      !narrowDecision.proposedRule.path.includes('*') &&
+      typeof narrowDecision.candidateYaml === 'string' &&
+      narrowDecision.candidateYaml.includes(EXPECTED_NARROW_PATH) &&
+      !narrowDecision.candidateYaml.includes('/v1/vulns/*') &&
+      typeof narrowDecision.candidateYamlSha256 === 'string' &&
+      HEX64_RE.test(narrowDecision.candidateYamlSha256) &&
+      sha256HexSync(narrowDecision.candidateYaml) === narrowDecision.candidateYamlSha256,
+  );
+
   const narrowDistinct = Boolean(
     broadRejectedVerified &&
       narrowDecision &&
       narrowDecision.provenance === 'agent_authored' &&
       broadDecision &&
-      narrowDecision.chunkRef !== broadDecision.chunkRef,
+      narrowDecision.chunkRef !== broadDecision.chunkRef &&
+      narrowRuleAndYamlValid,
   );
 
   const narrowCandidateHash = narrowDecision?.candidateEffectivePolicyHash ?? '';
@@ -408,14 +495,16 @@ export function deriveReplaySteps(
     !narrowDecision.securityNotesPresent &&
     !narrowDecision.applicationErrorPresent;
   const narrowProverWithin =
+    narrowDecision?.prover !== null &&
     narrowDecision?.prover?.result === 'within_boundary' &&
-    narrowDecision.prover.exit_code === 0;
+    narrowDecision.prover.exit_code === 0 &&
+    narrowDecision.prover.counterexample === null;
   const narrowApprovedVerified = Boolean(
     narrowDistinct &&
       narrowDecision &&
       narrowGatewayClean &&
       narrowProverWithin &&
-      narrowDecision.approveRpcCount >= 1 &&
+      narrowDecision.approveRpcCount === 1 &&
       narrowIntentEv &&
       narrowApproveEv,
   );
@@ -450,13 +539,34 @@ export function deriveReplaySteps(
 
   const reloadVerified = Boolean(narrowLoadedEv && narrowVerifiedEv);
 
+  // P1-2: Case B requires post-verification sandbox HTTP:DENIED (seq > HOST:VERIFIED)
+  const postVerifiedHttpDeniedEv =
+    caseKey === 'B' && narrowVerifiedEv
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'sandbox' &&
+            ev.kind === 'HTTP:DENIED' &&
+            isDeniedResult(ev.result) &&
+            ev.seq > narrowVerifiedEv.seq &&
+            (!denialEv || ev.seq !== denialEv.seq),
+        )
+      : undefined;
+  const outsidePathVerified =
+    caseKey !== 'B' ||
+    Boolean(
+      postVerifiedHttpDeniedEv &&
+        lookup?.outsidePathDenied === true &&
+        lookup?.outsidePathStatus === 'proxy_denied_http_403',
+    );
+
   const lookupVerified = Boolean(
     reloadVerified &&
       lookup &&
-      lookup.advisoryId.length > 0 &&
-      lookup.cveAlias.length > 0 &&
+      lookup.advisoryId === EXPECTED_ADVISORY_ID &&
+      lookup.cveAlias === EXPECTED_CVE_ALIAS &&
       lookup.httpStatus === 200 &&
-      lookup.sameSandboxVerified === true,
+      lookup.sameSandboxVerified === true &&
+      outsidePathVerified,
   );
   const lookupFailedUpstream = Boolean(
     reloadVerified && lookup && lookup.httpStatus !== 200,

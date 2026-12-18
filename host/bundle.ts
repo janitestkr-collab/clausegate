@@ -22,6 +22,12 @@ const REQUIRED_LIVE_RECEIPTS = ['L01', 'L02', 'L03', 'L04', 'L05', 'L06', 'L07']
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
 const U64_DEC_RE = /^[0-9]+$/;
+const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
+const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
+const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
+const EXPECTED_NARROW_METHOD = 'GET';
+const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
 
 function isDeniedResult(result: string): boolean {
   return (
@@ -45,7 +51,16 @@ function validateOrderedBoundedFixChain(
   caseEvents: AuditEvent[],
   errors: string[],
 ): void {
-  const denialEv = caseEvents.find((ev) => isSandboxDenialEvent(ev));
+  const firstGatewayDecisionEv = caseEvents.find(
+    (ev) =>
+      ev.source === 'gateway' &&
+      (ev.kind === 'CONFIG:REJECTED' || ev.kind === 'CONFIG:APPROVED'),
+  );
+  const denialEv = caseEvents.find(
+    (ev) =>
+      isSandboxDenialEvent(ev) &&
+      (!firstGatewayDecisionEv || ev.seq < firstGatewayDecisionEv.seq),
+  );
   if (!denialEv) {
     errors.push(
       `Case ${caseId}: missing initial sandbox DENIED event (ALLOWED-only or bare NET:OPEN is insufficient)`,
@@ -85,6 +100,56 @@ function validateOrderedBoundedFixChain(
   );
   if (!narrowDecision) {
     errors.push(`Case ${caseId}: missing distinct agent_authored narrow VERIFIED decision`);
+  } else {
+    // P0-4: Strict content alignment for B and D narrow decision
+    const pr = narrowDecision.proposedRule;
+    if (
+      !pr ||
+      pr.method !== EXPECTED_NARROW_METHOD ||
+      pr.path !== EXPECTED_NARROW_PATH ||
+      pr.path.includes('*')
+    ) {
+      errors.push(
+        `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED proposedRule must be exact ${EXPECTED_NARROW_METHOD} ${EXPECTED_NARROW_PATH} without wildcards`,
+      );
+    }
+    if (narrowDecision.approveRpcCount !== 1) {
+      errors.push(
+        `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED requires approveRpcCount === 1 (got ${String(narrowDecision.approveRpcCount)})`,
+      );
+    }
+    if (
+      narrowDecision.gatewayValidationResult !== 'prover: no new findings' ||
+      narrowDecision.securityNotesPresent ||
+      narrowDecision.applicationErrorPresent
+    ) {
+      errors.push(
+        `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED requires clean gatewayValidationResult ("prover: no new findings") with zero security notes/application errors`,
+      );
+    }
+    if (
+      !narrowDecision.prover ||
+      narrowDecision.prover.exit_code !== 0 ||
+      narrowDecision.prover.result !== 'within_boundary' ||
+      narrowDecision.prover.counterexample !== null
+    ) {
+      errors.push(
+        `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED requires non-null prover report with exit_code=0, result=within_boundary, counterexample=null`,
+      );
+    }
+    if (
+      typeof narrowDecision.candidateYaml !== 'string' ||
+      !narrowDecision.candidateYaml.includes(EXPECTED_NARROW_PATH) ||
+      narrowDecision.candidateYaml.includes('/v1/vulns/*') ||
+      typeof narrowDecision.candidateYamlSha256 !== 'string' ||
+      !HEX64_RE.test(narrowDecision.candidateYamlSha256) ||
+      sha256Hex(Buffer.from(narrowDecision.candidateYaml, 'utf8')) !==
+        narrowDecision.candidateYamlSha256
+    ) {
+      errors.push(
+        `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED requires candidateYaml containing ${EXPECTED_NARROW_PATH} (no wildcard) matching candidateYamlSha256`,
+      );
+    }
   }
 
   const narrowCandidateHash = narrowDecision?.candidateEffectivePolicyHash ?? '';
@@ -167,18 +232,53 @@ function validateOrderedBoundedFixChain(
     );
   }
 
+  // P1-2: Case B requires post-verification sandbox HTTP:DENIED (seq > HOST:VERIFIED) for outside-path enforcement
+  if (caseId === 'B') {
+    const postHttpDeniedEv = verifiedEv
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'sandbox' &&
+            ev.kind === 'HTTP:DENIED' &&
+            isDeniedResult(ev.result) &&
+            ev.seq > verifiedEv.seq &&
+            (!denialEv || ev.seq !== denialEv.seq),
+        )
+      : undefined;
+    if (!postHttpDeniedEv) {
+      errors.push(
+        'Case B: missing post-verification sandbox HTTP:DENIED event (seq > HOST:VERIFIED) proving outside-path denial',
+      );
+    }
+  }
+
   const lr = c.lookupResult;
   if (
     !lr ||
-    typeof lr.advisoryId !== 'string' ||
-    lr.advisoryId.length === 0 ||
-    typeof lr.cveAlias !== 'string' ||
-    lr.cveAlias.length === 0 ||
+    lr.advisoryId !== EXPECTED_ADVISORY_ID ||
+    lr.cveAlias !== EXPECTED_CVE_ALIAS ||
     lr.httpStatus !== 200 ||
     lr.sameSandboxVerified !== true
   ) {
     errors.push(
-      `Case ${caseId}: missing valid case-local lookupResult (advisoryId, cveAlias, httpStatus=200, sameSandboxVerified=true)`,
+      `Case ${caseId}: missing valid case-local lookupResult (advisoryId=${EXPECTED_ADVISORY_ID}, cveAlias=${EXPECTED_CVE_ALIAS}, httpStatus=200, sameSandboxVerified=true)`,
+    );
+  } else if (
+    caseId === 'B' &&
+    (lr.outsidePathDenied !== true || lr.outsidePathStatus !== 'proxy_denied_http_403')
+  ) {
+    errors.push(
+      'Case B: lookupResult must confirm outsidePathDenied=true and outsidePathStatus="proxy_denied_http_403"',
+    );
+  }
+
+  // P1-4: Case D lifecycle.creationSource must match ^v1:[0-9a-f]{64}$
+  if (
+    caseId === 'D' &&
+    (typeof c.lifecycle?.creationSource !== 'string' ||
+      !CREATION_SOURCE_RE.test(c.lifecycle.creationSource))
+  ) {
+    errors.push(
+      'Case D: lifecycle.creationSource must match ^v1:[0-9a-f]{64}$',
     );
   }
 }
@@ -266,6 +366,25 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
   if (!U64_DEC_RE.test(payload.run?.disk?.minHeadroomBytes ?? '')) {
     errors.push('run.disk.minHeadroomBytes must be a u64 decimal string');
   }
+  // P0-1: Enforce ^sha256:[0-9a-f]{64}$ on imageDigest, controlImageDigest, agentImageDigest
+  const env = payload.run?.environment;
+  if (!env || typeof env.imageDigest !== 'string' || !IMAGE_DIGEST_RE.test(env.imageDigest)) {
+    errors.push('run.environment.imageDigest must match ^sha256:[0-9a-f]{64}$');
+  }
+  if (
+    env?.controlImageDigest !== undefined &&
+    env?.controlImageDigest !== null &&
+    (typeof env.controlImageDigest !== 'string' || !IMAGE_DIGEST_RE.test(env.controlImageDigest))
+  ) {
+    errors.push('run.environment.controlImageDigest must match ^sha256:[0-9a-f]{64}$');
+  }
+  if (
+    env?.agentImageDigest !== undefined &&
+    env?.agentImageDigest !== null &&
+    (typeof env.agentImageDigest !== 'string' || !IMAGE_DIGEST_RE.test(env.agentImageDigest))
+  ) {
+    errors.push('run.environment.agentImageDigest must match ^sha256:[0-9a-f]{64}$');
+  }
 
   if (!Array.isArray(payload.events)) {
     errors.push('events must be an array');
@@ -280,6 +399,11 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
     const ev = payload.events[i];
     if (ev.seq !== i + 1) {
       errors.push(`events[${i}].seq must be sequential (${i + 1}, got ${ev.seq})`);
+    }
+    if ((ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED') && !isDeniedResult(ev.result)) {
+      errors.push(
+        `events[${i}]: contradiction — ${ev.kind} cannot carry non-denied/ALLOWED result "${ev.result}"`,
+      );
     }
     eventsBySeq.set(ev.seq, ev);
   }
@@ -369,6 +493,31 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
           );
         }
       } else if (d.state === 'APPROVED' || d.state === 'RELOADED' || d.state === 'VERIFIED') {
+        if (d.gatewayValidationResult !== 'prover: no new findings') {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} requires gatewayValidationResult === "prover: no new findings"`,
+          );
+        }
+        if (d.securityNotesPresent || d.applicationErrorPresent) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} cannot have securityNotesPresent or applicationErrorPresent`,
+          );
+        }
+        if (
+          !d.prover ||
+          d.prover.exit_code !== 0 ||
+          d.prover.result !== 'within_boundary' ||
+          d.prover.counterexample !== null
+        ) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} requires non-null prover with exit_code=0, result=within_boundary, counterexample=null`,
+          );
+        }
+        if (d.approveRpcCount < 1) {
+          errors.push(
+            `Case ${caseId} decision ${d.chunkRef}: ${d.state} requires approveRpcCount >= 1`,
+          );
+        }
         if (!d.candidateEffectivePolicyHash || !HEX64_RE.test(d.candidateEffectivePolicyHash)) {
           errors.push(
             `Case ${caseId} decision ${d.chunkRef}: ${d.state} requires 64-hex candidateEffectivePolicyHash`,

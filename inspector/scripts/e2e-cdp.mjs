@@ -457,7 +457,7 @@ async function run() {
           ctaHeight: ctaRect ? Math.round(ctaRect.height) : 0,
           ctaBottom: ctaRect ? Math.round(ctaRect.bottom) : 0,
           hasRecordedInCi: bodyText.includes('Recorded in CI'),
-          hasMeasuredZeroEgress: bodyText.includes('0 measured packets to example.com (TCP/443: 0 · SYN: 0 · DNS/53: 0'),
+          hasMeasuredZeroEgress: bodyText.includes('0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts'),
           hasScopeLine: bodyText.includes('The browser replays recorded checks. It cannot grant access.'),
         };
       })()`);

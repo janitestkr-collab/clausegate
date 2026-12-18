@@ -463,7 +463,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.equal(split.gatedOutcome, 'Rejected');
     assert.equal(
       split.egressStatement,
-      '0 measured packets to example.com (TCP/443: 0 · SYN: 0 · DNS/53: 0 · iptables-CG_EGRESS_AUDIT).',
+      '0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts · iptables-CG_EGRESS_AUDIT).',
     );
 
     const stepsB = replayMod.deriveReplaySteps(fixtureObj, 'B');
@@ -623,7 +623,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       sha256: fixtureObj.sha256,
     });
     assert.equal(
-      split.egressStatement.includes('0 measured packets to example.com'),
+      split.egressStatement.includes('0 measured egress packets'),
       false,
       'Must not claim zero measured packets when DNS counter > 0',
     );
@@ -718,5 +718,90 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     const badCeBundle = await resealBundle(badCe);
     const resBad = await verifierMod.verifyEvidenceBundle(JSON.stringify(badCeBundle), { origin: 'local' });
     assert.equal(resBad.ok, false);
+  });
+
+  it('R3 P0-1, P0-4, P1-1, P1-2, P1-5: verifier & replay enforce image digest format, strict B/D narrow + lookup content, post-verification HTTP:DENIED, packet units, and liveReceipts/disk.jobs allowlists', async () => {
+    // 1. P0-1: invalid imageDigest / controlImageDigest / agentImageDigest rejected
+    const badImg = structuredClone(fixtureObj.payload);
+    badImg.run.environment.imageDigest = 'invalid';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(badImg)), { origin: 'local' })).ok,
+      false,
+    );
+    const badCtrlImg = structuredClone(fixtureObj.payload);
+    badCtrlImg.run.environment.controlImageDigest = 'cg-sandbox:latest';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(badCtrlImg)), { origin: 'local' })).ok,
+      false,
+    );
+
+    // 2. P0-4: D.lookupResult.advisoryId changed to another GHSA -> rejected in COMPLETE, unverified Step 8 in INCOMPLETE
+    const wrongDAdv = structuredClone(fixtureObj.payload);
+    wrongDAdv.cases.D.lookupResult.advisoryId = 'GHSA-1111-2222-3333';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(wrongDAdv)), { origin: 'local' })).ok,
+      false,
+    );
+    wrongDAdv.checks.completeness = 'INCOMPLETE';
+    const wrongDAdvSteps = replayMod.deriveReplaySteps(await resealBundle(wrongDAdv), 'D');
+    assert.equal(wrongDAdvSteps[7].outcomeKind, 'uncertain');
+    assert.notEqual(wrongDAdvSteps[7].label, 'HTTP 200');
+
+    // 3. P0-4: B narrow proposedRule.path changed to /v1/vulns/* -> rejected in COMPLETE, Steps 4..8 unverified in INCOMPLETE
+    const wildB = structuredClone(fixtureObj.payload);
+    wildB.cases.B.decisions[1].proposedRule.path = '/v1/vulns/*';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(wildB)), { origin: 'local' })).ok,
+      false,
+    );
+    wildB.checks.completeness = 'INCOMPLETE';
+    const wildBSteps = replayMod.deriveReplaySteps(await resealBundle(wildB), 'B');
+    for (let idx = 3; idx <= 7; idx += 1) {
+      assert.equal(wildBSteps[idx].outcomeKind, 'uncertain', `B step ${idx + 1} must be unverified for wildcard narrow rule`);
+      assert.notEqual(wildBSteps[idx].label, 'HTTP 200');
+    }
+
+    // 4. P1-2: Case B post-verification HTTP:DENIED changed to ALLOWED or removed -> rejected in COMPLETE, Step 8 unverified in INCOMPLETE
+    const allowedPostB = structuredClone(fixtureObj.payload);
+    const postEv = allowedPostB.events.find((e) => e.sandboxRef === 'sb-03' && e.kind === 'HTTP:DENIED');
+    postEv.result = 'ALLOWED';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(allowedPostB)), { origin: 'local' })).ok,
+      false,
+    );
+
+    const noPostB = structuredClone(fixtureObj.payload);
+    noPostB.events = noPostB.events.filter((e) => !(e.sandboxRef === 'sb-03' && e.kind === 'HTTP:DENIED'));
+    noPostB.events.forEach((e, i) => { e.seq = i + 1; });
+    for (const c of Object.values(noPostB.cases)) {
+      c.eventSeqs = noPostB.events.filter((e) => e.sandboxRef === c.sandboxRef).map((e) => e.seq);
+    }
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(noPostB)), { origin: 'local' })).ok,
+      false,
+    );
+    noPostB.checks.completeness = 'INCOMPLETE';
+    const noPostBSteps = replayMod.deriveReplaySteps(await resealBundle(noPostB), 'B');
+    assert.equal(noPostBSteps[7].outcomeKind, 'uncertain');
+    assert.notEqual(noPostBSteps[7].label, 'HTTP 200');
+
+    // 5. P1-1: Split-Gate egress statement uses exact measured packet units and never labels TCP/443 packets "HTTP POSTs"
+    const split = replayMod.deriveSplitGateModel(fixtureObj);
+    assert.match(split.egressStatement, /TCP\/443: 0 pkts/);
+    assert.equal(/HTTP POSTs/i.test(split.egressStatement), false);
+
+    // 6. P1-5: syntheticExtra rejected in checks.liveReceipts and run.disk.jobs
+    const extraReceipt = structuredClone(fixtureObj.payload);
+    extraReceipt.checks.liveReceipts.syntheticExtra = 'PASS';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(extraReceipt)), { origin: 'local' })).ok,
+      false,
+    );
+    const extraJob = structuredClone(fixtureObj.payload);
+    extraJob.run.disk.jobs.syntheticExtra = structuredClone(extraJob.run.disk.jobs.control);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(extraJob)), { origin: 'local' })).ok,
+      false,
+    );
   });
 });

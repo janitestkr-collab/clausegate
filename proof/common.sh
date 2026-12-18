@@ -112,7 +112,7 @@ cg_stop_disk_monitor_and_summarize() {
   node "${CG_COMMON_DIR}/disk-summarize.mjs" "$log_file" "$checkpoints_file" "$summary_out"
 }
 
-# P0-1: Require valid image-meta.json with non-empty imageDigest and 64-hex curlSha256
+# P0-1: Require valid image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest and 64-hex curlSha256
 cg_require_image_meta() {
   local meta_file="$1"
   if [[ ! -f "$meta_file" ]]; then
@@ -120,10 +120,10 @@ cg_require_image_meta() {
     return 1
   fi
   local digest curl_sha
-  digest="$(jq -r '.imageDigest // ""' "$meta_file")"
+  digest="$(jq -r '.imageDigest // ""' "$meta_file" | tr '[:upper:]' '[:lower:]')"
   curl_sha="$(jq -r '.curlSha256 // ""' "$meta_file" | tr '[:upper:]' '[:lower:]')"
-  if [[ -z "$digest" ]]; then
-    echo "FAIL (P0-1): missing imageDigest in ${meta_file}" >&2
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): invalid or missing ^sha256:[0-9a-f]{64}$ imageDigest in ${meta_file} (got=${digest})" >&2
     return 1
   fi
   if [[ ! "$curl_sha" =~ ^[0-9a-f]{64}$ ]]; then
@@ -131,6 +131,39 @@ cg_require_image_meta() {
     return 1
   fi
   printf '%s\n' "$curl_sha"
+}
+
+# P0-1: Extract validated ^sha256:[0-9a-f]{64}$ imageDigest from image-meta.json
+cg_get_image_digest() {
+  local meta_file="$1"
+  if [[ ! -f "$meta_file" ]]; then
+    echo "FAIL (P0-1): required image metadata missing: ${meta_file}" >&2
+    return 1
+  fi
+  local digest
+  digest="$(jq -r '.imageDigest // ""' "$meta_file" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): invalid or missing ^sha256:[0-9a-f]{64}$ imageDigest in ${meta_file} (got=${digest})" >&2
+    return 1
+  fi
+  printf '%s\n' "$digest"
+}
+
+# P0-1: Verify running sandbox's immutable container image ID/digest (Docker or OpenShell k3s/containerd runtime — never tag-only)
+cg_verify_sandbox_image() {
+  local sb_name="$1"
+  local expected_digest="$2"
+  local expected_lower
+  expected_lower="$(printf '%s' "$expected_digest" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$expected_lower" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): expected imageDigest is not valid ^sha256:[0-9a-f]{64}$ (got=${expected_digest})" >&2
+    return 1
+  fi
+  node "${CG_REPO_ROOT}/dist/host/cli.js" verify-sandbox-image \
+    --sandbox "$sb_name" \
+    --expected-image-digest "$expected_lower" \
+    --gateway "${OPENSHELL_GATEWAY_URL}" \
+    --mtls-dir "${CG_MTLS_DIR}"
 }
 
 # P0-1: Verify live in-sandbox /usr/bin/curl realpath and SHA-256 match image-meta.json
@@ -260,9 +293,17 @@ cg_build_sandbox_image() {
   local meta_out="$2"
   docker build -q -f "${repo_root}/sandbox/Dockerfile" -t "${CG_IMAGE_TAG}" "${repo_root}"
   local image_id curl_sha tool_sha
-  image_id="$(docker image inspect --format '{{.Id}}' "${CG_IMAGE_TAG}")"
-  curl_sha="$(docker run --rm --entrypoint /usr/bin/sha256sum "${CG_IMAGE_TAG}" /usr/bin/curl | awk '{print $1}')"
-  tool_sha="$(docker run --rm --entrypoint /usr/bin/sha256sum "${CG_IMAGE_TAG}" /usr/local/bin/cg-advisory | awk '{print $1}')"
+  image_id="$(docker image inspect --format '{{.Id}}' "${CG_IMAGE_TAG}" | tr '[:upper:]' '[:lower:]')"
+  curl_sha="$(docker run --rm --entrypoint /usr/bin/sha256sum "${CG_IMAGE_TAG}" /usr/bin/curl | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  tool_sha="$(docker run --rm --entrypoint /usr/bin/sha256sum "${CG_IMAGE_TAG}" /usr/local/bin/cg-advisory | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): built image ID does not match ^sha256:[0-9a-f]{64}$ (got=${image_id})" >&2
+    return 1
+  fi
+  if [[ ! "$curl_sha" =~ ^[0-9a-f]{64}$ || ! "$tool_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): invalid 64-hex curlSha256 or toolSha256 from built image" >&2
+    return 1
+  fi
 
   jq -n \
     --arg imageDigest "$image_id" \

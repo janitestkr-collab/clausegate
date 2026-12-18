@@ -103,9 +103,9 @@ if (( FREE_START < 9000000000 )); then
   exit 1
 fi
 
-# P0-1: Require valid image-meta.json with non-empty imageDigest and 64-hex curlSha256
+# P0-1: Require valid image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest and 64-hex curlSha256
 CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
-EXPECTED_IMAGE_DIGEST="$(jq -r '.imageDigest // ""' "${OUT_DIR}/image-meta.json")"
+EXPECTED_IMAGE_DIGEST="$(cg_get_image_digest "${OUT_DIR}/image-meta.json")"
 
 TRANSCRIPT_RAW="$(mktemp)"
 
@@ -309,28 +309,25 @@ TRANSCRIPT_RAW="$(mktemp)"
           const providers = await a.listSandboxProviders("default", added.name).catch(() => []);
           const ann = meta?.annotations ?? {};
           const lbl = meta?.labels ?? {};
+          // P1-4: Strictly require exact key openclaw.ai/creation-source matching ^v1:[0-9a-f]{64}$
+          const CREATION_SOURCE_KEY = "openclaw.ai/creation-source";
+          const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
           let creationSource = null;
           let creationSourceKey = null;
           for (const src of [ann, lbl]) {
-            for (const [k, v] of Object.entries(src)) {
-              if (!v) continue;
-              const kl = k.toLowerCase();
-              if (kl.includes("creation-source") || kl.includes("creation_source") || kl.includes("created-by") || kl.includes("managed-by") || kl.includes("managed_by") || kl.includes("openclaw") || kl === "source") {
-                creationSource = v;
-                creationSourceKey = k;
+            if (Object.prototype.hasOwnProperty.call(src, CREATION_SOURCE_KEY)) {
+              const cand = String(src[CREATION_SOURCE_KEY] ?? "").trim();
+              if (CREATION_SOURCE_RE.test(cand)) {
+                creationSource = cand;
+                creationSourceKey = CREATION_SOURCE_KEY;
                 break;
               }
             }
-            if (creationSource) break;
           }
-          // P0-1: Require non-empty sandbox image metadata matching expected image tag or digest
+          // P0-1: Validate expectedImageDigest format here; immutable running container digest is verified via cg_verify_sandbox_image + watch-daemon (never tag-only)
           const imageStr = typeof meta?.image === "string" ? meta.image.trim() : "";
-          const imageOk =
-            imageStr.length > 0 &&
-            (imageStr === expectedImage ||
-              imageStr.endsWith("/" + expectedImage) ||
-              (expectedImageDigest && imageStr === expectedImageDigest));
-          if (providers.length === 0 && imageOk && (creationSource || added.name.startsWith("oc-"))) {
+          const expectedDigestOk = /^sha256:[0-9a-f]{64}$/.test(expectedImageDigest);
+          if (providers.length === 0 && expectedDigestOk && imageStr.length > 0 && creationSourceKey === CREATION_SOURCE_KEY && creationSource) {
             const record = {
               createdAtUtc: meta?.createdAtUtc || (added.createdAtMs ? new Date(added.createdAtMs).toISOString() : new Date().toISOString()),
               creationSource,
@@ -358,7 +355,8 @@ TRANSCRIPT_RAW="$(mktemp)"
       fi
       sleep 0.5
     done
-    # P0-1: Verify live in-sandbox /usr/bin/curl SHA-256 matches agent/image-meta.json before running watch-daemon
+    # P0-1: Verify running sandbox immutable image ID/digest AND live /usr/bin/curl SHA-256 match agent/image-meta.json before watch-daemon
+    cg_verify_sandbox_image "${NEW_NAME}" "${EXPECTED_IMAGE_DIGEST}"
     cg_verify_sandbox_curl "${NEW_NAME}" "${CURL_SHA256}"
     node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
       --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -369,6 +367,7 @@ TRANSCRIPT_RAW="$(mktemp)"
       --mode D \
       --run-id run1 \
       --expected-curl-sha256 "${CURL_SHA256}" \
+      --expected-image-digest "${EXPECTED_IMAGE_DIGEST}" \
       --timeout-secs 135 \
       --out "${OUT_DIR}/case-d-daemon.json"
   ) &
@@ -424,7 +423,7 @@ TRANSCRIPT_RAW="$(mktemp)"
       const d = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
       const rows = Array.isArray(d) ? d : (d.sessions || d.items || d.rows || []);
       const hit = rows.find((r) =>
-        r && (r.sessionId === sid || r.session_id === sid || r.id === sid || (typeof r.key === "string" && r.key.includes(sid)) || JSON.stringify(r).includes(sid))
+        r && (r.sessionId === sid || r.session_id === sid || r.id === sid || (typeof r.key === "string" && r.key.includes(sid)))
       );
       if (hit && typeof hit.key === "string") console.log(hit.key);
     } catch {}
@@ -509,7 +508,7 @@ PYEOF
 
     const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const sessionId = process.argv[2];
-    const model = process.argv[3];
+    const expectedModel = process.argv[3];
     const outPath = process.argv[4];
     const manifestSha = process.argv[5];
     const openclawHome = process.argv[6];
@@ -517,6 +516,7 @@ PYEOF
     const sandboxMetaPath = process.argv[8];
     const daemonJsonPath = process.argv[9];
     const destroyedAtUtc = process.argv[10];
+    const sessionKeyForRpc = process.argv[15] || "";
 
     // 1. Verify plugin inspect runtime registration
     const pluginInspect = JSON.parse(fs.readFileSync(pluginInspectPath, "utf8"));
@@ -526,12 +526,22 @@ PYEOF
       process.exit(1);
     }
 
-    // 2. Verify real creation-source annotation from sandbox metadata
+    // 2. P0-1 & P1-4: Verify runtime image digest AND exact openclaw.ai/creation-source (^v1:[0-9a-f]{64}$)
+    const CREATION_SOURCE_KEY = "openclaw.ai/creation-source";
+    const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
     const sbMeta = JSON.parse(fs.readFileSync(sandboxMetaPath, "utf8"));
     const daemonJson = JSON.parse(fs.readFileSync(daemonJsonPath, "utf8"));
+    if (daemonJson.imageDigestVerified !== true) {
+      console.error("FAIL (P0-1): Case D missing verified runtime imageDigestVerified=true");
+      process.exit(1);
+    }
+    const creationSourceKey = sbMeta.creationSourceKey || daemonJson.creationSourceKey || null;
     const creationSource = sbMeta.creationSource || daemonJson.creationSource || null;
-    if (!creationSource || typeof creationSource !== "string") {
-      console.error("FAIL: Case D sandbox missing real creation-source annotation/label in metadata:", sbMeta);
+    if (creationSourceKey !== CREATION_SOURCE_KEY || typeof creationSource !== "string" || !CREATION_SOURCE_RE.test(creationSource)) {
+      console.error("FAIL (P1-4): Case D sandbox missing exact openclaw.ai/creation-source matching ^v1:[0-9a-f]{64}$:", {
+        creationSourceKey,
+        creationSource,
+      });
       process.exit(1);
     }
 
@@ -552,7 +562,33 @@ PYEOF
       process.exit(1);
     }
 
-    // 5. Inspect OpenClaw session JSONL strictly matched to sessionId (P1-4: NO fallback to unrelated files)
+    // 5. P1-4: Filter OpenClaw session JSONL strictly PER-LINE for sessionId (NEVER merge entire file on single-line match)
+    const extractLineSessionIds = (obj) => {
+      const ids = [];
+      if (!obj || typeof obj !== "object") return ids;
+      for (const k of ["sessionId", "session_id", "sessionKey", "session_key"]) {
+        if (typeof obj[k] === "string" && obj[k].trim()) ids.push(obj[k].trim());
+      }
+      if (obj.type === "session" && typeof obj.id === "string" && obj.id.trim()) {
+        ids.push(obj.id.trim());
+      }
+      if (obj.session && typeof obj.session === "object") {
+        for (const k of ["id", "sessionId", "key"]) {
+          if (typeof obj.session[k] === "string" && obj.session[k].trim()) ids.push(obj.session[k].trim());
+        }
+      }
+      if (obj.meta && typeof obj.meta === "object") {
+        for (const k of ["sessionId", "session_id", "sessionKey"]) {
+          if (typeof obj.meta[k] === "string" && obj.meta[k].trim()) ids.push(obj.meta[k].trim());
+        }
+      }
+      return ids;
+    };
+    const idMatchesTarget = (val) =>
+      val === sessionId ||
+      (sessionKeyForRpc && val === sessionKeyForRpc) ||
+      (val.includes(sessionId) && val.startsWith("agent:"));
+
     const collectJsonlRecords = (rootDir) => {
       const matched = [];
       const files = [];
@@ -565,18 +601,30 @@ PYEOF
             files.push(ent.name);
             const rawLines = fs.readFileSync(full, "utf8").split("\n").map((l) => l.trim()).filter(Boolean);
             const parsedLines = [];
-            let fileBelongsToSession = ent.name.includes(sessionId);
             for (const t of rawLines) {
               try {
                 const obj = JSON.parse(t);
-                parsedLines.push(obj);
-                if (obj?.id === sessionId || obj?.sessionId === sessionId || obj?.session_id === sessionId) {
-                  fileBelongsToSession = true;
-                }
+                if (obj && typeof obj === "object") parsedLines.push(obj);
               } catch {}
             }
-            if (fileBelongsToSession) {
-              matched.push(...parsedLines);
+            const isDedicatedSessionFile =
+              ent.name === `${sessionId}.jsonl` &&
+              parsedLines.length > 0 &&
+              parsedLines[0]?.type === "session" &&
+              parsedLines[0]?.id === sessionId &&
+              parsedLines.every((lineObj) => {
+                const lineIds = extractLineSessionIds(lineObj);
+                return lineIds.length === 0 || lineIds.every((id) => idMatchesTarget(id));
+              });
+            for (const obj of parsedLines) {
+              const lineIds = extractLineSessionIds(obj);
+              if (lineIds.length > 0) {
+                if (lineIds.some((id) => idMatchesTarget(id)) && lineIds.every((id) => idMatchesTarget(id))) {
+                  matched.push(obj);
+                }
+              } else if (isDedicatedSessionFile) {
+                matched.push(obj);
+              }
             }
           }
         }
@@ -593,6 +641,78 @@ PYEOF
     const rpcHistory = readJsonSafe(process.argv[12]);
     const rpcSessionGet = readJsonSafe(process.argv[13]);
     const rpcSessions = readJsonSafe(process.argv[14]);
+    const matchedSessionRows = (() => {
+      if (!rpcSessions) return [];
+      const rows = Array.isArray(rpcSessions) ? rpcSessions : (rpcSessions.sessions || rpcSessions.items || rpcSessions.rows || []);
+      return rows.filter((r) =>
+        r && (r.sessionId === sessionId || r.session_id === sessionId || r.id === sessionId || (typeof r.key === "string" && r.key.includes(sessionId)))
+      );
+    })();
+
+    // P1-4: Extract & verify executed model strictly from OpenClaw response/session metadata (NEVER CLI arg echo)
+    const expectedBareModel = expectedModel.includes("/") ? expectedModel.slice(expectedModel.indexOf("/") + 1) : expectedModel;
+    const expectedProvider = expectedModel.includes("/") ? expectedModel.slice(0, expectedModel.indexOf("/")) : "";
+    const observedModels = new Set();
+    const collectObservedModels = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) collectObservedModels(item);
+        return;
+      }
+      const rawModel = typeof node.model === "string" ? node.model.trim() : (typeof node.modelId === "string" ? node.modelId.trim() : "");
+      const rawProvider =
+        typeof node.provider === "string"
+          ? node.provider.trim()
+          : typeof node.modelProvider === "string"
+            ? node.modelProvider.trim()
+            : typeof node.api === "string"
+              ? node.api.trim()
+              : "";
+      if (rawModel) {
+        if (rawModel.includes("/")) {
+          observedModels.add(rawModel);
+        } else if (rawProvider) {
+          observedModels.add(`${rawProvider}/${rawModel}`);
+        } else if (rawModel === expectedBareModel) {
+          observedModels.add(`${expectedProvider}/${rawModel}`);
+        } else {
+          observedModels.add(rawModel);
+        }
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === "object") collectObservedModels(val);
+      }
+    };
+
+    const rawMatchesSession = (() => {
+      const sids = [
+        raw?.sessionId,
+        raw?.session_id,
+        raw?.result?.sessionId,
+        raw?.result?.meta?.sessionId,
+        raw?.result?.meta?.agentMeta?.sessionId,
+        raw?.meta?.sessionId,
+      ].filter((x) => typeof x === "string");
+      return sids.includes(sessionId) || (sids.length === 0 && JSON.stringify(raw).includes(sessionId));
+    })();
+
+    collectObservedModels(rpcSessionGet);
+    collectObservedModels(rpcHistory);
+    collectObservedModels(matchedSessionRows);
+    collectObservedModels(sessionRecords);
+    collectObservedModels(sqliteDump.records);
+    if (rawMatchesSession) {
+      collectObservedModels(raw);
+    }
+
+    const verifiedObservedModel = [...observedModels].find((m) => m === expectedModel) ?? null;
+    if (!verifiedObservedModel) {
+      console.error("FAIL (P1-4): could not verify executed model from OpenClaw response/session metadata (refusing CLI arg echo)", {
+        expectedModel,
+        observedModels: [...observedModels],
+      });
+      process.exit(1);
+    }
 
     // P1-4: Require matching non-empty toolCallId on BOTH the exec call AND the tool result
     const execCallIds = new Set();
@@ -631,7 +751,6 @@ PYEOF
     inspectNodeForTool(rpcSessionGet);
     inspectNodeForTool(sqliteDump.records);
     inspectNodeForTool(sessionRecords);
-    const rawMatchesSession = JSON.stringify(raw).includes(sessionId);
     if (rawMatchesSession) {
       inspectNodeForTool(raw);
     }
@@ -639,7 +758,7 @@ PYEOF
     const execToolCallId = [...execCallIds].find((id) => execResultCallIds.has(id)) ?? null;
     const execToolOutputVerified = execToolCallId !== null;
 
-    const diagSummary = `jsonlFiles=${jsonlFileCount} jsonlRecs=${sessionRecords.length} sqliteDbs=${sqliteDump.db_files.length} sqliteTables=${sqliteDump.tables.length} sqliteRecs=${sqliteDump.records.length} hasHistory=${Boolean(rpcHistory && Object.keys(rpcHistory).length)} hasSessionGet=${Boolean(rpcSessionGet && Object.keys(rpcSessionGet).length)} hasSessions=${Boolean(rpcSessions && Object.keys(rpcSessions).length)} callIds=${execCallIds.size} resultIds=${execResultCallIds.size}`;
+    const diagSummary = `jsonlFiles=${jsonlFileCount} jsonlRecs=${sessionRecords.length} sqliteDbs=${sqliteDump.db_files.length} sqliteTables=${sqliteDump.tables.length} sqliteRecs=${sqliteDump.records.length} hasHistory=${Boolean(rpcHistory && Object.keys(rpcHistory).length)} hasSessionGet=${Boolean(rpcSessionGet && Object.keys(rpcSessionGet).length)} hasSessions=${Boolean(rpcSessions && Object.keys(rpcSessions).length)} callIds=${execCallIds.size} resultIds=${execResultCallIds.size} observedModels=${[...observedModels].join(",")}`;
     if (!execToolCallId || !execToolOutputVerified) {
       console.error("FAIL (P1-4): Case D requires matching non-empty toolCallId on both exec call and result (" + diagSummary + ")");
       process.exit(1);
@@ -647,12 +766,14 @@ PYEOF
 
     const p = new Pseudonymizer();
     const out = {
-      model,
+      model: verifiedObservedModel,
+      modelVerifiedFromSession: true,
       ollamaManifestSha256: manifestSha,
       sessionRef: p.pseudonymize("session", sessionId),
       toolCallId: p.pseudonymize("chunk", execToolCallId).replace(/^chunk-/, "call-"),
       execToolOutputVerified: true,
       pluginVerified: true,
+      creationSourceKey,
       creationSource,
       createdAtUtc: daemonJson.createdAtUtc || sbMeta.createdAtUtc,
       destroyedAtUtc,
@@ -661,8 +782,8 @@ PYEOF
       sanitizedOutput: sanitizeTranscriptText(replyText, 512),
     };
     fs.writeFileSync(outPath, JSON.stringify(out, null, 2) + "\n");
-    console.log("CASE_D_TRACE_VERIFIED=OK session=" + out.sessionRef + " toolCall=" + out.toolCallId + " creationSource=" + out.creationSource);
-  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}" "${OPENCLAW_HOME_DIR}" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/detected-sandbox-meta.json" "${OUT_DIR}/case-d-daemon.json" "${D_DESTROYED_UTC}" "${SQLITE_DUMP}" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json"
+    console.log("CASE_D_TRACE_VERIFIED=OK session=" + out.sessionRef + " toolCall=" + out.toolCallId + " model=" + out.model + " creationSource=" + out.creationSource);
+  ' "${OUT_DIR}/agent-raw-result.json" "${SESSION_ID}" "ollama/${OLLAMA_MODEL}" "${OUT_DIR}/case-d-session.json" "${MANIFEST_SHA}" "${OPENCLAW_HOME_DIR}" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/detected-sandbox-meta.json" "${OUT_DIR}/case-d-daemon.json" "${D_DESTROYED_UTC}" "${SQLITE_DUMP}" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json" "${SESSION_KEY_FOR_RPC}"
   rm -f "${SQLITE_DUMP}" "${OUT_DIR}/agent-raw-result.json" "${OUT_DIR}/plugin-inspect.json" "${OUT_DIR}/openclaw-history.json" "${OUT_DIR}/openclaw-session-get.json" "${OUT_DIR}/openclaw-sessions.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 

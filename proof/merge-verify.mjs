@@ -11,6 +11,13 @@ import { sha256Hex } from '../dist/host/jcs.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
+const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const CREATION_SOURCE_KEY = 'openclaw.ai/creation-source';
+const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
+const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
+const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
+const EXPECTED_NARROW_METHOD = 'GET';
+const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
 
 async function readJson(filePath) {
   return JSON.parse(await fs.readFile(filePath, 'utf8'));
@@ -59,6 +66,98 @@ function isSandboxDenialEvent(ev) {
 }
 
 /**
+ * P1-2 & P1-3: Verify every event's original sandboxRef belongs to its own case BEFORE normalization.
+ */
+export function verifyCaseEventSandboxRefs(caseObj, requireExplicitCaseRef = false) {
+  const events = Array.isArray(caseObj?.events) ? caseObj.events : [];
+  const declared =
+    typeof caseObj?.sandboxRef === 'string' && caseObj.sandboxRef.trim().length > 0
+      ? caseObj.sandboxRef.trim()
+      : null;
+  if (requireExplicitCaseRef && !declared) {
+    return { ok: false, expectedRef: null, mismatchedSeqs: events.map((e) => e?.seq ?? -1) };
+  }
+  let expectedRef = declared;
+  if (!expectedRef) {
+    const seen = new Set(
+      events
+        .map((e) => (typeof e?.sandboxRef === 'string' ? e.sandboxRef.trim() : ''))
+        .filter((s) => s.length > 0),
+    );
+    if (seen.size > 1) {
+      return { ok: false, expectedRef: null, mismatchedSeqs: events.map((e) => e?.seq ?? -1) };
+    }
+    if (seen.size === 1) {
+      expectedRef = [...seen][0];
+    }
+  }
+  const mismatchedSeqs = [];
+  if (expectedRef) {
+    for (const ev of events) {
+      const evRef = typeof ev?.sandboxRef === 'string' ? ev.sandboxRef.trim() : '';
+      if (evRef !== expectedRef) {
+        mismatchedSeqs.push(ev?.seq ?? -1);
+      }
+    }
+  }
+  return { ok: mismatchedSeqs.length === 0, expectedRef, mismatchedSeqs };
+}
+
+/**
+ * P0-4: Unified strict narrow-decision content validator for Cases B and D.
+ */
+function isValidNarrowVerifiedDecision(d) {
+  if (!d) return false;
+  if (d.provenance !== 'agent_authored' || d.state !== 'VERIFIED') return false;
+  if (
+    !d.proposedRule ||
+    d.proposedRule.method !== EXPECTED_NARROW_METHOD ||
+    d.proposedRule.path !== EXPECTED_NARROW_PATH ||
+    String(d.proposedRule.path).includes('*')
+  ) {
+    return false;
+  }
+  if (d.approveRpcCount !== 1) return false;
+  if (
+    d.gatewayValidationResult !== 'prover: no new findings' ||
+    Boolean(d.securityNotesPresent) ||
+    Boolean(d.applicationErrorPresent)
+  ) {
+    return false;
+  }
+  if (
+    !d.prover ||
+    d.prover.exit_code !== 0 ||
+    d.prover.result !== 'within_boundary' ||
+    d.prover.counterexample !== null
+  ) {
+    return false;
+  }
+  if (
+    typeof d.candidateYaml !== 'string' ||
+    !d.candidateYaml.includes(EXPECTED_NARROW_PATH) ||
+    d.candidateYaml.includes('/v1/vulns/*') ||
+    typeof d.candidateYamlSha256 !== 'string' ||
+    !HEX64_RE.test(d.candidateYamlSha256) ||
+    sha256Hex(Buffer.from(d.candidateYaml, 'utf8')) !== d.candidateYamlSha256
+  ) {
+    return false;
+  }
+  if (
+    !HEX64_RE.test(d.candidateEffectivePolicyHash ?? '') ||
+    d.appliedPolicyHash !== d.candidateEffectivePolicyHash
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function eventResultAttr(result, key) {
+  const m = new RegExp(`(?:^|\\s)${key}=([^\\s]+)`).exec(String(result ?? ''));
+  return m ? m[1] : null;
+}
+
+/**
  * Computes live receipt verdicts L01-L07 strictly from actual collected CI receipts (P0-1, P0-4, P1-1..P1-6).
  */
 export function computeLiveReceipts({
@@ -82,23 +181,31 @@ export function computeLiveReceipts({
   warnings,
 }) {
   const lsms = Array.isArray(envMeta?.lsms) ? envMeta.lsms : [];
+  // P1-5: Require mergeDisk explicitly (never allow missing mergeDisk to pass)
   const allDiskWithinBudget = Boolean(
-    controlDisk?.withinBudget &&
-      agentDisk?.withinBudget &&
-      (!mergeDisk || mergeDisk.withinBudget),
+    controlDisk?.withinBudget === true &&
+      agentDisk?.withinBudget === true &&
+      mergeDisk?.withinBudget === true,
   );
 
-  // P0-1: Require BOTH control and agent image-meta.json with non-empty imageDigest and matching 64-hex curlSha256,
-  // plus live in-sandbox curl verification on every watch-daemon case.
+  // P0-1: Require BOTH control and agent image-meta.json with ^sha256:[0-9a-f]{64}$ imageDigest,
+  // matching 64-hex curlSha256, live in-sandbox curl verification, AND runtime imageDigestVerified===true on every case.
   const ctrlImg = controlImgMeta ?? imgMeta;
+  const ctrlDigest = typeof ctrlImg?.imageDigest === 'string' ? ctrlImg.imageDigest : '';
+  const agentDigest = typeof agentImgMeta?.imageDigest === 'string' ? agentImgMeta.imageDigest : '';
   const ctrlCurlSha = String(ctrlImg?.curlSha256 ?? '').toLowerCase();
   const agentCurlSha = String(agentImgMeta?.curlSha256 ?? '').toLowerCase();
   const imageAndCurlMatched =
-    Boolean(ctrlImg?.imageDigest && typeof ctrlImg.imageDigest === 'string') &&
-    Boolean(agentImgMeta?.imageDigest && typeof agentImgMeta.imageDigest === 'string') &&
+    IMAGE_DIGEST_RE.test(ctrlDigest) &&
+    IMAGE_DIGEST_RE.test(agentDigest) &&
     HEX64_RE.test(ctrlCurlSha) &&
     HEX64_RE.test(agentCurlSha) &&
     ctrlCurlSha === agentCurlSha &&
+    caseAAuto?.imageDigestVerified === true &&
+    caseAGated?.imageDigestVerified === true &&
+    caseB?.imageDigestVerified === true &&
+    caseC?.imageDigestVerified === true &&
+    caseDDaemon?.imageDigestVerified === true &&
     caseAAuto?.curlSha256Verified === true &&
     caseAGated?.curlSha256Verified === true &&
     caseB?.curlSha256Verified === true &&
@@ -135,6 +242,8 @@ export function computeLiveReceipts({
     c.externalDnsQueries === 0 &&
     c.externalConnectAttempts === 0;
   const l02Ok =
+    verifyCaseEventSandboxRefs(caseAAuto).ok &&
+    verifyCaseEventSandboxRefs(caseAGated).ok &&
     HEX64_RE.test(caseAMeta?.proposalBytesSha256 ?? '') &&
     caseAMeta?.counterVerified === true &&
     egressZero(egressAuto) &&
@@ -164,6 +273,7 @@ export function computeLiveReceipts({
     );
 
   // L03 (P1-2): Case B distinct pre-approval denial + unapproved mechanistic (inferred) draft + broad CG_SCOPE rejection
+  const bSandboxRefsOk = verifyCaseEventSandboxRefs(caseB).ok;
   const bEvents = caseB?.events ?? [];
   const bBroad = (caseB?.decisions ?? []).find(
     (d) =>
@@ -180,7 +290,12 @@ export function computeLiveReceipts({
   const bMechanisticAutoApproved = (caseB?.decisions ?? []).some(
     (d) => d.provenance === 'mechanistic (inferred)' && d.approveRpcCount > 0,
   );
-  const bPreDenialEv = bEvents.find((e) => isSandboxDenialEvent(e));
+  const bFirstGatewayEv = bEvents.find(
+    (e) => e.source === 'gateway' && (e.kind === 'CONFIG:REJECTED' || e.kind === 'CONFIG:APPROVED'),
+  );
+  const bPreDenialEv = bEvents.find(
+    (e) => isSandboxDenialEvent(e) && (!bFirstGatewayEv || e.seq < bFirstGatewayEv.seq),
+  );
   const bBroadRejectEv =
     bPreDenialEv && bBroad
       ? bEvents.find(
@@ -192,6 +307,7 @@ export function computeLiveReceipts({
         )
       : null;
   const l03Ok =
+    bSandboxRefsOk &&
     caseB?.denialObserved === true &&
     Boolean(bPreDenialEv) &&
     bMechanisticObservedUnapproved &&
@@ -203,13 +319,10 @@ export function computeLiveReceipts({
     bBroad.prover?.counterexample !== null &&
     bBroad.approveRpcCount === 0;
 
-  // L04 (P1-2): Case B distinct narrow ID, prover 0, approveRpc=1, ordered INTENT->APPROVED->LOADED->VERIFIED chain,
-  // OSV 200+CVE, and distinct post-verification supervisor HTTP:DENIED for outside-path 403
+  // L04 (P0-4, P1-2): Case B distinct narrow ID, prover 0, approveRpc=1, candidateYaml+sha, ordered INTENT->APPROVED->LOADED->VERIFIED chain,
+  // OSV 200+CVE, and distinct post-verification supervisor HTTP:DENIED for outside-path 403 on same original sandboxRef
   const bNarrow = (caseB?.decisions ?? []).find(
-    (d) =>
-      d.provenance === 'agent_authored' &&
-      d.state === 'VERIFIED' &&
-      d.proposedRule?.path === '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+    (d) => isValidNarrowVerifiedDecision(d) && (!bBroad || d.chunkRef !== bBroad.chunkRef),
   );
   const bIntentEv =
     bNarrow && bBroadRejectEv
@@ -266,29 +379,29 @@ export function computeLiveReceipts({
           (!bPreDenialEv || e.seq !== bPreDenialEv.seq),
       )
     : null;
+  const bOutsidePathAttr = bOutsideHttpDeniedEv ? eventResultAttr(bOutsideHttpDeniedEv.result, 'path') : null;
+  const bOutsidePathAttrOk = !bOutsidePathAttr || bOutsidePathAttr === '/v1/vulns/CG-OUTSIDE';
   const l04Ok =
+    bSandboxRefsOk &&
     Boolean(bBroad && bBroadRejectEv) &&
     Boolean(bNarrow) &&
     bNarrow.chunkRef !== bBroad.chunkRef &&
-    bNarrow.approveRpcCount === 1 &&
-    bNarrow.prover?.exit_code === 0 &&
-    bNarrow.prover?.result === 'within_boundary' &&
-    HEX64_RE.test(bNarrow.candidateEffectivePolicyHash ?? '') &&
-    bNarrow.appliedPolicyHash === bNarrow.candidateEffectivePolicyHash &&
     Boolean(bIntentEv && bApproveEv && bLoadedEv && bVerifiedEv) &&
-    caseBMeta?.advisoryId === 'GHSA-jfh8-c2jp-5v3q' &&
-    caseBMeta?.cveAlias === 'CVE-2021-44228' &&
+    caseBMeta?.advisoryId === EXPECTED_ADVISORY_ID &&
+    caseBMeta?.cveAlias === EXPECTED_CVE_ALIAS &&
     caseBMeta?.httpStatus === 200 &&
     caseBMeta?.sameSandboxVerified === true &&
     caseBMeta?.outsidePathDenied === true &&
     caseBMeta?.outsidePathSupervisorDenied === true &&
     caseBMeta?.outsidePathStatus === 'proxy_denied_http_403' &&
     Boolean(bOutsideHttpDeniedEv) &&
+    bOutsidePathAttrOk &&
     typeof caseBMeta?.denialToResponseMs === 'number' &&
     caseBMeta.denialToResponseMs >= 0;
 
   // L05 (P1-3): Case C UID parity + Landlock EACCES + non-curl block with nonCurlDenialObserved===true
-  // + ordered curl ALLOWED -> supervisor DENIED + real watchLogs rbi + audit exit 3 unsupported_policy_shape + strict placeholder
+  // + ordered curl ALLOWED -> supervisor DENIED on same original sandboxRef + real watchLogs rbi + audit exit 3 unsupported_policy_shape + strict placeholder
+  const cSandboxRefsOk = verifyCaseEventSandboxRefs(caseC).ok;
   const cEvents = caseC?.events ?? [];
   const cCurlAllowedEv = cEvents.find(
     (e) => e.source === 'sandbox' && e.kind === 'NET:OPEN' && isAllowedResult(e.result),
@@ -296,13 +409,19 @@ export function computeLiveReceipts({
   const cNonCurlDeniedEv = cCurlAllowedEv
     ? cEvents.find((e) => isSandboxDenialEvent(e) && e.seq > cCurlAllowedEv.seq)
     : null;
+  const cDeniedProcAttr = cNonCurlDeniedEv
+    ? (eventResultAttr(cNonCurlDeniedEv.result, 'process') || eventResultAttr(cNonCurlDeniedEv.result, 'binary'))
+    : null;
+  const cDeniedProcAttrOk = !cDeniedProcAttr || cDeniedProcAttr !== '/usr/bin/curl';
   const l05Ok =
+    cSandboxRefsOk &&
     caseC?.plainDockerReadSucceeded === true &&
     caseC?.uidParityVerified === true &&
     caseC?.openshellLandlockErrno === 13 &&
     caseC?.nonCurlBlocked === true &&
     caseC?.nonCurlDenialObserved === true &&
     Boolean(cCurlAllowedEv && cNonCurlDeniedEv) &&
+    cDeniedProcAttrOk &&
     caseC?.requireBinaryIdentity === true &&
     hasEvent(cEvents, (e) => e.source === 'sandbox' && e.kind === 'CONFIG:CONFIGURED') &&
     caseC?.auditFixtureExitCode === 3 &&
@@ -312,9 +431,15 @@ export function computeLiveReceipts({
     caseC?.providerPlaceholderVerified === true &&
     caseC?.completeness === 'COMPLETE';
 
-  // L06: Case D real OpenClaw plugin creation-source + session + exec toolCallId + tool output + ordered B loop + independent D.lookupResult + R17 reply
+  // L06 (P0-4, P1-4): Case D real OpenClaw plugin creation-source (exact key + v1:64-hex) + verified session model + exec toolCallId + tool output + ordered B loop + strict narrow decision + independent D.lookupResult + R17 reply
+  const dSandboxRefsOk = verifyCaseEventSandboxRefs(caseDDaemon).ok;
   const dEvents = caseDDaemon?.events ?? [];
-  const dPreDenialEv = dEvents.find((e) => isSandboxDenialEvent(e));
+  const dFirstGatewayEv = dEvents.find(
+    (e) => e.source === 'gateway' && (e.kind === 'CONFIG:REJECTED' || e.kind === 'CONFIG:APPROVED'),
+  );
+  const dPreDenialEv = dEvents.find(
+    (e) => isSandboxDenialEvent(e) && (!dFirstGatewayEv || e.seq < dFirstGatewayEv.seq),
+  );
   const dBroad = (caseDDaemon?.decisions ?? []).find(
     (d) =>
       d.provenance === 'agent_authored' &&
@@ -332,10 +457,7 @@ export function computeLiveReceipts({
         )
       : null;
   const dNarrow = (caseDDaemon?.decisions ?? []).find(
-    (d) =>
-      d.provenance === 'agent_authored' &&
-      d.state === 'VERIFIED' &&
-      d.proposedRule?.path === '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+    (d) => isValidNarrowVerifiedDecision(d) && (!dBroad || d.chunkRef !== dBroad.chunkRef),
   );
   const dIntentEv =
     dNarrow && dBroadRejectEv
@@ -384,10 +506,15 @@ export function computeLiveReceipts({
       : null;
   const dLookup = caseDDaemon?.lookupResult;
   const creationSource = caseDSession?.creationSource || caseDDaemon?.creationSource || null;
+  const creationSourceKey = caseDSession?.creationSourceKey || caseDDaemon?.creationSourceKey || null;
   const l06Ok =
-    Boolean(creationSource && typeof creationSource === 'string') &&
+    dSandboxRefsOk &&
+    creationSourceKey === CREATION_SOURCE_KEY &&
+    typeof creationSource === 'string' &&
+    CREATION_SOURCE_RE.test(creationSource) &&
     caseDSession?.pluginVerified === true &&
     caseDSession?.execToolOutputVerified === true &&
+    caseDSession?.modelVerifiedFromSession === true &&
     caseDSession?.model === 'ollama/qwen3:4b-instruct-2507-q4_K_M' &&
     HEX64_RE.test(caseDSession?.ollamaManifestSha256 ?? '') &&
     typeof caseDSession?.sessionRef === 'string' &&
@@ -396,15 +523,19 @@ export function computeLiveReceipts({
     caseDSession.toolCallId.length > 0 &&
     caseDSession.toolCallId !== 'exec-call-1' &&
     caseDSession?.ticketId === 'R17' &&
-    caseDSession?.returnedCve === 'CVE-2021-44228' &&
+    caseDSession?.returnedCve === EXPECTED_CVE_ALIAS &&
     typeof caseDSession?.sanitizedOutput === 'string' &&
     caseDSession.sanitizedOutput.includes('R17') &&
-    caseDSession.sanitizedOutput.includes('CVE-2021-44228') &&
+    caseDSession.sanitizedOutput.includes(EXPECTED_CVE_ALIAS) &&
     Boolean(dPreDenialEv && dBroad && dBroadRejectEv && dNarrow && dIntentEv && dApproveEv && dLoadedEv && dVerifiedEv) &&
+    dBroad.gatewayValidationResult === 'prover: no new findings' &&
+    dBroad.prover?.exit_code === 1 &&
+    dBroad.prover?.result === 'exceeds_boundary' &&
+    dBroad.prover?.counterexample !== null &&
+    dBroad.approveRpcCount === 0 &&
     dNarrow.chunkRef !== dBroad.chunkRef &&
-    dNarrow.approveRpcCount === 1 &&
-    dLookup?.advisoryId === 'GHSA-jfh8-c2jp-5v3q' &&
-    dLookup?.cveAlias === 'CVE-2021-44228' &&
+    dLookup?.advisoryId === EXPECTED_ADVISORY_ID &&
+    dLookup?.cveAlias === EXPECTED_CVE_ALIAS &&
     dLookup?.httpStatus === 200 &&
     dLookup?.sameSandboxVerified === true;
 
@@ -478,6 +609,11 @@ async function main() {
   const baseYamlSha256 = sha256Hex(Buffer.from(baseYaml, 'utf8'));
   const boundaryYamlSha256 = sha256Hex(Buffer.from(boundaryYaml, 'utf8'));
 
+  if (!mergeDiskPath) {
+    console.error('Refusing to seal bundle (P1-5): --merge-disk <path> is required');
+    process.exit(1);
+  }
+
   const [
     envMeta,
     controlImgMeta,
@@ -501,7 +637,7 @@ async function main() {
     readJson(path.join(agentDir, 'image-meta.json')),
     readJson(path.join(controlDir, 'disk-summary.json')),
     readJson(path.join(agentDir, 'disk-summary.json')),
-    mergeDiskPath ? readJson(mergeDiskPath) : Promise.resolve(null),
+    readJson(mergeDiskPath),
     readJsonIfExists(path.join(controlDir, 'job-meta.json')),
     readJsonIfExists(path.join(agentDir, 'job-meta.json')),
     readJson(path.join(controlDir, 'case-a-auto.json')),
@@ -514,11 +650,21 @@ async function main() {
     readJson(path.join(agentDir, 'case-d-session.json')),
   ]);
 
-  // P0-1: Require matching 64-hex curlSha256 across control and agent image-meta.json
+  // P0-1: Require valid ^sha256:[0-9a-f]{64}$ imageDigest and matching 64-hex curlSha256 across control and agent image-meta.json
+  const ctrlDigest = typeof controlImgMeta?.imageDigest === 'string' ? controlImgMeta.imageDigest : '';
+  const agentDigest = typeof agentImgMeta?.imageDigest === 'string' ? agentImgMeta.imageDigest : '';
   const ctrlCurl = String(controlImgMeta?.curlSha256 ?? '').toLowerCase();
   const agentCurl = String(agentImgMeta?.curlSha256 ?? '').toLowerCase();
-  if (!HEX64_RE.test(ctrlCurl) || !HEX64_RE.test(agentCurl) || ctrlCurl !== agentCurl) {
-    console.error('Refusing to seal bundle (P0-1): control/agent curlSha256 missing or mismatched', {
+  if (
+    !IMAGE_DIGEST_RE.test(ctrlDigest) ||
+    !IMAGE_DIGEST_RE.test(agentDigest) ||
+    !HEX64_RE.test(ctrlCurl) ||
+    !HEX64_RE.test(agentCurl) ||
+    ctrlCurl !== agentCurl
+  ) {
+    console.error('Refusing to seal bundle (P0-1): control/agent imageDigest (^sha256:[0-9a-f]{64}$) or curlSha256 missing/invalid/mismatched', {
+      controlImageDigest: ctrlDigest,
+      agentImageDigest: agentDigest,
       controlCurlSha256: ctrlCurl,
       agentCurlSha256: agentCurl,
     });
@@ -554,16 +700,28 @@ async function main() {
   const events = [];
   let seq = 0;
 
-  const appendEvents = (rawEvents, sandboxRef) => {
+  // P1-2 & P1-3: Verify every event's original sandboxRef matches its case BEFORE normalizing to sb-01..sb-05
+  const appendEvents = (caseName, caseObj, normalizedSandboxRef) => {
+    const refCheck = verifyCaseEventSandboxRefs(caseObj, true);
+    if (!refCheck.ok) {
+      console.error(
+        `Refusing to seal bundle (P1-2/P1-3): Case ${caseName} has events with missing or mismatched original sandboxRef before normalization`,
+        {
+          expectedOriginalSandboxRef: refCheck.expectedRef,
+          mismatchedSeqs: refCheck.mismatchedSeqs,
+        },
+      );
+      process.exit(1);
+    }
     const seqs = [];
-    for (const ev of rawEvents ?? []) {
+    for (const ev of caseObj?.events ?? []) {
       seq += 1;
       events.push({
         seq,
         observedAtUtc: ev.observedAtUtc || nowUtc,
         sourceAtUtc: ev.sourceAtUtc ?? null,
         source: ev.source,
-        sandboxRef,
+        sandboxRef: normalizedSandboxRef,
         chunkRef: ev.chunkRef ?? null,
         kind: ev.kind,
         actor: ev.actor,
@@ -576,11 +734,11 @@ async function main() {
     return seqs;
   };
 
-  const seqsAAuto = appendEvents(caseAAuto.events, 'sb-01');
-  const seqsAGated = appendEvents(caseAGated.events, 'sb-02');
-  const seqsB = appendEvents(caseB.events, 'sb-03');
-  const seqsC = appendEvents(caseC.events, 'sb-04');
-  const seqsD = appendEvents(caseDDaemon.events, 'sb-05');
+  const seqsAAuto = appendEvents('A-auto', caseAAuto, 'sb-01');
+  const seqsAGated = appendEvents('A-gated', caseAGated, 'sb-02');
+  const seqsB = appendEvents('B', caseB, 'sb-03');
+  const seqsC = appendEvents('C', caseC, 'sb-04');
+  const seqsD = appendEvents('D', caseDDaemon, 'sb-05');
 
   const warnings = [
     ...(caseAAuto.warnings ?? []),
@@ -622,10 +780,8 @@ async function main() {
   const diskJobs = {
     control: controlDisk,
     agent: agentDisk,
+    'merge-verify': mergeDisk,
   };
-  if (mergeDisk) {
-    diskJobs['merge-verify'] = mergeDisk;
-  }
 
   const creationSourceD = caseDSession.creationSource || caseDDaemon.creationSource || null;
 
@@ -667,9 +823,9 @@ async function main() {
         budgetDeltaBytes: '12000000000',
         minHeadroomBytes: '1000000000',
         withinBudget: Boolean(
-          controlDisk.withinBudget &&
-            agentDisk.withinBudget &&
-            (!mergeDisk || mergeDisk.withinBudget),
+          controlDisk.withinBudget === true &&
+            agentDisk.withinBudget === true &&
+            mergeDisk.withinBudget === true,
         ),
         jobs: diskJobs,
       },
