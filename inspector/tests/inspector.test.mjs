@@ -259,9 +259,24 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     );
   });
 
-  it('T56: initial load error / unstaged manifest embeds no fake sample fallback', () => {
-    assert.equal(manifestMod.PUBLISHED_BUNDLE.url, null);
-    assert.equal(manifestMod.PUBLISHED_BUNDLE.expectedSha256, null);
+  it('T56: initial load error / manifest staging embeds no fake sample fallback', async () => {
+    const { url, expectedSha256 } = manifestMod.PUBLISHED_BUNDLE;
+    if (url === null) {
+      assert.equal(expectedSha256, null);
+    } else {
+      const m = /^\/bundles\/clausegate-([0-9a-f]{16})\.v1\.json$/.exec(url);
+      assert.ok(m, `Staged bundle URL must be digest-addressed: ${url}`);
+      assert.match(expectedSha256 ?? '', /^[0-9a-f]{64}$/);
+      assert.equal(expectedSha256.startsWith(m[1]), true);
+      const stagedPath = path.join(inspectorDir, 'public', url.slice(1));
+      assert.equal(fs.existsSync(stagedPath), true, `Missing staged bundle at ${stagedPath}`);
+      const stagedRaw = fs.readFileSync(stagedPath, 'utf8');
+      const verified = await verifierMod.verifyEvidenceBundle(stagedRaw, {
+        origin: 'ci',
+        expectedSha256,
+      });
+      assert.equal(verified.ok, true, `Staged bundle failed verification: ${verified.ok ? '' : verified.error}`);
+    }
 
     // Ensure dist/ contains no baked synthetic fixture or sourcemaps
     const distDir = path.join(inspectorDir, 'dist');

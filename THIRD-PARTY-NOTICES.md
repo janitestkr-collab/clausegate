@@ -32,26 +32,31 @@ No third-party model weights, binaries, or proprietary assets are redistributed 
    - License: MIT
    - Source: https://github.com/DefinitelyTyped/DefinitelyTyped
 
+7. **`vite` (6.3.5)** (`inspector/` devDependency; zero runtime dependencies)
+   - License: MIT
+   - Source: https://github.com/vitejs/vite
+
 ## CI Proof Runtime Components (Installed Ephemerally in GitHub Actions Only)
 
-7. **NVIDIA OpenShell & `openshell-prover` (v0.1.12)**
+8. **NVIDIA OpenShell & `openshell-prover` (v0.1.12)**
    - License: Apache-2.0
    - Source: https://github.com/ai-openshell/openshell (tag `v0.1.12`, commit `2b9b535669d7348d109ca3193a8114eb30d53435`)
    - Uses Z3 Theorem Prover (MIT License, https://github.com/Z3Prover/z3) inside `openshell-prover`.
 
-8. **OpenClaw & `@openclaw/openshell-sandbox` (2026.12.15)**
+9. **OpenClaw & `@openclaw/openshell-sandbox` (2026.12.15)**
+   - License: MIT
    - Source: https://github.com/openclaw/openclaw
    - Installed only inside the ephemeral GitHub Actions `agent` job for Case D.
 
-9. **Ollama & `qwen3:4b-instruct-2507-q4_K_M`**
+10. **Ollama & `qwen3:4b-instruct-2507-q4_K_M`**
    - Ollama License: MIT (https://github.com/ollama/ollama)
    - Qwen3 4B Instruct License: Apache-2.0 (https://ollama.com/library/qwen3:4b-instruct-2507-q4_K_M)
    - Pulled ephemerally inside the GitHub Actions `agent` job; weights are never committed or redistributed.
 
-10. **Python `3.12-slim` Base Image**
+11. **Python `3.12-slim` Base Image**
     - License: Python Software Foundation License / Debian Free Software Guidelines (https://hub.docker.com/_/python)
     - Pinned by OCI index digest in `sandbox/Dockerfile`.
 
-11. **OSV.dev Public Vulnerability API**
+12. **OSV.dev Public Vulnerability API**
     - Source: https://api.osv.dev / https://osv.dev (CC-BY-4.0 / Apache-2.0 advisory metadata)
     - Queried live for single public advisory `GHSA-jfh8-c2jp-5v3q`.

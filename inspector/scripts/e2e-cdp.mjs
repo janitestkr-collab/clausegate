@@ -264,7 +264,9 @@ async function waitForSelector(cdp, selector, timeoutMs = 5000) {
 async function run() {
   const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), 'clausegate-cdp-e2e-'));
   const chromeProfile = path.join(tmpWork, 'profile');
+  const unstagedDist = path.join(tmpWork, 'unstaged-dist');
   const stagedDist = path.join(tmpWork, 'staged-dist');
+  const savedBundlesDir = path.join(tmpWork, 'saved-bundles');
   fs.mkdirSync(chromeProfile, { recursive: true });
 
   const securityHeaders = parseHeadersFile(
@@ -274,6 +276,9 @@ async function run() {
   const origManifest = fs.readFileSync(manifestPath, 'utf8');
   const bundlesDir = path.join(inspectorDir, 'public', 'bundles');
   const hadBundlesDir = fs.existsSync(bundlesDir);
+  if (hadBundlesDir) {
+    fs.cpSync(bundlesDir, savedBundlesDir, { recursive: true });
+  }
 
   let chromeProc = null;
   let cdp = null;
@@ -281,23 +286,25 @@ async function run() {
   let serverStaged = null;
 
   const viteBin = path.join(inspectorDir, 'node_modules', 'vite', 'bin', 'vite.js');
+  const stageScript = path.join(inspectorDir, 'scripts', 'stage-bundle.mjs');
 
   try {
-    // 1. Build clean unstaged dist (already verified, ensure fresh)
-    execFileSync(process.execPath, [viteBin, 'build'], {
-      cwd: inspectorDir,
-      stdio: 'pipe',
-    });
-
-    // 2. Prepare a CI-labeled resealed test bundle and build a temporary staged dist
+    // 1. Prepare a CI-labeled bundle (use explicit CG_BUNDLE_PATH, else synthetic QA fixture)
     const sampleObj = JSON.parse(fs.readFileSync(sampleFixturePath, 'utf8'));
-    const ciPayload = structuredClone(sampleObj.payload);
-    ciPayload.run.source = 'Recorded in CI';
-    ciPayload.run.workflowUrl =
-      'https://github.com/clausegate/clausegate/actions/runs/50316555210';
-    const ciBundle = resealSync(ciPayload);
-    const ciBundlePath = path.join(tmpWork, 'ci-qa-bundle.v1.json');
-    fs.writeFileSync(ciBundlePath, JSON.stringify(ciBundle, null, 2), 'utf8');
+    let ciBundlePath;
+    let ciBundle;
+    if (process.env.CG_BUNDLE_PATH) {
+      ciBundlePath = path.resolve(process.env.CG_BUNDLE_PATH);
+      ciBundle = JSON.parse(fs.readFileSync(ciBundlePath, 'utf8'));
+    } else {
+      const ciPayload = structuredClone(sampleObj.payload);
+      ciPayload.run.source = 'Recorded in CI';
+      ciPayload.run.workflowUrl =
+        'https://github.com/clausegate/clausegate/actions/runs/50316555210';
+      ciBundle = resealSync(ciPayload);
+      ciBundlePath = path.join(tmpWork, 'ci-qa-bundle.v1.json');
+      fs.writeFileSync(ciBundlePath, JSON.stringify(ciBundle, null, 2), 'utf8');
+    }
 
     // Prepare BYO valid + 1-byte tampered files
     const byoPayload = structuredClone(sampleObj.payload);
@@ -313,11 +320,20 @@ async function run() {
       'utf8',
     );
 
-    // Stage temporarily, build to tmpWork/staged-dist, then immediately restore manifest + public/bundles
+    // 2. Build both temporary unstaged-dist (for T56 missing-bundle test) and staged-dist, then restore exact original workspace state
     try {
+      execFileSync(process.execPath, [stageScript, '--reset'], {
+        cwd: inspectorDir,
+        stdio: 'pipe',
+      });
       execFileSync(
         process.execPath,
-        [path.join(inspectorDir, 'scripts', 'stage-bundle.mjs'), '--bundle', ciBundlePath],
+        [viteBin, 'build', '--outDir', unstagedDist, '--emptyOutDir'],
+        { cwd: inspectorDir, stdio: 'pipe' },
+      );
+      execFileSync(
+        process.execPath,
+        [stageScript, '--bundle', ciBundlePath],
         { cwd: inspectorDir, stdio: 'pipe' },
       );
       execFileSync(
@@ -327,16 +343,16 @@ async function run() {
       );
     } finally {
       fs.writeFileSync(manifestPath, origManifest, 'utf8');
-      if (!hadBundlesDir && fs.existsSync(bundlesDir)) {
+      if (fs.existsSync(bundlesDir)) {
         fs.rmSync(bundlesDir, { recursive: true, force: true });
+      }
+      if (hadBundlesDir) {
+        fs.cpSync(savedBundlesDir, bundlesDir, { recursive: true });
       }
     }
 
-    // Start two static servers (unstaged production dist & staged QA dist)
-    const uSrv = await startStaticServer(
-      path.join(inspectorDir, 'dist'),
-      securityHeaders,
-    );
+    // Start two static servers (unstaged dist & staged QA dist)
+    const uSrv = await startStaticServer(unstagedDist, securityHeaders);
     serverUnstaged = uSrv.server;
     const sSrv = await startStaticServer(stagedDist, securityHeaders);
     serverStaged = sSrv.server;
