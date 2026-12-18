@@ -41,6 +41,7 @@ export interface ProverCoverage {
 export interface ProverCounterexample {
   domain?: string;
   binary?: string | null;
+  ancestor_binary?: string | null;
   binary_identity_required?: boolean;
   host?: string | null;
   destination_ip?: string | null;
@@ -217,6 +218,8 @@ export interface ClauseGatePayload {
       openclawVersion?: string | null;
       openclawPluginVersion?: string | null;
       imageDigest: string;
+      controlImageDigest?: string | null;
+      agentImageDigest?: string | null;
       curlSha256: string;
       ollamaModel?: string | null;
       ollamaManifestSha256?: string | null;

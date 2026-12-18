@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CG_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CG_REPO_ROOT="$(cd "${CG_COMMON_DIR}/.." && pwd)"
+
 export OPENSHELL_VERSION="0.1.12"
 export OPENSHELL_DEB_SHA256="569556584c17f2a4e79a99ccf2ab0699a513819f640913b204715966ff1d7384"
 export OPENSHELL_GATEWAY_URL="https://127.0.0.1:17670"
@@ -89,6 +92,13 @@ cg_start_disk_monitor() {
   echo $! > "$pid_file"
 }
 
+cg_snapshot_disk_summary() {
+  local log_file="$1"
+  local checkpoints_file="$2"
+  local summary_out="$3"
+  node "${CG_COMMON_DIR}/disk-summarize.mjs" "$log_file" "$checkpoints_file" "$summary_out"
+}
+
 cg_stop_disk_monitor_and_summarize() {
   local log_file="$1"
   local pid_file="$2"
@@ -96,79 +106,74 @@ cg_stop_disk_monitor_and_summarize() {
   local summary_out="$4"
   if [[ -f "$pid_file" ]]; then
     kill "$(cat "$pid_file")" 2>/dev/null || true
+    wait "$(cat "$pid_file")" 2>/dev/null || true
     rm -f "$pid_file"
   fi
+  node "${CG_COMMON_DIR}/disk-summarize.mjs" "$log_file" "$checkpoints_file" "$summary_out"
+}
+
+# P0-1: Require valid image-meta.json with non-empty imageDigest and 64-hex curlSha256
+cg_require_image_meta() {
+  local meta_file="$1"
+  if [[ ! -f "$meta_file" ]]; then
+    echo "FAIL (P0-1): required image metadata missing: ${meta_file}" >&2
+    return 1
+  fi
+  local digest curl_sha
+  digest="$(jq -r '.imageDigest // ""' "$meta_file")"
+  curl_sha="$(jq -r '.curlSha256 // ""' "$meta_file" | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$digest" ]]; then
+    echo "FAIL (P0-1): missing imageDigest in ${meta_file}" >&2
+    return 1
+  fi
+  if [[ ! "$curl_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): invalid or missing 64-hex curlSha256 in ${meta_file}" >&2
+    return 1
+  fi
+  printf '%s\n' "$curl_sha"
+}
+
+# P0-1: Verify live in-sandbox /usr/bin/curl realpath and SHA-256 match image-meta.json
+cg_verify_sandbox_curl() {
+  local sb_name="$1"
+  local expected_sha="$2"
+  local expected_lower
+  expected_lower="$(printf '%s' "$expected_sha" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$expected_lower" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "FAIL (P0-1): expected curl SHA-256 is not valid 64-hex" >&2
+    return 1
+  fi
+  local out real_path actual_sha
+  out="$(openshell sandbox exec "$sb_name" -- sh -c 'readlink -f /usr/bin/curl && /usr/bin/sha256sum /usr/bin/curl')"
+  real_path="$(sed -n '1p' <<< "$out" | tr -d '\r\n')"
+  actual_sha="$(sed -n '2p' <<< "$out" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  if [[ "$real_path" != "/usr/bin/curl" || "$actual_sha" != "$expected_lower" ]]; then
+    echo "FAIL (P0-1): in-sandbox /usr/bin/curl mismatch for ${sb_name} (realpath=${real_path} actual=${actual_sha} expected=${expected_lower})" >&2
+    return 1
+  fi
+}
+
+# P1-6: Delete sandbox and poll mTLS listSandboxes until completely absent before recording destroyedAtUtc
+cg_delete_sandbox_and_wait() {
+  local sb_name="$1"
+  local timeout_secs="${2:-60}"
+  openshell sandbox delete "$sb_name"
   node --input-type=module -e '
-    import fs from "node:fs";
-    const logFile = process.argv[1];
-    const cpFile = process.argv[2];
-    const outFile = process.argv[3];
-    const budgetDelta = BigInt(process.env.CG_DISK_BUDGET_DELTA_BYTES || "12000000000");
-    const minHeadroom = BigInt(process.env.CG_DISK_MIN_HEADROOM_BYTES || "1000000000");
-    const startRaw = fs.readFileSync(logFile + ".start", "utf8").trim();
-    const startMeta = JSON.parse(startRaw);
-    // Deduplicate the 3 volumes (/, /var/lib/docker, /tmp) by stat -c %d device ID (P1-6)
-    const devices = new Map();
-    const registerSample = (devId, freeBytes) => {
-      if (freeBytes <= 0n) return;
-      const cur = devices.get(devId);
-      if (!cur) {
-        devices.set(devId, { startFree: freeBytes, minFree: freeBytes });
-      } else if (freeBytes < cur.minFree) {
-        cur.minFree = freeBytes;
+    import { pathToFileURL } from "node:url";
+    const [sdkPath, gateway, mtlsDir, sbName, timeoutStr] = process.argv.slice(1);
+    const { LiveOpenShellAdapter } = await import(pathToFileURL(sdkPath).href);
+    const adapter = await LiveOpenShellAdapter.connectMtls({ gateway, mtlsDir });
+    const deadline = Date.now() + Number(timeoutStr) * 1000;
+    while (Date.now() < deadline) {
+      const list = await adapter.listSandboxes("default");
+      if (!list.some((s) => s.name === sbName)) {
+        process.exit(0);
       }
-    };
-    registerSample(String(startMeta.root.dev), BigInt(startMeta.root.startFree));
-    registerSample(String(startMeta.docker.dev), BigInt(startMeta.docker.startFree));
-    registerSample(String(startMeta.tmp.dev), BigInt(startMeta.tmp.startFree));
-
-    if (fs.existsSync(logFile)) {
-      for (const line of fs.readFileSync(logFile, "utf8").trim().split("\n")) {
-        if (!line) continue;
-        const parts = line.split(/\s+/);
-        const rootB = BigInt(parts[1] || "0");
-        const dockerB = BigInt(parts[2] || "0");
-        const tmpB = BigInt(parts[3] || "0");
-        const dRoot = parts[4] || String(startMeta.root.dev);
-        const dDocker = parts[5] || String(startMeta.docker.dev);
-        const dTmp = parts[6] || String(startMeta.tmp.dev);
-        registerSample(dRoot, rootB);
-        registerSample(dDocker, dockerB);
-        registerSample(dTmp, tmpB);
-      }
+      await new Promise((r) => setTimeout(r, 1000));
     }
-    const checkpoints = fs.existsSync(cpFile)
-      ? fs.readFileSync(cpFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
-      : [];
-    for (const cp of checkpoints) {
-      if (cp.rootFreeBytes) registerSample(String(startMeta.root.dev), BigInt(cp.rootFreeBytes));
-      if (cp.dockerFreeBytes) registerSample(String(startMeta.docker.dev), BigInt(cp.dockerFreeBytes));
-      if (cp.tmpFreeBytes) registerSample(String(startMeta.tmp.dev), BigInt(cp.tmpFreeBytes));
-    }
-
-    let totalPeakDelta = 0n;
-    let globalMinFree = null;
-    for (const [, info] of devices) {
-      const delta = info.startFree > info.minFree ? info.startFree - info.minFree : 0n;
-      totalPeakDelta += delta;
-      if (globalMinFree === null || info.minFree < globalMinFree) {
-        globalMinFree = info.minFree;
-      }
-    }
-    const minFree = globalMinFree ?? 0n;
-    const withinBudget = totalPeakDelta <= budgetDelta && minFree >= minHeadroom;
-    const summary = {
-      peakDeltaBytes: totalPeakDelta.toString(),
-      minFreeBytes: minFree.toString(),
-      withinBudget,
-      checkpoints,
-    };
-    fs.writeFileSync(outFile, JSON.stringify(summary, null, 2) + "\n");
-    if (!withinBudget) {
-      console.error("DISK BUDGET EXCEEDED:", summary);
-      process.exit(1);
-    }
-  ' "$log_file" "$checkpoints_file" "$summary_out"
+    console.error("FAIL (P1-6): sandbox still present after deletion timeout: " + sbName);
+    process.exit(1);
+  ' "${CG_REPO_ROOT}/dist/host/sdk-adapter.js" "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}" "$sb_name" "$timeout_secs"
 }
 
 cg_install_openshell() {

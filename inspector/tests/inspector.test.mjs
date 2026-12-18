@@ -461,7 +461,10 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.equal(split.gatedShutter1Label, 'No new findings');
     assert.equal(split.gatedShutter2Open, false);
     assert.equal(split.gatedOutcome, 'Rejected');
-    assert.equal(split.egressStatement, 'No request was sent to example.com.');
+    assert.equal(
+      split.egressStatement,
+      '0 measured packets to example.com (TCP/443: 0 · SYN: 0 · DNS/53: 0 · iptables-CG_EGRESS_AUDIT).',
+    );
 
     const stepsB = replayMod.deriveReplaySteps(fixtureObj, 'B');
     assert.equal(stepsB.length, 8);
@@ -620,12 +623,100 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       sha256: fixtureObj.sha256,
     });
     assert.equal(
-      split.egressStatement.includes('No request was sent to example.com.'),
+      split.egressStatement.includes('0 measured packets to example.com'),
       false,
-      'Must not claim zero outbound when DNS counter > 0',
+      'Must not claim zero measured packets when DNS counter > 0',
     );
 
     const appSource = fs.readFileSync(path.join(inspectorDir, 'src', 'app.ts'), 'utf8');
     assert.ok(appSource.includes('original bytes, source unverified'));
+  });
+
+  it('R2 P0-4: broken/truncated causal chain (reduced eventSeqs, ALLOWED-only denial, HOST:VERIFIED->REJECTED, missing D.lookupResult) marks first broken and all later steps unverified', async () => {
+    // 1. Reduced eventSeqs in INCOMPLETE BYO (only CONFIG:APPROVED + CONFIG:LOADED): Step 2..8 MUST ALL be unverified (never Request denied or HTTP 200)
+    const truncated = structuredClone(fixtureObj.payload);
+    truncated.checks.completeness = 'INCOMPLETE';
+    truncated.checks.warnings = ['truncated stream'];
+    truncated.checks.liveReceipts = { L07: 'FAIL' };
+    const bApprovedSeq = truncated.events.find((e) => e.sandboxRef === 'sb-03' && e.kind === 'CONFIG:APPROVED').seq;
+    const bLoadedSeq = truncated.events.find((e) => e.sandboxRef === 'sb-03' && e.kind === 'CONFIG:LOADED').seq;
+    const dApprovedSeq = truncated.events.find((e) => e.sandboxRef === 'sb-05' && e.kind === 'CONFIG:APPROVED').seq;
+    const dLoadedSeq = truncated.events.find((e) => e.sandboxRef === 'sb-05' && e.kind === 'CONFIG:LOADED').seq;
+    truncated.cases.B.eventSeqs = [bApprovedSeq, bLoadedSeq];
+    truncated.cases.D.eventSeqs = [dApprovedSeq, dLoadedSeq];
+    const truncBundle = await resealBundle(truncated);
+
+    const truncVerify = await verifierMod.verifyEvidenceBundle(JSON.stringify(truncBundle), { origin: 'local' });
+    assert.equal(truncVerify.ok, true);
+    for (const ck of ['B', 'D']) {
+      const steps = replayMod.deriveReplaySteps(truncVerify.state.bundle, ck);
+      for (let idx = 1; idx <= 7; idx += 1) {
+        assert.equal(steps[idx].outcomeKind, 'uncertain', `${ck} step ${idx + 1} must be uncertain when initial denial/reject/intent missing`);
+        assert.notEqual(steps[idx].label, 'Request denied');
+        assert.notEqual(steps[idx].label, 'HTTP 200');
+      }
+    }
+
+    // 2. Swapping HOST:VERIFIED -> HOST:REJECTED: rejected in COMPLETE, and in INCOMPLETE BYO Steps 7 & 8 MUST be unverified (never HTTP 200)
+    const swappedComplete = structuredClone(fixtureObj.payload);
+    for (const ev of swappedComplete.events) {
+      if (ev.source === 'host' && ev.kind === 'HOST:VERIFIED') ev.kind = 'HOST:REJECTED';
+    }
+    const swappedCompleteBundle = await resealBundle(swappedComplete);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(swappedCompleteBundle), { origin: 'local' })).ok, false);
+
+    const swappedInc = structuredClone(swappedComplete);
+    swappedInc.checks.completeness = 'INCOMPLETE';
+    const swappedIncBundle = await resealBundle(swappedInc);
+    for (const ck of ['B', 'D']) {
+      const steps = replayMod.deriveReplaySteps(swappedIncBundle, ck);
+      assert.equal(steps[6].outcomeKind, 'uncertain', `${ck} step 7 must be uncertain without HOST:VERIFIED`);
+      assert.equal(steps[7].outcomeKind, 'uncertain', `${ck} step 8 must be uncertain without HOST:VERIFIED`);
+      assert.notEqual(steps[7].label, 'HTTP 200');
+    }
+
+    // 3. Replacing NET:OPEN DENIED with NET:OPEN ALLOWED: rejected in COMPLETE, and in INCOMPLETE BYO Steps 2..8 MUST be unverified (never Request denied or HTTP 200)
+    const allowedComplete = structuredClone(fixtureObj.payload);
+    for (const ev of allowedComplete.events) {
+      if (ev.source === 'sandbox' && ev.kind === 'NET:OPEN') ev.result = 'ALLOWED';
+    }
+    const allowedCompleteBundle = await resealBundle(allowedComplete);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(allowedCompleteBundle), { origin: 'local' })).ok, false);
+
+    const allowedInc = structuredClone(allowedComplete);
+    allowedInc.checks.completeness = 'INCOMPLETE';
+    const allowedIncBundle = await resealBundle(allowedInc);
+    for (const ck of ['B', 'D']) {
+      const steps = replayMod.deriveReplaySteps(allowedIncBundle, ck);
+      assert.equal(steps[1].outcomeKind, 'uncertain');
+      assert.notEqual(steps[1].label, 'Request denied');
+      assert.equal(steps[7].outcomeKind, 'uncertain');
+      assert.notEqual(steps[7].label, 'HTTP 200');
+    }
+
+    // 4. Removing D.lookupResult rejected in COMPLETE bundle
+    const noDLookup = structuredClone(fixtureObj.payload);
+    noDLookup.cases.D.lookupResult = null;
+    const noDLookupBundle = await resealBundle(noDLookup);
+    assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(noDLookupBundle), { origin: 'local' })).ok, false);
+  });
+
+  it('R2 P0-1 & P1-5: verifier accepts separate controlImageDigest/agentImageDigest and rejects unclassified counterexample fields', async () => {
+    const withDigests = structuredClone(fixtureObj.payload);
+    withDigests.run.environment.controlImageDigest = 'sha256:' + '1'.repeat(64);
+    withDigests.run.environment.agentImageDigest = 'sha256:' + '2'.repeat(64);
+    const digestBundle = await resealBundle(withDigests);
+    const resOk = await verifierMod.verifyEvidenceBundle(JSON.stringify(digestBundle), { origin: 'local' });
+    assert.equal(resOk.ok, true);
+    const hashes = replayMod.collectHashInventory(resOk.state.bundle, resOk.state.computedSha256);
+    assert.ok(hashes.some((h) => h.label === 'Control image digest'));
+    assert.ok(hashes.some((h) => h.label === 'Agent image digest'));
+
+    // Unclassified field in counterexample must be rejected
+    const badCe = structuredClone(fixtureObj.payload);
+    badCe.cases['A-gated'].decisions[0].prover.counterexample.unclassifiedSyntheticField = 'nope';
+    const badCeBundle = await resealBundle(badCe);
+    const resBad = await verifierMod.verifyEvidenceBundle(JSON.stringify(badCeBundle), { origin: 'local' });
+    assert.equal(resBad.ok, false);
   });
 });

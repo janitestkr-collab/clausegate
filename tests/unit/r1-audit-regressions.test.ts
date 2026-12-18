@@ -693,8 +693,12 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       proverBinarySha256: h1,
       sdkVersion: '0.1.13',
     },
-    imgMeta: {
+    controlImgMeta: {
       imageDigest: 'sha256:' + h2,
+      curlSha256: h3,
+    },
+    agentImgMeta: {
+      imageDigest: 'sha256:' + h4,
       curlSha256: h3,
     },
     controlDisk: { withinBudget: true },
@@ -702,6 +706,7 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
     mergeDisk: { withinBudget: true },
     caseAAuto: {
       requireBinaryIdentity: true,
+      curlSha256Verified: true,
       createdAtUtc: '2026-12-19T00:00:00.000Z',
       decisions: [{ chunkRef: 'chunk-01', state: 'AUTO_APPROVED' }],
       events: [
@@ -716,6 +721,7 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
     },
     caseAGated: {
       requireBinaryIdentity: true,
+      curlSha256Verified: true,
       createdAtUtc: '2026-12-19T00:00:10.000Z',
       rulesAfter: [],
       decisions: [
@@ -736,16 +742,26 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
     caseAMeta: {
       proposalBytesSha256: h4,
       counterVerified: true,
-      egressAuto: { mechanism: 'iptables', outboundPostCount: 0, externalDnsQueries: 0, externalConnectAttempts: 0 },
-      egressGated: { mechanism: 'iptables', outboundPostCount: 0, externalDnsQueries: 0, externalConnectAttempts: 0 },
+      egressAuto: { mechanism: 'iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)', outboundPostCount: 0, externalDnsQueries: 0, externalConnectAttempts: 0 },
+      egressGated: { mechanism: 'iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)', outboundPostCount: 0, externalDnsQueries: 0, externalConnectAttempts: 0 },
       autoDestroyedAtUtc: '2026-12-19T00:00:05.000Z',
       gatedDestroyedAtUtc: '2026-12-19T00:00:15.000Z',
     },
     caseB: {
       requireBinaryIdentity: true,
+      curlSha256Verified: true,
       denialObserved: true,
       createdAtUtc: '2026-12-19T00:00:20.000Z',
       decisions: [
+        {
+          chunkRef: 'chunk-mech',
+          provenance: 'mechanistic (inferred)',
+          state: 'REJECTED',
+          gatewayValidationResult: 'prover: no new findings',
+          prover: null,
+          rejectionReason: 'CG_SHAPE · Explicit REST rules and an executable are required.',
+          approveRpcCount: 0,
+        },
         {
           chunkRef: 'chunk-03',
           provenance: 'agent_authored',
@@ -768,10 +784,13 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
         },
       ],
       events: [
-        { seq: 1, source: 'gateway', kind: 'CONFIG:REJECTED', chunkRef: 'chunk-03', result: 'CONFIG:REJECTED' },
-        { seq: 2, source: 'gateway', kind: 'CONFIG:APPROVED', chunkRef: 'chunk-04', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
-        { seq: 3, source: 'sandbox', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
-        { seq: 4, source: 'host', kind: 'HOST:VERIFIED', chunkRef: 'chunk-04', policyHash: h2, result: 'VERIFIED' },
+        { seq: 1, source: 'sandbox', kind: 'NET:OPEN', result: 'DENIED' },
+        { seq: 2, source: 'gateway', kind: 'CONFIG:REJECTED', chunkRef: 'chunk-03', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'host', kind: 'HOST:APPROVE_INTENT', chunkRef: 'chunk-04', policyHash: h2, result: 'PINNED' },
+        { seq: 4, source: 'gateway', kind: 'CONFIG:APPROVED', chunkRef: 'chunk-04', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
+        { seq: 5, source: 'sandbox', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
+        { seq: 6, source: 'host', kind: 'HOST:VERIFIED', chunkRef: 'chunk-04', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
+        { seq: 7, source: 'sandbox', kind: 'HTTP:DENIED', result: 'DENIED' },
       ],
     },
     caseBMeta: {
@@ -780,16 +799,19 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       httpStatus: 200,
       sameSandboxVerified: true,
       outsidePathDenied: true,
+      outsidePathSupervisorDenied: true,
       outsidePathStatus: 'proxy_denied_http_403',
       denialToResponseMs: 1200,
       destroyedAtUtc: '2026-12-19T00:00:30.000Z',
     },
     caseC: {
       requireBinaryIdentity: true,
+      curlSha256Verified: true,
       plainDockerReadSucceeded: true,
       uidParityVerified: true,
       openshellLandlockErrno: 13,
       nonCurlBlocked: true,
+      nonCurlDenialObserved: true,
       auditFixtureExitCode: 3,
       auditFixtureResult: 'unsupported',
       auditFixtureReasonCode: 'unsupported_policy_shape',
@@ -798,10 +820,15 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       completeness: 'COMPLETE',
       createdAtUtc: '2026-12-19T00:00:40.000Z',
       destroyedAtUtc: '2026-12-19T00:00:45.000Z',
-      events: [{ seq: 1, source: 'sandbox', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' }],
+      events: [
+        { seq: 1, source: 'sandbox', kind: 'CONFIG:CONFIGURED', result: 'require_binary_identity=true' },
+        { seq: 2, source: 'sandbox', kind: 'NET:OPEN', result: 'ALLOWED' },
+        { seq: 3, source: 'sandbox', kind: 'NET:OPEN', result: 'DENIED' },
+      ],
     },
     caseDDaemon: {
       requireBinaryIdentity: true,
+      curlSha256Verified: true,
       createdAtUtc: '2026-12-19T00:01:00.000Z',
       creationSource: 'openclaw-plugin',
       lookupResult: {
@@ -830,8 +857,12 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
         },
       ],
       events: [
-        { seq: 1, source: 'gateway', kind: 'CONFIG:APPROVED', chunkRef: 'chunk-06', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
-        { seq: 2, source: 'sandbox', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
+        { seq: 1, source: 'sandbox', kind: 'NET:OPEN', result: 'DENIED' },
+        { seq: 2, source: 'gateway', kind: 'CONFIG:REJECTED', chunkRef: 'chunk-05', result: 'CONFIG:REJECTED' },
+        { seq: 3, source: 'host', kind: 'HOST:APPROVE_INTENT', chunkRef: 'chunk-06', policyHash: h2, result: 'PINNED' },
+        { seq: 4, source: 'gateway', kind: 'CONFIG:APPROVED', chunkRef: 'chunk-06', policyVersion: 2, policyHash: h2, result: 'CONFIG:APPROVED' },
+        { seq: 5, source: 'sandbox', kind: 'CONFIG:LOADED', policyHash: h2, result: 'CONFIG:LOADED' },
+        { seq: 6, source: 'host', kind: 'HOST:VERIFIED', chunkRef: 'chunk-06', policyVersion: 2, policyHash: h2, result: 'VERIFIED' },
       ],
     },
     caseDSession: {

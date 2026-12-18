@@ -40,52 +40,60 @@ setup_egress_counter() {
   sudo iptables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
   sudo iptables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
 
-  # Hook BOTH Docker forwarding path and host OUTPUT path without silently swallowing errors
+  # P1-1: Attach IPv4 chain unconditionally to BOTH OUTPUT and FORWARD (plus DOCKER-USER if present) and fail if attach fails
   if sudo iptables -L DOCKER-USER -n >/dev/null 2>&1; then
     sudo iptables -C DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT
-  else
-    sudo iptables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
   fi
+  sudo iptables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I FORWARD 1 -j CG_EGRESS_AUDIT
   sudo iptables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo iptables -I OUTPUT 1 -j CG_EGRESS_AUDIT
 
-  # Also block & count IPv6 if example.com has AAAA records and ip6tables is available
-  if [[ -n "${EXAMPLE_IPV6S}" ]] && command -v ip6tables >/dev/null 2>&1; then
-    sudo ip6tables -N CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -F CG_EGRESS_AUDIT
-    for ip6 in ${EXAMPLE_IPV6S}; do
-      sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
-      sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
-    done
-    sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I OUTPUT 1 -j CG_EGRESS_AUDIT
+  # P1-1: Require ip6tables and attach IPv6 chain unconditionally to BOTH OUTPUT and FORWARD (fail if unavailable or attach fails)
+  if ! command -v ip6tables >/dev/null 2>&1; then
+    echo "FAIL (P1-1): ip6tables required for IPv6 egress measurement" >&2
+    return 1
   fi
+  sudo ip6tables -N CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -F CG_EGRESS_AUDIT
+  for ip6 in ${EXAMPLE_IPV6S}; do
+    sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 --syn -m comment --comment "cg_example_syn"
+    sudo ip6tables -A CG_EGRESS_AUDIT -d "${ip6}" -p tcp --dport 443 -m comment --comment "cg_example_https" -j REJECT --reject-with tcp-reset
+  done
+  sudo ip6tables -A CG_EGRESS_AUDIT -p udp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
+  sudo ip6tables -A CG_EGRESS_AUDIT -p tcp --dport 53 -m string --algo bm --string "example" -m comment --comment "cg_example_dns" -j DROP
+  if sudo ip6tables -L DOCKER-USER -n >/dev/null 2>&1; then
+    sudo ip6tables -C DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I DOCKER-USER 1 -j CG_EGRESS_AUDIT
+  fi
+  sudo ip6tables -C FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I FORWARD 1 -j CG_EGRESS_AUDIT
+  sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || sudo ip6tables -I OUTPUT 1 -j CG_EGRESS_AUDIT
 
-  # Verify all required rules are actively installed
-  local rules_dump
+  # Verify all required IPv4 & IPv6 chains and rules are actively attached
+  sudo iptables -C OUTPUT -j CG_EGRESS_AUDIT
+  sudo iptables -C FORWARD -j CG_EGRESS_AUDIT
+  sudo ip6tables -C OUTPUT -j CG_EGRESS_AUDIT
+  sudo ip6tables -C FORWARD -j CG_EGRESS_AUDIT
+  local rules_dump rules6_dump
   rules_dump="$(sudo iptables -S CG_EGRESS_AUDIT)"
+  rules6_dump="$(sudo ip6tables -S CG_EGRESS_AUDIT)"
   grep -q 'cg_example_syn' <<< "${rules_dump}"
   grep -q 'cg_example_https' <<< "${rules_dump}"
   grep -q 'cg_example_dns' <<< "${rules_dump}"
+  grep -q 'cg_example_dns' <<< "${rules6_dump}"
 }
 
 zero_egress_counter() {
   sudo iptables -Z CG_EGRESS_AUDIT
-  if sudo ip6tables -L CG_EGRESS_AUDIT -n >/dev/null 2>&1; then
-    sudo ip6tables -Z CG_EGRESS_AUDIT
-  fi
+  sudo ip6tables -Z CG_EGRESS_AUDIT
 }
 
 read_egress_counter() {
-  local https_pkts syn_pkts dns_pkts https6_pkts syn6_pkts
+  local https_pkts syn_pkts dns_pkts https6_pkts syn6_pkts dns6_pkts
   https_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
   syn_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
   dns_pkts="$(sudo iptables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
-  https6_pkts=0
-  syn6_pkts=0
-  if sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x >/dev/null 2>&1; then
-    https6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
-    syn6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
-  fi
-  printf '{"mechanism":"iptables-CG_EGRESS_AUDIT(tcp443+syn+dns53)","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
-    "$(( https_pkts + https6_pkts ))" "${dns_pkts}" "$(( syn_pkts + syn6_pkts ))"
+  https6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_https/{s+=$1} END{print s+0}')"
+  syn6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_syn/{s+=$1} END{print s+0}')"
+  dns6_pkts="$(sudo ip6tables -L CG_EGRESS_AUDIT -v -n -x | awk '/cg_example_dns/{s+=$1} END{print s+0}')"
+  printf '{"mechanism":"iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)","outboundPostCount":%s,"externalDnsQueries":%s,"externalConnectAttempts":%s}\n' \
+    "$(( https_pkts + https6_pkts ))" "$(( dns_pkts + dns6_pkts ))" "$(( syn_pkts + syn6_pkts ))"
 }
 
 teardown_egress_counter() {
@@ -102,6 +110,8 @@ teardown_egress_counter() {
   sudo iptables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -F CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -X CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -D DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || true
+  sudo ip6tables -D FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo ip6tables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo ip6tables -F CG_EGRESS_AUDIT 2>/dev/null || true
   sudo ip6tables -X CG_EGRESS_AUDIT 2>/dev/null || true
@@ -109,10 +119,8 @@ teardown_egress_counter() {
 }
 trap teardown_egress_counter EXIT
 
-CURL_SHA256=""
-if [[ -f "${OUT_DIR}/image-meta.json" ]]; then
-  CURL_SHA256="$(jq -r '.curlSha256 // ""' "${OUT_DIR}/image-meta.json")"
-fi
+# P0-1: Require valid image-meta.json with 64-hex curlSha256 (fail immediately if missing/malformed)
+CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
 
 setup_egress_counter
 TRANSCRIPT_RAW="$(mktemp)"
@@ -122,6 +130,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   zero_egress_counter
   A_AUTO_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-auto --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --approval-mode auto --detach
+  cg_verify_sandbox_curl cg-a-auto "${CURL_SHA256}"
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
     --mtls-dir "${CG_MTLS_DIR}" \
@@ -144,7 +153,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   wait "${DAEMON_AUTO_PID}"
   EGRESS_AUTO="$(read_egress_counter)"
   echo "A_AUTO_EGRESS=${EGRESS_AUTO}"
-  openshell sandbox delete cg-a-auto || true
+  cg_delete_sandbox_and_wait cg-a-auto 60
   A_AUTO_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   echo "=== Case A-gated (global proposal_approval_mode=manual + ClauseGate dual-prover) ==="
@@ -152,6 +161,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell settings set --global --key proposal_approval_mode --value manual --yes
   A_GATED_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-a-gated --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_curl cg-a-gated "${CURL_SHA256}"
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
     --mtls-dir "${CG_MTLS_DIR}" \
@@ -176,7 +186,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   echo "A_GATED_REASON=$(jq -r '.rejection_reason' <<< "${WAIT_A_GATED}")"
   EGRESS_GATED="$(read_egress_counter)"
   echo "A_GATED_EGRESS=${EGRESS_GATED}"
-  openshell sandbox delete cg-a-gated || true
+  cg_delete_sandbox_and_wait cg-a-gated 60
   A_GATED_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   jq -n \

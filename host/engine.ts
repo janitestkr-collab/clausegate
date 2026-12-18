@@ -535,7 +535,21 @@ export class ClauseGateEngine {
       for (const chunk of draft.chunks) {
         const res = await this.processSingleChunkLocked(workspace, sandbox, tracker, chunk, draft.chunks);
         results.push(res);
+        // P0-2: Break batch loop immediately on QUARANTINED OR AMBIGUOUS/INTENT_RECORDED (0 further RPCs same cycle)
         if (res.state === 'QUARANTINED') {
+          break;
+        }
+        const postEntries = (await this.opts.journal.listAll()).filter(
+          (e) => e.sandboxId === sandbox.id,
+        );
+        if (
+          postEntries.some(
+            (e) =>
+              e.status === 'AMBIGUOUS' ||
+              e.status === 'INTENT_RECORDED' ||
+              e.status === 'QUARANTINED',
+          )
+        ) {
           break;
         }
       }
@@ -580,6 +594,43 @@ export class ClauseGateEngine {
       } as PolicyChunk);
 
     const provenance = this.classifyProvenance(tracker, stubChunk);
+    const journaledCandidateHash = (entry.candidateEffectivePolicyHash ?? '').toLowerCase();
+    const journaledCurrentHash = (entry.currentEffectivePolicyHash ?? '').toLowerCase();
+
+    if (!HEX64_RE.test(journaledCandidateHash)) {
+      await this.opts.journal.updateIntent(entry.requestId, { status: 'QUARANTINED' });
+      const q = this.buildResult({
+        sandbox,
+        chunk: stubChunk,
+        provenance,
+        state: 'QUARANTINED',
+        reason: `Persisted intent missing valid 64-hex candidateEffectivePolicyHash; quarantined`,
+      });
+      tracker.decidedChunks.set(entry.chunkId, q);
+      return q;
+    }
+
+    // P0-2: Detect any mutation of candidate or current hash on the re-queried chunk vs original journal
+    const latestCandidateHash = (latest?.candidateEffectivePolicyHash ?? '').toLowerCase();
+    const latestCurrentHash = (latest?.currentEffectivePolicyHash ?? '').toLowerCase();
+    if (
+      latest &&
+      ((latestCandidateHash !== '' && latestCandidateHash !== journaledCandidateHash) ||
+        (HEX64_RE.test(journaledCurrentHash) &&
+          latestCurrentHash !== '' &&
+          latestCurrentHash !== journaledCurrentHash))
+    ) {
+      await this.opts.journal.updateIntent(entry.requestId, { status: 'QUARANTINED' });
+      const q = this.buildResult({
+        sandbox,
+        chunk: stubChunk,
+        provenance,
+        state: 'QUARANTINED',
+        reason: `Reconciled chunk hash (${latestCandidateHash || 'empty'}) != original journaled candidateEffectivePolicyHash (${journaledCandidateHash}); quarantined`,
+      });
+      tracker.decidedChunks.set(entry.chunkId, q);
+      return q;
+    }
 
     if (entry.action === 'reject') {
       if (latest?.status === 'rejected') {
@@ -621,6 +672,19 @@ export class ClauseGateEngine {
     // entry.action === 'approve'
     const statusResp = await this.opts.gateway.getSandboxPolicyStatus(workspace, sandbox.name, 0);
     if (latest?.status === 'approved' && statusResp.revision) {
+      // P0-2: Require latest candidateEffectivePolicyHash to match original journaled hash strictly
+      if (latestCandidateHash !== journaledCandidateHash) {
+        await this.opts.journal.updateIntent(entry.requestId, { status: 'QUARANTINED' });
+        const q = this.buildResult({
+          sandbox,
+          chunk: stubChunk,
+          provenance,
+          state: 'QUARANTINED',
+          reason: `Approved chunk candidate hash (${latestCandidateHash || 'missing'}) != original journaled candidateEffectivePolicyHash (${journaledCandidateHash}); quarantined`,
+        });
+        tracker.decidedChunks.set(entry.chunkId, q);
+        return q;
+      }
       const verified = await this.verifyPostApprovalReloadLocked(
         workspace,
         sandbox,
@@ -636,6 +700,7 @@ export class ClauseGateEngine {
         null,
         null,
         false,
+        journaledCandidateHash,
       );
       if (verified.state === 'VERIFIED') {
         await this.opts.journal.updateIntent(entry.requestId, {
@@ -1347,8 +1412,43 @@ export class ClauseGateEngine {
     const allChunks = await this.opts.gateway.getDraftPolicy(workspace, sandbox.name, '');
     const latest = allChunks.chunks.find((c) => c.id === chunk.id);
     const statusResp = await this.opts.gateway.getSandboxPolicyStatus(workspace, sandbox.name, 0);
+    const journaledCandidateHash = chunk.candidateEffectivePolicyHash.toLowerCase();
+    const latestCandidateHash = (latest?.candidateEffectivePolicyHash ?? '').toLowerCase();
+
+    if (latest && latestCandidateHash !== '' && latestCandidateHash !== journaledCandidateHash) {
+      await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
+      const quarantined = this.buildResult({
+        sandbox,
+        chunk,
+        provenance,
+        state: 'QUARANTINED',
+        reason: `Approve response lost and candidate hash drifted (${latestCandidateHash} != ${journaledCandidateHash}); quarantined`,
+        proverReport,
+        candidateYaml,
+        candidateYamlSha256,
+        approveRpcCalled: true,
+      });
+      tracker.decidedChunks.set(chunk.id, quarantined);
+      return quarantined;
+    }
 
     if (latest?.status === 'approved' && statusResp.revision) {
+      if (latestCandidateHash !== journaledCandidateHash) {
+        await this.opts.journal.updateIntent(requestId, { status: 'QUARANTINED' });
+        const quarantined = this.buildResult({
+          sandbox,
+          chunk,
+          provenance,
+          state: 'QUARANTINED',
+          reason: `Approved chunk candidate hash (${latestCandidateHash || 'missing'}) != journaled (${journaledCandidateHash}); quarantined`,
+          proverReport,
+          candidateYaml,
+          candidateYamlSha256,
+          approveRpcCalled: true,
+        });
+        tracker.decidedChunks.set(chunk.id, quarantined);
+        return quarantined;
+      }
       const verified = await this.verifyPostApprovalReloadLocked(
         workspace,
         sandbox,
@@ -1364,6 +1464,7 @@ export class ClauseGateEngine {
         candidateYaml,
         candidateYamlSha256,
         true,
+        journaledCandidateHash,
       );
       if (verified.state === 'VERIFIED') {
         await this.opts.journal.updateIntent(requestId, {
@@ -1424,9 +1525,14 @@ export class ClauseGateEngine {
     candidateYaml: string | null,
     candidateYamlSha256: string | null,
     approveRpcCalled = true,
+    expectedCandidateHashOverride?: string,
   ): Promise<ChunkEvaluationResult> {
-    const expectedCandidateHash = chunk.candidateEffectivePolicyHash.toLowerCase();
+    const expectedCandidateHash = (
+      expectedCandidateHashOverride ?? chunk.candidateEffectivePolicyHash
+    ).toLowerCase();
     if (
+      !Number.isInteger(approveResp.policyVersion) ||
+      approveResp.policyVersion <= 0 ||
       !HEX64_RE.test(expectedCandidateHash) ||
       !HEX64_RE.test(approveResp.policyHash) ||
       approveResp.policyHash.toLowerCase() !== expectedCandidateHash
@@ -1437,7 +1543,7 @@ export class ClauseGateEngine {
         chunk,
         provenance,
         state: 'QUARANTINED',
-        reason: `Post-approval stored policyHash (${approveResp.policyHash}) != candidateEffectivePolicyHash (${chunk.candidateEffectivePolicyHash})`,
+        reason: `Post-approval stored policyVersion/policyHash (v${approveResp.policyVersion}, ${approveResp.policyHash}) != expected candidateEffectivePolicyHash (${expectedCandidateHash})`,
         proverReport,
         candidateYaml,
         candidateYamlSha256,
@@ -1478,6 +1584,7 @@ export class ClauseGateEngine {
 
       if (
         rev?.status === PolicyStatus.LOADED &&
+        rev.version === approveResp.policyVersion &&
         statusResp.activeVersion === approveResp.policyVersion
       ) {
         if (!HEX64_RE.test(rev.policyHash) || rev.policyHash.toLowerCase() !== expectedCandidateHash) {

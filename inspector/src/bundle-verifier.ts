@@ -78,6 +78,22 @@ const VALID_POLICY_SOURCES = new Set(['sandbox', 'global', 'unspecified']);
 const VALID_APPROVAL_SCOPES = new Set(['global', 'sandbox', 'unspecified']);
 const VALID_LIVE_RECEIPTS = new Set(['PASS', 'FAIL', 'SKIPPED', 'PENDING']);
 
+function isDeniedResult(result: string): boolean {
+  return (
+    /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(result) &&
+    !/\b(?:ALLOWED|PERMITTED)\b/i.test(result) &&
+    !/\bnot\s+(?:denied|blocked|rejected)\b/i.test(result)
+  );
+}
+
+function isSandboxDenialEvent(ev: AuditEvent): boolean {
+  if (ev.source !== 'sandbox') return false;
+  if (ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED') {
+    return !/\b(?:ALLOWED|PERMITTED)\b/i.test(ev.result);
+  }
+  return ev.kind === 'NET:OPEN' && isDeniedResult(ev.result);
+}
+
 export interface VerifyBundleOptions {
   origin: BundleOrigin;
   expectedPublishedSha256?: string | null;
@@ -245,8 +261,33 @@ function validateProverReport(prover: unknown, path: string, errors: string[]): 
       }
     }
   }
-  if (prover.counterexample !== null && !isPlainObject(prover.counterexample)) {
-    errors.push(`${path}.counterexample: must be object or null`);
+  if (prover.counterexample !== null) {
+    if (!isPlainObject(prover.counterexample)) {
+      errors.push(`${path}.counterexample: must be object or null`);
+    } else {
+      checkAllowedKeys(
+        prover.counterexample,
+        [],
+        [
+          'domain',
+          'binary',
+          'ancestor_binary',
+          'binary_identity_required',
+          'host',
+          'destination_ip',
+          'trusted_gateway',
+          'port',
+          'protocol',
+          'method',
+          'path',
+          'field',
+          'boundary',
+          'candidate',
+        ],
+        `${path}.counterexample`,
+        errors,
+      );
+    }
   }
   if (prover.reason_code !== null && typeof prover.reason_code !== 'string') {
     errors.push(`${path}.reason_code: must be string or null`);
@@ -703,7 +744,155 @@ async function validateCase(
               `${dPath}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash`,
             );
           }
+          if (d.state === 'VERIFIED') {
+            const intentEv = caseEvents.find(
+              (ev) =>
+                ev.source === 'host' &&
+                ev.kind === 'HOST:APPROVE_INTENT' &&
+                ev.chunkRef === d.chunkRef &&
+                ev.policyHash === d.candidateEffectivePolicyHash &&
+                (!approveEv || ev.seq < approveEv.seq),
+            );
+            const verifiedEv = caseEvents.find(
+              (ev) =>
+                ev.source === 'host' &&
+                ev.kind === 'HOST:VERIFIED' &&
+                ev.chunkRef === d.chunkRef &&
+                ev.policyVersion === d.appliedPolicyVersion &&
+                ev.policyHash === d.appliedPolicyHash &&
+                (!loadedEv || ev.seq > loadedEv.seq),
+            );
+            if (!intentEv) {
+              errors.push(`${dPath}: VERIFIED missing prior HOST:APPROVE_INTENT event`);
+            }
+            if (!verifiedEv) {
+              errors.push(`${dPath}: VERIFIED missing subsequent HOST:VERIFIED event`);
+            }
+          }
         }
+      }
+    }
+
+    // P0-4: Enforce unified ordered bounded-fix causal chain + case-local lookupResult on B & D
+    if (caseId === 'B' || caseId === 'D') {
+      const denialEv = caseEvents.find((ev) => isSandboxDenialEvent(ev));
+      if (!denialEv) {
+        errors.push(
+          `${path}: missing initial sandbox DENIED event (ALLOWED-only or bare NET:OPEN is insufficient)`,
+        );
+      }
+      const broadDecision = (c.decisions ?? []).find(
+        (d) =>
+          d.provenance === 'agent_authored' &&
+          d.state === 'REJECTED' &&
+          Boolean(d.rejectionReason?.startsWith('CG_SCOPE')),
+      );
+      if (!broadDecision) {
+        errors.push(`${path}: missing agent_authored CG_SCOPE broad REJECTED decision`);
+      }
+      const broadRejectEv =
+        denialEv && broadDecision
+          ? caseEvents.find(
+              (ev) =>
+                ev.source === 'gateway' &&
+                ev.kind === 'CONFIG:REJECTED' &&
+                ev.chunkRef === broadDecision.chunkRef &&
+                ev.seq > denialEv.seq,
+            )
+          : undefined;
+      if (broadDecision && !broadRejectEv) {
+        errors.push(
+          `${path}: missing ordered gateway CONFIG:REJECTED event for broad chunk ${broadDecision.chunkRef} after initial denial`,
+        );
+      }
+      const narrowDecision = (c.decisions ?? []).find(
+        (d) =>
+          d.provenance === 'agent_authored' &&
+          d.state === 'VERIFIED' &&
+          (!broadDecision || d.chunkRef !== broadDecision.chunkRef),
+      );
+      if (!narrowDecision) {
+        errors.push(`${path}: missing distinct agent_authored narrow VERIFIED decision`);
+      } else {
+        const candHash = narrowDecision.candidateEffectivePolicyHash ?? '';
+        const appliedHash = narrowDecision.appliedPolicyHash ?? '';
+        const intentEv =
+          broadRejectEv && HEX64_RE.test(candHash)
+            ? caseEvents.find(
+                (ev) =>
+                  ev.source === 'host' &&
+                  ev.kind === 'HOST:APPROVE_INTENT' &&
+                  ev.chunkRef === narrowDecision.chunkRef &&
+                  ev.policyHash === candHash &&
+                  ev.seq > broadRejectEv.seq,
+              )
+            : undefined;
+        if (!intentEv) {
+          errors.push(
+            `${path}: missing ordered HOST:APPROVE_INTENT event for ${narrowDecision.chunkRef} after broad rejection`,
+          );
+        }
+        const approveEv = intentEv
+          ? caseEvents.find(
+              (ev) =>
+                ev.source === 'gateway' &&
+                ev.kind === 'CONFIG:APPROVED' &&
+                ev.chunkRef === narrowDecision.chunkRef &&
+                ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+                ev.policyHash === candHash &&
+                ev.seq > intentEv.seq,
+            )
+          : undefined;
+        if (!approveEv) {
+          errors.push(
+            `${path}: missing ordered CONFIG:APPROVED event for ${narrowDecision.chunkRef} after HOST:APPROVE_INTENT`,
+          );
+        }
+        const loadedEv =
+          approveEv && HEX64_RE.test(appliedHash) && appliedHash === candHash
+            ? caseEvents.find(
+                (ev) =>
+                  ev.source === 'sandbox' &&
+                  ev.kind === 'CONFIG:LOADED' &&
+                  ev.policyHash === appliedHash &&
+                  ev.seq > approveEv.seq,
+              )
+            : undefined;
+        if (!loadedEv) {
+          errors.push(
+            `${path}: missing ordered CONFIG:LOADED event for ${narrowDecision.chunkRef} after CONFIG:APPROVED`,
+          );
+        }
+        const verifiedEv = loadedEv
+          ? caseEvents.find(
+              (ev) =>
+                ev.source === 'host' &&
+                ev.kind === 'HOST:VERIFIED' &&
+                ev.chunkRef === narrowDecision.chunkRef &&
+                ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+                ev.policyHash === appliedHash &&
+                ev.seq > loadedEv.seq,
+            )
+          : undefined;
+        if (!verifiedEv) {
+          errors.push(
+            `${path}: missing ordered HOST:VERIFIED event for ${narrowDecision.chunkRef} after CONFIG:LOADED`,
+          );
+        }
+      }
+      const lr = c.lookupResult;
+      if (
+        !lr ||
+        typeof lr.advisoryId !== 'string' ||
+        lr.advisoryId.length === 0 ||
+        typeof lr.cveAlias !== 'string' ||
+        lr.cveAlias.length === 0 ||
+        lr.httpStatus !== 200 ||
+        lr.sameSandboxVerified !== true
+      ) {
+        errors.push(
+          `${path}: missing valid case-local lookupResult (advisoryId, cveAlias, httpStatus=200, sameSandboxVerified=true)`,
+        );
       }
     }
   }
@@ -928,6 +1117,8 @@ async function validatePayloadSchema(
           'proverBinarySha256',
           'openclawVersion',
           'openclawPluginVersion',
+          'controlImageDigest',
+          'agentImageDigest',
           'ollamaModel',
           'ollamaManifestSha256',
         ],
@@ -963,6 +1154,8 @@ async function validatePayloadSchema(
         'proverBinarySha256',
         'openclawVersion',
         'openclawPluginVersion',
+        'controlImageDigest',
+        'agentImageDigest',
         'ollamaModel',
         'ollamaManifestSha256',
       ]) {

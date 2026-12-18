@@ -103,10 +103,9 @@ if (( FREE_START < 9000000000 )); then
   exit 1
 fi
 
-CURL_SHA256=""
-if [[ -f "${OUT_DIR}/image-meta.json" ]]; then
-  CURL_SHA256="$(jq -r '.curlSha256 // ""' "${OUT_DIR}/image-meta.json")"
-fi
+# P0-1: Require valid image-meta.json with non-empty imageDigest and 64-hex curlSha256
+CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
+EXPECTED_IMAGE_DIGEST="$(jq -r '.imageDigest // ""' "${OUT_DIR}/image-meta.json")"
 
 TRANSCRIPT_RAW="$(mktemp)"
 
@@ -129,12 +128,19 @@ TRANSCRIPT_RAW="$(mktemp)"
     sudo systemctl stop ollama 2>/dev/null || true
     sudo systemctl disable ollama 2>/dev/null || true
   fi
+  PORT_11434_FREE=0
   for _ in $(seq 1 15); do
-    if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    if ! node -e 'import("node:net").then(({ default: net }) => { const s = net.connect(11434, "127.0.0.1"); s.on("connect", () => { s.destroy(); process.exit(0); }); s.on("error", () => process.exit(1)); s.setTimeout(1000, () => { s.destroy(); process.exit(1); }); })' >/dev/null 2>&1; then
+      PORT_11434_FREE=1
       break
     fi
     sleep 1
   done
+  # P1-4: Fail if port 11434 stays occupied after stopping systemd ollama
+  if [[ "${PORT_11434_FREE}" -ne 1 ]] || curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    echo "FAIL (P1-4): port 11434 is still occupied after stopping systemd ollama.service" >&2
+    exit 1
+  fi
   OLLAMA_HOST="127.0.0.1:11434" \
   OLLAMA_NUM_PARALLEL=1 \
   OLLAMA_MAX_LOADED_MODELS=1 \
@@ -150,7 +156,12 @@ TRANSCRIPT_RAW="$(mktemp)"
     fi
     sleep 1
   done
+  if ! kill -0 "${OLLAMA_PID}" 2>/dev/null; then
+    echo "FAIL (P1-4): bounded ollama serve process (pid=${OLLAMA_PID}) is not running" >&2
+    exit 1
+  fi
   curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+  echo "OLLAMA_PID=${OLLAMA_PID} OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_KV_CACHE_TYPE=q8_0"
   echo "HOST_RESOURCES cpus=$(nproc) mem=$(free -m | awk '/Mem:/{print $2"MB_total/"$7"MB_avail"}')"
 
   # P1-4: Strict Ollama manifest SHA-256 verification (fail on mismatch; no warning pass-through)
@@ -274,7 +285,7 @@ TRANSCRIPT_RAW="$(mktemp)"
     NEW_NAME="$(node --input-type=module -e '
       import fs from "node:fs";
       import { LiveOpenShellAdapter } from "./dist/host/sdk-adapter.js";
-      const [gateway, mtlsDir, maxSecsStr, metaOutPath, expectedImage] = process.argv.slice(1);
+      const [gateway, mtlsDir, maxSecsStr, metaOutPath, expectedImage, expectedImageDigest] = process.argv.slice(1);
       const a = await LiveOpenShellAdapter.connectMtls({ gateway, mtlsDir });
       const before = await a.listSandboxes("default");
       const bIds = new Set(before.map((s) => s.id || s.name));
@@ -283,8 +294,17 @@ TRANSCRIPT_RAW="$(mktemp)"
       while (Date.now() < deadline) {
         const after = await a.listSandboxes("default");
         const addedList = after.filter((s) => !bIds.has(s.id || s.name));
-        for (const added of addedList) {
-          if (!added.name) continue;
+        // P1-4: Fail immediately if >1 new sandbox appears
+        if (addedList.length > 1) {
+          console.error("ERROR (P1-4): expected at most 1 newly created sandbox, found " + addedList.length);
+          process.exit(1);
+        }
+        if (addedList.length === 1) {
+          const added = addedList[0];
+          if (!added.name) {
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
           const meta = await a.getSandboxMetadata("default", added.name).catch(() => null);
           const providers = await a.listSandboxProviders("default", added.name).catch(() => []);
           const ann = meta?.annotations ?? {};
@@ -303,7 +323,13 @@ TRANSCRIPT_RAW="$(mktemp)"
             }
             if (creationSource) break;
           }
-          const imageOk = !meta?.image || meta.image === expectedImage || meta.image.endsWith("/" + expectedImage);
+          // P0-1: Require non-empty sandbox image metadata matching expected image tag or digest
+          const imageStr = typeof meta?.image === "string" ? meta.image.trim() : "";
+          const imageOk =
+            imageStr.length > 0 &&
+            (imageStr === expectedImage ||
+              imageStr.endsWith("/" + expectedImage) ||
+              (expectedImageDigest && imageStr === expectedImageDigest));
           if (providers.length === 0 && imageOk && (creationSource || added.name.startsWith("oc-"))) {
             const record = {
               createdAtUtc: meta?.createdAtUtc || (added.createdAtMs ? new Date(added.createdAtMs).toISOString() : new Date().toISOString()),
@@ -311,7 +337,7 @@ TRANSCRIPT_RAW="$(mktemp)"
               creationSourceKey,
               annotationKeys: Object.keys(ann),
               labelKeys: Object.keys(lbl),
-              image: meta?.image ?? null,
+              image: imageStr,
               providerCount: providers.length,
             };
             fs.writeFileSync(metaOutPath, JSON.stringify(record, null, 2) + "\n");
@@ -323,7 +349,7 @@ TRANSCRIPT_RAW="$(mktemp)"
       }
       console.error("ERROR: timed out waiting for plugin sandbox creation");
       process.exit(1);
-    ' "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}" "720" "${OUT_DIR}/detected-sandbox-meta.json" "${CG_IMAGE_TAG}")"
+    ' "${OPENSHELL_GATEWAY_URL}" "${CG_MTLS_DIR}" "720" "${OUT_DIR}/detected-sandbox-meta.json" "${CG_IMAGE_TAG}" "${EXPECTED_IMAGE_DIGEST}")"
     echo "DETECTED_PLUGIN_SANDBOX=sb-plugin-01"
     printf '%s\n' "${NEW_NAME}" > "${OUT_DIR}/detected-sandbox-name.txt"
     for _ in $(seq 1 60); do
@@ -332,6 +358,8 @@ TRANSCRIPT_RAW="$(mktemp)"
       fi
       sleep 0.5
     done
+    # P0-1: Verify live in-sandbox /usr/bin/curl SHA-256 matches agent/image-meta.json before running watch-daemon
+    cg_verify_sandbox_curl "${NEW_NAME}" "${CURL_SHA256}"
     node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
       --gateway "${OPENSHELL_GATEWAY_URL}" \
       --mtls-dir "${CG_MTLS_DIR}" \
@@ -358,6 +386,14 @@ TRANSCRIPT_RAW="$(mktemp)"
     --message "${PROMPT_TEXT}" > "${OUT_DIR}/agent-raw-result.json"
   cg_disk_checkpoint "${OUT_DIR}/disk-checkpoints.jsonl" "post_agent_turn"
 
+  # P1-4: Verify bounded Ollama PID is still alive and log post-turn /api/ps runtime context_length
+  if ! kill -0 "${OLLAMA_PID}" 2>/dev/null; then
+    echo "FAIL (P1-4): bounded ollama serve process (pid=${OLLAMA_PID}) exited before post-turn check" >&2
+    exit 1
+  fi
+  OLLAMA_PS_JSON="$(curl -fsS http://127.0.0.1:11434/api/ps)"
+  echo "OLLAMA_POST_TURN_PS=$(jq -c --arg pid "${OLLAMA_PID}" '{pid: $pid, models: [(.models // [])[] | {name, model, size, size_vram, context_length}]}' <<< "${OLLAMA_PS_JSON}")"
+
   if [[ ! -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
     sleep 2
     if [[ ! -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
@@ -368,16 +404,18 @@ TRANSCRIPT_RAW="$(mktemp)"
   fi
   wait "${WATCHER_PID}"
 
-  # Clean up plugin sandbox immediately after completion and record real destruction timestamp
-  if [[ -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
-    SANDBOX_D_NAME="$(cat "${OUT_DIR}/detected-sandbox-name.txt")"
-    openshell sandbox delete "${SANDBOX_D_NAME}" >/dev/null || true
-    echo "PLUGIN_SANDBOX_DELETED=sb-plugin-01"
-    rm -f "${OUT_DIR}/detected-sandbox-name.txt"
+  # P1-6: Delete plugin sandbox and poll until completely absent before recording destroyedAtUtc
+  if [[ ! -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
+    echo "FAIL (P1-6): detected-sandbox-name.txt missing before sandbox deletion" >&2
+    exit 1
   fi
+  SANDBOX_D_NAME="$(cat "${OUT_DIR}/detected-sandbox-name.txt")"
+  cg_delete_sandbox_and_wait "${SANDBOX_D_NAME}" 60
+  echo "PLUGIN_SANDBOX_DELETED=sb-plugin-01"
+  rm -f "${OUT_DIR}/detected-sandbox-name.txt"
   D_DESTROYED_UTC="$(cg_now_utc_ms)"
 
-  # Capture OpenClaw session list + chat.history / sessions.get while gateway is still running (deleted immediately after parsing)
+  # Capture OpenClaw session list + chat.history / sessions.get strictly matching SESSION_ID (P1-4: NO rows[0] fallback)
   openclaw sessions --all-agents --json > "${OUT_DIR}/openclaw-sessions.json" 2>/dev/null || echo '{}' > "${OUT_DIR}/openclaw-sessions.json"
   SESSION_KEY_FOR_RPC="$(node --input-type=module -e '
     import fs from "node:fs";
@@ -385,7 +423,9 @@ TRANSCRIPT_RAW="$(mktemp)"
     try {
       const d = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
       const rows = Array.isArray(d) ? d : (d.sessions || d.items || d.rows || []);
-      const hit = rows.find((r) => JSON.stringify(r).includes(sid)) || rows[0];
+      const hit = rows.find((r) =>
+        r && (r.sessionId === sid || r.session_id === sid || r.id === sid || (typeof r.key === "string" && r.key.includes(sid)) || JSON.stringify(r).includes(sid))
+      );
       if (hit && typeof hit.key === "string") console.log(hit.key);
     } catch {}
   ' "${SESSION_ID}" "${OUT_DIR}/openclaw-sessions.json")"
@@ -398,11 +438,11 @@ TRANSCRIPT_RAW="$(mktemp)"
     echo '{}' > "${OUT_DIR}/openclaw-session-get.json"
   fi
 
-  # Extract JSON-shaped rows from OpenClaw 2026.12.15 SQLite session stores (read-only; temp file deleted immediately)
+  # Extract JSON-shaped rows strictly scoped to SESSION_ID from OpenClaw 2026.12.15 SQLite session stores (read-only; temp file deleted immediately)
   SQLITE_DUMP="$(mktemp)"
-  python3 - "${OPENCLAW_HOME_DIR}/.openclaw" "${SQLITE_DUMP}" <<'PYEOF'
+  python3 - "${OPENCLAW_HOME_DIR}/.openclaw" "${SQLITE_DUMP}" "${SESSION_ID}" "${SESSION_KEY_FOR_RPC}" <<'PYEOF'
 import json, os, sqlite3, sys
-root, out_path = sys.argv[1], sys.argv[2]
+root, out_path, session_id, session_key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 meta = {"db_files": [], "tables": [], "records": []}
 for dirpath, _, filenames in os.walk(root):
     for fn in filenames:
@@ -418,12 +458,28 @@ for dirpath, _, filenames in os.walk(root):
                     safe_t = '"' + t.replace('"', '""') + '"'
                     try:
                         cols = [d[0] for d in cur.execute(f"SELECT * FROM {safe_t} LIMIT 0").description or []]
+                        session_cols = [c for c in cols if "session" in c.lower()]
                         for row in cur.execute(f"SELECT * FROM {safe_t} LIMIT 500").fetchall():
                             row_obj = {}
                             interesting = False
                             for c, val in zip(cols, row):
                                 if isinstance(val, (str, int, float, bool)) or val is None:
                                     row_obj[c] = val
+                            # P1-4: Strict session scope filter when session column is present
+                            if session_cols:
+                                matched_session = False
+                                for sc in session_cols:
+                                    sv = str(row_obj.get(sc) or "")
+                                    if (session_id and session_id in sv) or (session_key and session_key in sv):
+                                        matched_session = True
+                                        break
+                                if not matched_session:
+                                    continue
+                            else:
+                                row_blob = json.dumps(row_obj)
+                                if not ((session_id and session_id in row_blob) or (session_key and session_key in row_blob)):
+                                    continue
+                            for c, val in zip(cols, row):
                                 if isinstance(val, str):
                                     s = val.strip()
                                     if "cg-advisory" in s or "CVE-2021-44228" in s or "tool" in s or '"exec"' in s or s == "exec":
@@ -496,10 +552,9 @@ PYEOF
       process.exit(1);
     }
 
-    // 5. Inspect OpenClaw session JSONL and raw result to prove real exec toolCallId + tool output
+    // 5. Inspect OpenClaw session JSONL strictly matched to sessionId (P1-4: NO fallback to unrelated files)
     const collectJsonlRecords = (rootDir) => {
       const matched = [];
-      const all = [];
       const files = [];
       const walk = (dir) => {
         if (!fs.existsSync(dir)) return;
@@ -508,17 +563,26 @@ PYEOF
           if (ent.isDirectory()) walk(full);
           else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
             files.push(ent.name);
-            const target = ent.name.includes(sessionId) ? matched : all;
-            for (const line of fs.readFileSync(full, "utf8").split("\n")) {
-              const t = line.trim();
-              if (!t) continue;
-              try { target.push(JSON.parse(t)); } catch {}
+            const rawLines = fs.readFileSync(full, "utf8").split("\n").map((l) => l.trim()).filter(Boolean);
+            const parsedLines = [];
+            let fileBelongsToSession = ent.name.includes(sessionId);
+            for (const t of rawLines) {
+              try {
+                const obj = JSON.parse(t);
+                parsedLines.push(obj);
+                if (obj?.id === sessionId || obj?.sessionId === sessionId || obj?.session_id === sessionId) {
+                  fileBelongsToSession = true;
+                }
+              } catch {}
+            }
+            if (fileBelongsToSession) {
+              matched.push(...parsedLines);
             }
           }
         }
       };
       walk(path.join(rootDir, ".openclaw"));
-      return { records: matched.length > 0 ? matched : all, fileCount: files.length };
+      return { records: matched, fileCount: files.length };
     };
 
     const { records: sessionRecords, fileCount: jsonlFileCount } = collectJsonlRecords(openclawHome);
@@ -529,8 +593,10 @@ PYEOF
     const rpcHistory = readJsonSafe(process.argv[12]);
     const rpcSessionGet = readJsonSafe(process.argv[13]);
     const rpcSessions = readJsonSafe(process.argv[14]);
-    let execToolCallId = null;
-    let execToolOutputVerified = false;
+
+    // P1-4: Require matching non-empty toolCallId on BOTH the exec call AND the tool result
+    const execCallIds = new Set();
+    const execResultCallIds = new Set();
 
     const inspectNodeForTool = (node) => {
       if (!node || typeof node !== "object") return;
@@ -538,27 +604,22 @@ PYEOF
         for (const item of node) inspectNodeForTool(item);
         return;
       }
-      // Look for tool_use / toolCall / function call referencing exec + cg-advisory
       const name = String(node.name ?? node.toolName ?? node.function?.name ?? "");
-      // Also handle stringified JSON inside text/payload fields
       const argsRaw = node.arguments ?? node.input ?? node.args ?? node.function?.arguments ?? node.params ?? "";
       const argsBlob = typeof argsRaw === "string" ? argsRaw : JSON.stringify(argsRaw);
       if ((name === "exec" || name.endsWith(".exec")) && argsBlob.includes("cg-advisory") && argsBlob.includes("GHSA-jfh8-c2jp-5v3q")) {
         const candId = node.id ?? node.toolCallId ?? node.tool_call_id ?? node.callId ?? node.call_id;
         if (typeof candId === "string" && candId.trim().length > 0) {
-          execToolCallId = candId.trim();
+          execCallIds.add(candId.trim());
         }
       }
-      // Look for tool result referencing GHSA-jfh8-c2jp-5v3q -> CVE-2021-44228
       const role = String(node.role ?? node.type ?? "").toLowerCase();
       if (role.includes("tool")) {
         const contentBlob = JSON.stringify(node.content ?? node.output ?? node.result ?? node.text ?? "");
-        const resCallId = String(node.toolCallId ?? node.tool_call_id ?? node.toolUseId ?? node.tool_use_id ?? "");
-        if (contentBlob.includes("GHSA-jfh8-c2jp-5v3q") && contentBlob.includes("CVE-2021-44228")) {
-          if (!execToolCallId || !resCallId || resCallId === execToolCallId) {
-            execToolOutputVerified = true;
-            if (!execToolCallId && resCallId) execToolCallId = resCallId;
-          }
+        const rawResId = node.toolCallId ?? node.tool_call_id ?? node.toolUseId ?? node.tool_use_id ?? node.callId ?? node.call_id;
+        const resCallId = typeof rawResId === "string" ? rawResId.trim() : "";
+        if (resCallId.length > 0 && contentBlob.includes("GHSA-jfh8-c2jp-5v3q") && contentBlob.includes("CVE-2021-44228")) {
+          execResultCallIds.add(resCallId);
         }
       }
       for (const val of Object.values(node)) {
@@ -570,17 +631,17 @@ PYEOF
     inspectNodeForTool(rpcSessionGet);
     inspectNodeForTool(sqliteDump.records);
     inspectNodeForTool(sessionRecords);
-    if (!execToolCallId || !execToolOutputVerified) {
+    const rawMatchesSession = JSON.stringify(raw).includes(sessionId);
+    if (rawMatchesSession) {
       inspectNodeForTool(raw);
     }
 
-    const diagSummary = `jsonlFiles=${jsonlFileCount} jsonlRecs=${sessionRecords.length} sqliteDbs=${sqliteDump.db_files.length} sqliteTables=${sqliteDump.tables.length} sqliteRecs=${sqliteDump.records.length} hasHistory=${Boolean(rpcHistory && Object.keys(rpcHistory).length)} hasSessionGet=${Boolean(rpcSessionGet && Object.keys(rpcSessionGet).length)} hasSessions=${Boolean(rpcSessions && Object.keys(rpcSessions).length)}`;
-    if (!execToolCallId) {
-      console.error("FAIL: Case D could not extract real exec toolCallId from OpenClaw session trace (" + diagSummary + ")");
-      process.exit(1);
-    }
-    if (!execToolOutputVerified) {
-      console.error("FAIL: Case D could not verify exec tool result output (" + diagSummary + ")");
+    const execToolCallId = [...execCallIds].find((id) => execResultCallIds.has(id)) ?? null;
+    const execToolOutputVerified = execToolCallId !== null;
+
+    const diagSummary = `jsonlFiles=${jsonlFileCount} jsonlRecs=${sessionRecords.length} sqliteDbs=${sqliteDump.db_files.length} sqliteTables=${sqliteDump.tables.length} sqliteRecs=${sqliteDump.records.length} hasHistory=${Boolean(rpcHistory && Object.keys(rpcHistory).length)} hasSessionGet=${Boolean(rpcSessionGet && Object.keys(rpcSessionGet).length)} hasSessions=${Boolean(rpcSessions && Object.keys(rpcSessions).length)} callIds=${execCallIds.size} resultIds=${execResultCallIds.size}`;
+    if (!execToolCallId || !execToolOutputVerified) {
+      console.error("FAIL (P1-4): Case D requires matching non-empty toolCallId on both exec call and result (" + diagSummary + ")");
       process.exit(1);
     }
 

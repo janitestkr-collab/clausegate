@@ -457,7 +457,7 @@ async function run() {
           ctaHeight: ctaRect ? Math.round(ctaRect.height) : 0,
           ctaBottom: ctaRect ? Math.round(ctaRect.bottom) : 0,
           hasRecordedInCi: bodyText.includes('Recorded in CI'),
-          hasNoRequestSent: bodyText.includes('No request was sent to example.com.'),
+          hasMeasuredZeroEgress: bodyText.includes('0 measured packets to example.com (TCP/443: 0 · SYN: 0 · DNS/53: 0'),
           hasScopeLine: bodyText.includes('The browser replays recorded checks. It cannot grant access.'),
         };
       })()`);
@@ -475,7 +475,7 @@ async function run() {
         `${vp.name}: Primary CTA bottom (${vpMetrics.ctaBottom}) exceeds fold (${vp.height})`,
       );
       assert.equal(vpMetrics.hasRecordedInCi, true);
-      assert.equal(vpMetrics.hasNoRequestSent, true);
+      assert.equal(vpMetrics.hasMeasuredZeroEgress, true);
       assert.equal(vpMetrics.hasScopeLine, true);
 
       if (!SKIP_SCREENSHOTS) {

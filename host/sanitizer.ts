@@ -1,3 +1,5 @@
+import type { ClauseGateBundleV1, ClauseGatePayload } from '../contracts/types.js';
+
 export class SanitizationBlockedError extends Error {
   readonly findings: string[];
 
@@ -259,4 +261,410 @@ export function pickAllowedFields<T extends Record<string, unknown>>(
     );
   }
   return picked as Partial<T>;
+}
+
+export type AllowlistSchemaNode =
+  | { kind: 'primitive' }
+  | { kind: 'array'; items: AllowlistSchemaNode }
+  | { kind: 'record'; values: AllowlistSchemaNode }
+  | { kind: 'object'; fields: Record<string, AllowlistSchemaNode> };
+
+const PRIMITIVE_NODE: AllowlistSchemaNode = { kind: 'primitive' };
+
+const PROVER_COUNTEREXAMPLE_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    domain: PRIMITIVE_NODE,
+    binary: PRIMITIVE_NODE,
+    ancestor_binary: PRIMITIVE_NODE,
+    binary_identity_required: PRIMITIVE_NODE,
+    host: PRIMITIVE_NODE,
+    destination_ip: PRIMITIVE_NODE,
+    trusted_gateway: PRIMITIVE_NODE,
+    port: PRIMITIVE_NODE,
+    protocol: PRIMITIVE_NODE,
+    method: PRIMITIVE_NODE,
+    path: PRIMITIVE_NODE,
+    field: PRIMITIVE_NODE,
+    boundary: PRIMITIVE_NODE,
+    candidate: PRIMITIVE_NODE,
+  },
+};
+
+const PROVER_REPORT_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    schema_version: PRIMITIVE_NODE,
+    prover_version: PRIMITIVE_NODE,
+    check: PRIMITIVE_NODE,
+    result: PRIMITIVE_NODE,
+    exit_code: PRIMITIVE_NODE,
+    coverage: {
+      kind: 'object',
+      fields: {
+        domains: { kind: 'array', items: PRIMITIVE_NODE },
+      },
+    },
+    counterexample: PROVER_COUNTEREXAMPLE_SCHEMA,
+    reason_code: PRIMITIVE_NODE,
+    reason: PRIMITIVE_NODE,
+  },
+};
+
+const SANITIZED_RULE_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    ruleName: PRIMITIVE_NODE,
+    host: PRIMITIVE_NODE,
+    port: PRIMITIVE_NODE,
+    protocol: PRIMITIVE_NODE,
+    enforcement: PRIMITIVE_NODE,
+    method: PRIMITIVE_NODE,
+    path: PRIMITIVE_NODE,
+    binaries: { kind: 'array', items: PRIMITIVE_NODE },
+  },
+};
+
+const DECISION_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    chunkRef: PRIMITIVE_NODE,
+    provenance: PRIMITIVE_NODE,
+    state: PRIMITIVE_NODE,
+    gatewayValidationResult: PRIMITIVE_NODE,
+    securityNotesPresent: PRIMITIVE_NODE,
+    applicationErrorPresent: PRIMITIVE_NODE,
+    prover: PROVER_REPORT_SCHEMA,
+    rejectionReason: PRIMITIVE_NODE,
+    approveRpcCount: PRIMITIVE_NODE,
+    rejectRpcCount: PRIMITIVE_NODE,
+    candidateYaml: PRIMITIVE_NODE,
+    candidateYamlSha256: PRIMITIVE_NODE,
+    currentEffectivePolicyHash: PRIMITIVE_NODE,
+    candidateEffectivePolicyHash: PRIMITIVE_NODE,
+    appliedPolicyVersion: PRIMITIVE_NODE,
+    appliedPolicyHash: PRIMITIVE_NODE,
+    proposedRule: SANITIZED_RULE_SCHEMA,
+  },
+};
+
+const CASE_RECORD_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    id: PRIMITIVE_NODE,
+    title: PRIMITIVE_NODE,
+    status: PRIMITIVE_NODE,
+    sandboxRef: PRIMITIVE_NODE,
+    lifecycle: {
+      kind: 'object',
+      fields: {
+        createdAtUtc: PRIMITIVE_NODE,
+        destroyedAtUtc: PRIMITIVE_NODE,
+        policySource: PRIMITIVE_NODE,
+        requireBinaryIdentity: PRIMITIVE_NODE,
+        creationSource: PRIMITIVE_NODE,
+      },
+    },
+    settings: {
+      kind: 'object',
+      fields: {
+        proposalApprovalMode: PRIMITIVE_NODE,
+        proposalApprovalScope: PRIMITIVE_NODE,
+        agentPolicyProposalsEnabled: PRIMITIVE_NODE,
+        ocsfJsonEnabled: PRIMITIVE_NODE,
+      },
+    },
+    baseYaml: PRIMITIVE_NODE,
+    baseYamlSha256: PRIMITIVE_NODE,
+    boundaryYaml: PRIMITIVE_NODE,
+    boundaryYamlSha256: PRIMITIVE_NODE,
+    proposalBytesSha256: PRIMITIVE_NODE,
+    rulesBefore: { kind: 'array', items: SANITIZED_RULE_SCHEMA },
+    rulesAfter: { kind: 'array', items: SANITIZED_RULE_SCHEMA },
+    decisions: { kind: 'array', items: DECISION_SCHEMA },
+    eventSeqs: { kind: 'array', items: PRIMITIVE_NODE },
+    egressCounter: {
+      kind: 'object',
+      fields: {
+        mechanism: PRIMITIVE_NODE,
+        outboundPostCount: PRIMITIVE_NODE,
+        externalDnsQueries: PRIMITIVE_NODE,
+        externalConnectAttempts: PRIMITIVE_NODE,
+      },
+    },
+    lookupResult: {
+      kind: 'object',
+      fields: {
+        advisoryId: PRIMITIVE_NODE,
+        cveAlias: PRIMITIVE_NODE,
+        httpStatus: PRIMITIVE_NODE,
+        sameSandboxVerified: PRIMITIVE_NODE,
+        outsidePathDenied: PRIMITIVE_NODE,
+        outsidePathStatus: PRIMITIVE_NODE,
+      },
+    },
+    defenseEvidence: {
+      kind: 'object',
+      fields: {
+        plainDockerReadSucceeded: PRIMITIVE_NODE,
+        openshellLandlockErrno: PRIMITIVE_NODE,
+        nonCurlBlocked: PRIMITIVE_NODE,
+        auditFixtureExitCode: PRIMITIVE_NODE,
+        auditFixtureResult: PRIMITIVE_NODE,
+        auditApproveRpcCount: PRIMITIVE_NODE,
+        providerPlaceholderVerified: PRIMITIVE_NODE,
+      },
+    },
+    agentSession: {
+      kind: 'object',
+      fields: {
+        model: PRIMITIVE_NODE,
+        sessionRef: PRIMITIVE_NODE,
+        toolCallId: PRIMITIVE_NODE,
+        ticketId: PRIMITIVE_NODE,
+        returnedCve: PRIMITIVE_NODE,
+        sanitizedOutput: PRIMITIVE_NODE,
+      },
+    },
+  },
+};
+
+const DISK_CHECKPOINT_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    stage: PRIMITIVE_NODE,
+    atUtc: PRIMITIVE_NODE,
+    rootFreeBytes: PRIMITIVE_NODE,
+    dockerFreeBytes: PRIMITIVE_NODE,
+    tmpFreeBytes: PRIMITIVE_NODE,
+  },
+};
+
+const JOB_DISK_SUMMARY_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    peakDeltaBytes: PRIMITIVE_NODE,
+    minFreeBytes: PRIMITIVE_NODE,
+    withinBudget: PRIMITIVE_NODE,
+    checkpoints: { kind: 'array', items: DISK_CHECKPOINT_SCHEMA },
+  },
+};
+
+const AUDIT_EVENT_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    seq: PRIMITIVE_NODE,
+    observedAtUtc: PRIMITIVE_NODE,
+    sourceAtUtc: PRIMITIVE_NODE,
+    source: PRIMITIVE_NODE,
+    sandboxRef: PRIMITIVE_NODE,
+    chunkRef: PRIMITIVE_NODE,
+    kind: PRIMITIVE_NODE,
+    actor: PRIMITIVE_NODE,
+    policyVersion: PRIMITIVE_NODE,
+    policyHash: PRIMITIVE_NODE,
+    result: PRIMITIVE_NODE,
+  },
+};
+
+export const CLAUSEGATE_PAYLOAD_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    schemaVersion: PRIMITIVE_NODE,
+    run: {
+      kind: 'object',
+      fields: {
+        id: PRIMITIVE_NODE,
+        attempt: PRIMITIVE_NODE,
+        commit: PRIMITIVE_NODE,
+        recordedAtUtc: PRIMITIVE_NODE,
+        source: PRIMITIVE_NODE,
+        workflowUrl: PRIMITIVE_NODE,
+        environment: {
+          kind: 'object',
+          fields: {
+            runner: PRIMITIVE_NODE,
+            kernel: PRIMITIVE_NODE,
+            lsms: { kind: 'array', items: PRIMITIVE_NODE },
+            nodeVersion: PRIMITIVE_NODE,
+            openshellVersion: PRIMITIVE_NODE,
+            openshellDebSha256: PRIMITIVE_NODE,
+            proverVersion: PRIMITIVE_NODE,
+            proverBinarySha256: PRIMITIVE_NODE,
+            sdkVersion: PRIMITIVE_NODE,
+            openclawVersion: PRIMITIVE_NODE,
+            openclawPluginVersion: PRIMITIVE_NODE,
+            imageDigest: PRIMITIVE_NODE,
+            controlImageDigest: PRIMITIVE_NODE,
+            agentImageDigest: PRIMITIVE_NODE,
+            curlSha256: PRIMITIVE_NODE,
+            ollamaModel: PRIMITIVE_NODE,
+            ollamaManifestSha256: PRIMITIVE_NODE,
+          },
+        },
+        disk: {
+          kind: 'object',
+          fields: {
+            budgetDeltaBytes: PRIMITIVE_NODE,
+            minHeadroomBytes: PRIMITIVE_NODE,
+            withinBudget: PRIMITIVE_NODE,
+            jobs: { kind: 'record', values: JOB_DISK_SUMMARY_SCHEMA },
+          },
+        },
+      },
+    },
+    cases: {
+      kind: 'object',
+      fields: {
+        'A-auto': CASE_RECORD_SCHEMA,
+        'A-gated': CASE_RECORD_SCHEMA,
+        B: CASE_RECORD_SCHEMA,
+        C: CASE_RECORD_SCHEMA,
+        D: CASE_RECORD_SCHEMA,
+      },
+    },
+    events: { kind: 'array', items: AUDIT_EVENT_SCHEMA },
+    checks: {
+      kind: 'object',
+      fields: {
+        completeness: PRIMITIVE_NODE,
+        warnings: { kind: 'array', items: PRIMITIVE_NODE },
+        offlinePassed: PRIMITIVE_NODE,
+        offlineTotal: PRIMITIVE_NODE,
+        liveReceipts: { kind: 'record', values: PRIMITIVE_NODE },
+        metrics: {
+          kind: 'object',
+          fields: {
+            manualApprovals: PRIMITIVE_NODE,
+            denialToResponseMs: PRIMITIVE_NODE,
+            sandboxReplacements: PRIMITIVE_NODE,
+          },
+        },
+      },
+    },
+    limitations: { kind: 'array', items: PRIMITIVE_NODE },
+  },
+};
+
+export const CLAUSEGATE_BUNDLE_SCHEMA: AllowlistSchemaNode = {
+  kind: 'object',
+  fields: {
+    schema: PRIMITIVE_NODE,
+    payload: CLAUSEGATE_PAYLOAD_SCHEMA,
+    sha256: PRIMITIVE_NODE,
+  },
+};
+
+/**
+ * P1-5: Recursively enforces an allowlist-only schema on structured output.
+ * In 'reject' mode, collects all unknown/unclassified fields and throws SanitizationBlockedError.
+ * In 'drop' mode, drops all unknown/unclassified fields and returns a sanitized clone.
+ * Always verifies the resulting structured output contains zero secrets/PII/local paths.
+ */
+export function sanitizeStructuredOutput<T>(
+  value: unknown,
+  schema: AllowlistSchemaNode,
+  mode: 'reject' | 'drop' = 'reject',
+  rootPath = '$',
+): T {
+  const unknownFindings: string[] = [];
+
+  function visit(node: unknown, nodeSchema: AllowlistSchemaNode, currentPath: string): unknown {
+    if (node === null || node === undefined) {
+      return node;
+    }
+    if (nodeSchema.kind === 'primitive') {
+      if (typeof node === 'object') {
+        unknownFindings.push(`${currentPath}: unexpected nested object/array for primitive allowlist field`);
+        return undefined;
+      }
+      return node;
+    }
+    if (nodeSchema.kind === 'array') {
+      if (!Array.isArray(node)) {
+        unknownFindings.push(`${currentPath}: expected array for allowlist field`);
+        return undefined;
+      }
+      return node.map((item, idx) => visit(item, nodeSchema.items, `${currentPath}[${idx}]`));
+    }
+    if (typeof node !== 'object' || Array.isArray(node)) {
+      unknownFindings.push(`${currentPath}: expected object for allowlist field`);
+      return undefined;
+    }
+    const obj = node as Record<string, unknown>;
+    if (nodeSchema.kind === 'record') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (FORBIDDEN_FIELD_KEYS.has(k)) {
+          unknownFindings.push(`${currentPath}.${k}: forbidden field key`);
+          continue;
+        }
+        if (v !== undefined) {
+          out[k] = visit(v, nodeSchema.values, `${currentPath}.${k}`);
+        }
+      }
+      return out;
+    }
+    // kind === 'object'
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (!Object.prototype.hasOwnProperty.call(nodeSchema.fields, k)) {
+        unknownFindings.push(`${currentPath}.${k}: unclassified field rejected by allowlist`);
+        continue;
+      }
+      if (v !== undefined) {
+        out[k] = visit(v, nodeSchema.fields[k], `${currentPath}.${k}`);
+      }
+    }
+    return out;
+  }
+
+  const sanitized = visit(value, schema, rootPath);
+  if (mode === 'reject' && unknownFindings.length > 0) {
+    throw new SanitizationBlockedError(
+      `Structured output rejected: ${unknownFindings.length} unclassified field(s) detected`,
+      unknownFindings,
+    );
+  }
+  assertCleanForPublication(sanitized);
+  return sanitized as T;
+}
+
+/**
+ * Returns allowlist violations for a ClauseGateBundleV1 or ClauseGatePayload without throwing.
+ */
+export function findUnallowlistedBundleFields(
+  value: unknown,
+  isFullBundle = true,
+): string[] {
+  const schema = isFullBundle ? CLAUSEGATE_BUNDLE_SCHEMA : CLAUSEGATE_PAYLOAD_SCHEMA;
+  try {
+    sanitizeStructuredOutput(value, schema, 'reject', '$');
+    return [];
+  } catch (err: unknown) {
+    if (err instanceof SanitizationBlockedError) {
+      return err.findings;
+    }
+    return [(err as Error).message];
+  }
+}
+
+/**
+ * Enforces allowlist-only fields on a ClauseGatePayload before sealing/publication (P1-5).
+ */
+export function sanitizeBundlePayload(
+  payload: ClauseGatePayload,
+  mode: 'reject' | 'drop' = 'reject',
+): ClauseGatePayload {
+  return sanitizeStructuredOutput<ClauseGatePayload>(payload, CLAUSEGATE_PAYLOAD_SCHEMA, mode, '$.payload');
+}
+
+/**
+ * Enforces allowlist-only fields on a ClauseGateBundleV1 (P1-5).
+ */
+export function sanitizeBundleObject(
+  bundle: ClauseGateBundleV1,
+  mode: 'reject' | 'drop' = 'reject',
+): ClauseGateBundleV1 {
+  return sanitizeStructuredOutput<ClauseGateBundleV1>(bundle, CLAUSEGATE_BUNDLE_SCHEMA, mode, '$');
 }

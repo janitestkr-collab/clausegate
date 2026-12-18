@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { CaseId, CaseRecord, ClauseGatePayload } from '../contracts/types.js';
 import { sealBundle, verifyBundleJson } from './bundle.js';
 import { ClauseGateEngine } from './engine.js';
@@ -250,12 +251,25 @@ function extractCreationSourceFromMetadata(
   return null;
 }
 
+export function requireExpectedCurlSha256(
+  raw: string | undefined,
+): { ok: true; sha256: string } | { ok: false; reason: string } {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  if (!trimmed || !HEX64_RE.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Missing or invalid --expected-curl-sha256 (exact 64-char lowercase hex SHA-256 required before any decision)`,
+    };
+  }
+  return { ok: true, sha256: trimmed };
+}
+
 /**
  * Runs the host ClauseGate daemon against a live mTLS OpenShell gateway for a single
  * sandbox case (A-auto, A-gated, B, C, or D) until the expected decision(s) settle or
  * timeout expires, then writes a sanitized case result JSON.
  */
-async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
+export async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const gateway = flags.gateway ?? 'https://127.0.0.1:17670';
   const mtlsDir = flags['mtls-dir'];
   const boundaryPath = flags.boundary;
@@ -268,15 +282,20 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
   const runId = flags['run-id'] ?? 'run1';
   const proverBin = flags.prover ?? '/usr/bin/openshell-prover';
   const durationSec = Number(flags['timeout-secs'] ?? '95');
-  const expectedCurlSha256 = flags['expected-curl-sha256'] ?? '';
+  const curlShaCheck = requireExpectedCurlSha256(flags['expected-curl-sha256']);
   const waitForMarkerPath = flags['wait-for-marker'] ?? '';
 
   if (!mtlsDir || !boundaryPath || !basePath || !sandboxName || !outPath) {
     console.error(
-      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|C|D> --out <json>',
+      'Usage: watch-daemon --mtls-dir <dir> --base <yaml> --boundary <yaml> --sandbox <name> --mode <A-auto|A-gated|B|C|D> --expected-curl-sha256 <64-hex> --out <json>',
     );
     return 2;
   }
+  if (!curlShaCheck.ok) {
+    console.error(`FATAL (P0-1): ${curlShaCheck.reason}`);
+    return 2;
+  }
+  const expectedCurlSha256 = curlShaCheck.sha256;
 
   const daemonStartedAtUtc = new Date().toISOString();
   const [baseYaml, boundaryYaml] = await Promise.all([
@@ -387,19 +406,18 @@ async function cmdWatchDaemon(flags: Record<string, string>): Promise<number> {
       return 1;
     }
 
-    if (expectedCurlSha256 && HEX64_RE.test(expectedCurlSha256)) {
-      const curlCheck = await verifySandboxCurlBinary(
-        adapter,
-        workspace,
-        sandboxName,
-        expectedCurlSha256,
-      );
-      if (!curlCheck.ok) {
-        console.error(`Live curl binary verification failed: ${curlCheck.reason}`);
-        return 1;
-      }
-      curlSha256Verified = true;
+    // P0-1: Always verify live in-sandbox /usr/bin/curl SHA-256 against required 64-hex digest BEFORE any decision
+    const curlCheck = await verifySandboxCurlBinary(
+      adapter,
+      workspace,
+      sandboxName,
+      expectedCurlSha256,
+    );
+    if (!curlCheck.ok) {
+      console.error(`Live curl binary verification failed: ${curlCheck.reason}`);
+      return 1;
     }
+    curlSha256Verified = true;
 
     if (isObserverMode) {
       // Case C read-only observer: signal readiness, wait for guest done marker, collect real watchLogs
@@ -662,7 +680,9 @@ async function main(): Promise<void> {
   process.exitCode = exitCode;
 }
 
-main().catch((err: unknown) => {
-  console.error((err as Error).message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err: unknown) => {
+    console.error((err as Error).message);
+    process.exitCode = 1;
+  });
+}

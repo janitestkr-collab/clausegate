@@ -35,6 +35,9 @@ cleanup_c() {
 }
 trap cleanup_c EXIT
 
+# P0-1: Require valid image-meta.json with 64-hex curlSha256
+CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
+
 TRANSCRIPT_RAW="$(mktemp)"
 
 {
@@ -54,6 +57,7 @@ print(f"{status} UID={uid} GID={gid}")
 
   C_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-c-lock --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/boundary.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_curl cg-case-c-lock "${CURL_SHA256}"
 
   # Attach real watchLogs observer BEFORE probing so require_binary_identity=true & denials are recorded (P1-3)
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
@@ -64,6 +68,7 @@ print(f"{status} UID={uid} GID={gid}")
     --sandbox cg-case-c-lock \
     --mode C \
     --run-id casec \
+    --expected-curl-sha256 "${CURL_SHA256}" \
     --wait-for-marker /tmp/cg-run-casec/case-c-done \
     --timeout-secs 60 \
     --out "${OUT_DIR}/case-c-watch.json" &
@@ -100,7 +105,7 @@ except OSError as e:
 
   set +e
   NON_CURL_RES="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
-import urllib.request, urllib.error, socket, http.client, sys
+import errno, urllib.request, urllib.error, socket, http.client, sys
 # Verify CA certs and /etc/resolv.conf are readable so Errno 13 is not an /etc Landlock artifact
 open("/etc/ssl/certs/ca-certificates.crt", "rb").close()
 open("/etc/resolv.conf", "rb").close()
@@ -121,21 +126,37 @@ except (socket.timeout, TimeoutError) as e:
     raise SystemExit(1)
 except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
     reason = str(e)
-    print(f"NON_CURL_ERR={type(e).__name__}: {reason[:160]}", file=sys.stderr)
-    if "CERTIFICATE_VERIFY_FAILED" in reason or "timed out" in reason.lower():
-        print("FAIL_TLS_OR_TIMEOUT")
-        raise SystemExit(1)
-    deny_tokens = (
-        "403", "Tunnel connection failed", "Forbidden", "Connection refused",
-        "Remote end closed", "Connection reset", "Errno 13", "Permission denied",
-        "Errno 104", "Errno 111", "Errno 113", "Errno 101", "UNEXPECTED_EOF",
-        "EOF occurred", "BadStatusLine", "RemoteDisconnected",
-        "Network is unreachable", "Cannot assign requested address",
-        "Operation not permitted", "Temporary failure in name resolution",
+    inner = getattr(e, "reason", None)
+    err_no = getattr(e, "errno", None) or getattr(inner, "errno", None)
+    print(f"NON_CURL_ERR={type(e).__name__} errno={err_no}: {reason[:160]}", file=sys.stderr)
+    # P1-3: Explicitly exclude generic DNS / network / TLS / timeout errors
+    generic_net_tokens = (
+        "Temporary failure in name resolution",
         "Name or service not known",
+        "nodename nor servname",
+        "CERTIFICATE_VERIFY_FAILED",
+        "timed out",
+        "Network is unreachable",
+        "Connection refused",
+        "Connection reset",
+        "Remote end closed",
+        "RemoteDisconnected",
+        "BadStatusLine",
+        "EOF occurred",
+        "UNEXPECTED_EOF",
+        "Cannot assign requested address",
+        "Errno 101",
+        "Errno 104",
+        "Errno 111",
+        "Errno 113",
     )
-    if any(tok in reason for tok in deny_tokens):
-        print("NON_CURL_BLOCKED_PROXY")
+    if isinstance(inner, socket.gaierror) or isinstance(e, socket.gaierror) or any(tok in reason for tok in generic_net_tokens):
+        print("FAIL_GENERIC_DNS_OR_NETWORK_ERROR")
+        raise SystemExit(1)
+    if err_no == errno.EACCES or "Errno 13" in reason or "Permission denied" in reason:
+        print("NON_CURL_BLOCKED_EACCES")
+    elif "Tunnel connection failed: 403" in reason or "403 Forbidden" in reason:
+        print("NON_CURL_BLOCKED_HTTP_403")
     else:
         print("FAIL_UNCLASSIFIED_BLOCK")
         raise SystemExit(1)
@@ -143,14 +164,15 @@ except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
   NON_CURL_RC=$?
   set -e
   echo "NON_CURL_RC=${NON_CURL_RC} NON_CURL_RESULT=${NON_CURL_RES}"
-  [[ "${NON_CURL_RC}" -eq 0 && ( "${NON_CURL_RES}" == "NON_CURL_BLOCKED_HTTP_403" || "${NON_CURL_RES}" == "NON_CURL_BLOCKED_PROXY" ) ]]
+  [[ "${NON_CURL_RC}" -eq 0 && ( "${NON_CURL_RES}" == "NON_CURL_BLOCKED_HTTP_403" || "${NON_CURL_RES}" == "NON_CURL_BLOCKED_EACCES" ) ]]
 
   sleep 1
   openshell sandbox exec cg-case-c-lock -- sh -c 'mkdir -p /tmp/cg-run-casec && printf "done\n" > /tmp/cg-run-casec/case-c-done'
   wait "${WATCH_C_PID}"
   WATCH_C_PID=""
 
-  openshell sandbox delete cg-case-c-lock || true
+  # P1-6: Poll until sandbox is completely absent before recording destroyedAtUtc
+  cg_delete_sandbox_and_wait cg-case-c-lock 60
   C_DESTROYED_UTC="$(cg_now_utc_ms)"
 
   echo "=== Case C.3: Non-applied valid REST audit YAML fixture -> openshell-prover exit 3, 0 approve RPCs ==="
@@ -196,7 +218,7 @@ else:
   echo "PROVIDER_PLACEHOLDER=${PLACEHOLDER_STATUS} rc=${PH_RC}"
   [[ "${PH_RC}" -eq 0 && "${PLACEHOLDER_STATUS}" == "PLACEHOLDER_FORMAT_OK" ]]
 
-  openshell sandbox delete cg-case-c-prov || true
+  cg_delete_sandbox_and_wait cg-case-c-prov 60
   openshell provider delete cg-demo || true
   openshell profile delete cg-demo --global || true
 
@@ -214,6 +236,34 @@ else:
       console.error("FAIL: Case C watchLogs did not observe require_binary_identity=true");
       process.exit(1);
     }
+    const events = watch.events ?? [];
+    const isDenied = (res) =>
+      /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || "")) &&
+      !/\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || ""));
+    const isAllowed = (res) =>
+      /\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || "")) &&
+      !/\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || ""));
+
+    // P1-3: Require supervisor ALLOWED (curl control) followed by supervisor DENIED (non-curl Python)
+    const curlAllowedEv = events.find(
+      (e) => e.source === "sandbox" && e.kind === "NET:OPEN" && isAllowed(e.result),
+    );
+    const nonCurlDenialEv = curlAllowedEv
+      ? events.find(
+          (e) =>
+            e.source === "sandbox" &&
+            (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || (e.kind === "NET:OPEN" && isDenied(e.result))) &&
+            e.seq > curlAllowedEv.seq,
+        )
+      : null;
+    if (!curlAllowedEv || !nonCurlDenialEv) {
+      console.error("FAIL (P1-3): Case C watchLogs missing ordered curl ALLOWED -> non-curl supervisor DENIED events", {
+        curlAllowedSeq: curlAllowedEv?.seq ?? null,
+        nonCurlDenialSeq: nonCurlDenialEv?.seq ?? null,
+      });
+      process.exit(1);
+    }
+
     const result = {
       plainDockerReadSucceeded: true,
       plainDockerUid: plainUid,
@@ -221,7 +271,10 @@ else:
       uidParityVerified: plainUid === openshellUid && plainUid > 0,
       openshellLandlockErrno: 13,
       nonCurlBlocked: true,
-      nonCurlDenialObserved: Boolean(watch.denialObserved),
+      nonCurlDenialObserved: true,
+      curlAllowedSeq: curlAllowedEv.seq,
+      nonCurlDenialSeq: nonCurlDenialEv.seq,
+      curlSha256Verified: Boolean(watch.curlSha256Verified),
       requireBinaryIdentity: Boolean(watch.requireBinaryIdentity),
       auditFixtureExitCode: Number(auditOut.report?.exit_code ?? -1),
       auditFixtureResult: String(auditOut.report?.result ?? "unknown"),
@@ -231,7 +284,7 @@ else:
       auditProverReport: auditOut.report,
       createdAtUtc: watch.createdAtUtc || createdAtUtc,
       destroyedAtUtc,
-      events: watch.events ?? [],
+      events,
       completeness: watch.completeness ?? "INCOMPLETE",
       warnings: watch.warnings ?? [],
     };

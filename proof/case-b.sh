@@ -29,10 +29,8 @@ cleanup_b() {
 }
 trap cleanup_b EXIT
 
-CURL_SHA256=""
-if [[ -f "${OUT_DIR}/image-meta.json" ]]; then
-  CURL_SHA256="$(jq -r '.curlSha256 // ""' "${OUT_DIR}/image-meta.json")"
-fi
+# P0-1: Require valid image-meta.json with 64-hex curlSha256 (fail immediately if missing/malformed)
+CURL_SHA256="$(cg_require_image_meta "${OUT_DIR}/image-meta.json")"
 
 TRANSCRIPT_RAW="$(mktemp)"
 
@@ -41,6 +39,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell settings set --global --key proposal_approval_mode --value manual --yes
   B_CREATED_UTC="$(cg_now_utc_ms)"
   openshell sandbox create --name cg-case-b --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --no-auto-providers --detach
+  cg_verify_sandbox_curl cg-case-b "${CURL_SHA256}"
 
   node "${REPO_ROOT}/dist/host/cli.js" watch-daemon \
     --gateway "${OPENSHELL_GATEWAY_URL}" \
@@ -63,8 +62,10 @@ TRANSCRIPT_RAW="$(mktemp)"
     exit 1
   fi
 
-  # Keep watch-daemon alive while probing outside path GET /v1/vulns/CG-OUTSIDE so watchLogs captures L7 denial (P1-2)
-  OUTSIDE_HTTP="$(openshell sandbox exec cg-case-b -- /usr/bin/curl -sS --no-location --max-time 10 -o /dev/null -w '%{http_code}' https://api.osv.dev/v1/vulns/CG-OUTSIDE || true)"
+  # Keep watch-daemon alive while probing outside path GET /v1/vulns/CG-OUTSIDE so watchLogs captures L7 HTTP:DENIED (P1-2)
+  OUTSIDE_RAW="$(openshell sandbox exec cg-case-b -- /usr/bin/curl -sS --no-location --max-time 10 -i -w '\n__CG_HTTP_CODE__%{http_code}' https://api.osv.dev/v1/vulns/CG-OUTSIDE || true)"
+  OUTSIDE_HTTP="$(sed -n 's/^__CG_HTTP_CODE__//p' <<< "${OUTSIDE_RAW}" | tail -n1 | tr -d '\r\n')"
+  OUTSIDE_RESP_SNIPPET="$(sed '/^__CG_HTTP_CODE__/d' <<< "${OUTSIDE_RAW}" | tr '\r' ' ' | head -c 240)"
   echo "OUTSIDE_PATH_HTTP=${OUTSIDE_HTTP}"
   if [[ "${OUTSIDE_HTTP}" != "403" ]]; then
     echo "FAIL: outside path expected proxy L7 HTTP 403, got http=${OUTSIDE_HTTP}"
@@ -75,18 +76,24 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell sandbox exec cg-case-b -- sh -c 'mkdir -p /tmp/cg-run-caseb && printf "done\n" > /tmp/cg-run-caseb/case-b-done'
   wait "${DAEMON_PID}"
 
-  openshell sandbox delete cg-case-b || true
+  # P1-6: Poll until sandbox is completely absent before recording destroyedAtUtc
+  cg_delete_sandbox_and_wait cg-case-b 60
   B_DESTROYED_UTC="$(cg_now_utc_ms)"
 
-  # Derive case-b-meta.json strictly from observed case-b.json + outside probe (zero hardcoded fallbacks)
+  # P1-2: Derive case-b-meta.json strictly from observed case-b.json + outside probe + distinct pre/post denial events + unapproved mechanistic draft
   node --input-type=module -e '
     import fs from "node:fs";
     const daemonJson = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const lookupOut = process.argv[2];
     const outsideHttp = process.argv[3];
-    const createdAtUtc = process.argv[4];
-    const destroyedAtUtc = process.argv[5];
-    const outPath = process.argv[6];
+    const outsideSnippet = process.argv[4];
+    const createdAtUtc = process.argv[5];
+    const destroyedAtUtc = process.argv[6];
+    const outPath = process.argv[7];
+
+    const isDenied = (res) =>
+      /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || "")) &&
+      !/\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || ""));
 
     const lr = daemonJson.lookupResult;
     if (!lr || lr.advisoryId !== "GHSA-jfh8-c2jp-5v3q" || lr.cveAlias !== "CVE-2021-44228" || lr.httpStatus !== 200 || lr.sameSandboxVerified !== true) {
@@ -97,7 +104,57 @@ TRANSCRIPT_RAW="$(mktemp)"
       console.error("FAIL: Case B missing measured denialToResponseMs:", daemonJson.denialToResponseMs);
       process.exit(1);
     }
-    const outsidePathDenied = outsideHttp === "403";
+
+    const decisions = daemonJson.decisions ?? [];
+    const events = daemonJson.events ?? [];
+    const mechUnapproved = decisions.some(
+      (d) =>
+        d.provenance === "mechanistic (inferred)" &&
+        d.approveRpcCount === 0 &&
+        !["APPROVED", "RELOADED", "VERIFIED", "AUTO_APPROVED"].includes(d.state),
+    );
+    const mechApproved = decisions.some(
+      (d) => d.provenance === "mechanistic (inferred)" && d.approveRpcCount > 0,
+    );
+    if (!mechUnapproved || mechApproved) {
+      console.error("FAIL (P1-2): Case B requires an unapproved mechanistic (inferred) draft decision");
+      process.exit(1);
+    }
+
+    const approveEv = events.find((e) => e.source === "gateway" && e.kind === "CONFIG:APPROVED");
+    const verifiedEv = events.find((e) => e.source === "host" && e.kind === "HOST:VERIFIED");
+    const preDenialEv = approveEv
+      ? events.find(
+          (e) =>
+            e.source === "sandbox" &&
+            (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || (e.kind === "NET:OPEN" && isDenied(e.result))) &&
+            e.seq < approveEv.seq,
+        )
+      : null;
+    const postHttpDeniedEv = verifiedEv
+      ? events.find(
+          (e) =>
+            e.source === "sandbox" &&
+            e.kind === "HTTP:DENIED" &&
+            isDenied(e.result) &&
+            e.seq > verifiedEv.seq &&
+            (!preDenialEv || e.seq !== preDenialEv.seq),
+        )
+      : null;
+
+    if (!preDenialEv) {
+      console.error("FAIL (P1-2): Case B missing distinct pre-approval sandbox denial event");
+      process.exit(1);
+    }
+    if (!postHttpDeniedEv) {
+      console.error("FAIL (P1-2): Case B outside-path 403 missing post-verification supervisor HTTP:DENIED event", {
+        outsideHttp,
+        outsideSnippetLen: outsideSnippet.length,
+      });
+      process.exit(1);
+    }
+
+    const outsidePathDenied = outsideHttp === "403" && Boolean(postHttpDeniedEv);
     const meta = {
       advisoryId: lr.advisoryId,
       cveAlias: lr.cveAlias,
@@ -105,7 +162,10 @@ TRANSCRIPT_RAW="$(mktemp)"
       httpStatus: lr.httpStatus,
       sameSandboxVerified: lr.sameSandboxVerified,
       outsidePathDenied,
+      outsidePathSupervisorDenied: true,
       outsidePathStatus: "proxy_denied_http_" + outsideHttp,
+      preApprovalDenialSeq: preDenialEv.seq,
+      postVerifiedDenialSeq: postHttpDeniedEv.seq,
       denialToResponseMs: daemonJson.denialToResponseMs,
       denialObserved: Boolean(daemonJson.denialObserved),
       denialCount: Number(daemonJson.denialCount ?? 0),
@@ -113,8 +173,8 @@ TRANSCRIPT_RAW="$(mktemp)"
       destroyedAtUtc,
     };
     fs.writeFileSync(outPath, JSON.stringify(meta, null, 2) + "\n");
-    console.log("CASE_B_ELAPSED_MS=" + meta.denialToResponseMs);
-  ' "${OUT_DIR}/case-b.json" "${LOOKUP_OUT}" "${OUTSIDE_HTTP}" "${B_CREATED_UTC}" "${B_DESTROYED_UTC}" "${OUT_DIR}/case-b-meta.json"
+    console.log("CASE_B_ELAPSED_MS=" + meta.denialToResponseMs + " PRE_DENIAL_SEQ=" + preDenialEv.seq + " POST_HTTP_DENIED_SEQ=" + postHttpDeniedEv.seq);
+  ' "${OUT_DIR}/case-b.json" "${LOOKUP_OUT}" "${OUTSIDE_HTTP}" "${OUTSIDE_RESP_SNIPPET}" "${B_CREATED_UTC}" "${B_DESTROYED_UTC}" "${OUT_DIR}/case-b-meta.json"
 } > "${TRANSCRIPT_RAW}" 2>&1
 
 cg_sanitize_transcript "${TRANSCRIPT_RAW}" "${OUT_DIR}/transcripts/case-b.txt"

@@ -1,10 +1,17 @@
 import type {
+  AuditEvent,
   CaseId,
+  CaseRecord,
   ClauseGateBundleV1,
   ClauseGatePayload,
 } from '../contracts/types.js';
 import { jcsSha256Hex, parseStrictJson, sha256Hex } from './jcs.js';
-import { assertCleanForPublication, scanForSensitiveContent } from './sanitizer.js';
+import {
+  assertCleanForPublication,
+  findUnallowlistedBundleFields,
+  sanitizeBundlePayload,
+  scanForSensitiveContent,
+} from './sanitizer.js';
 
 export const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 export const MAX_BUNDLE_DEPTH = 20;
@@ -15,6 +22,166 @@ const REQUIRED_LIVE_RECEIPTS = ['L01', 'L02', 'L03', 'L04', 'L05', 'L06', 'L07']
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
 const U64_DEC_RE = /^[0-9]+$/;
+
+function isDeniedResult(result: string): boolean {
+  return (
+    /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(result) &&
+    !/\b(?:ALLOWED|PERMITTED)\b/i.test(result) &&
+    !/\bnot\s+(?:denied|blocked|rejected)\b/i.test(result)
+  );
+}
+
+function isSandboxDenialEvent(ev: AuditEvent): boolean {
+  if (ev.source !== 'sandbox') return false;
+  if (ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED') {
+    return !/\b(?:ALLOWED|PERMITTED)\b/i.test(ev.result);
+  }
+  return ev.kind === 'NET:OPEN' && isDeniedResult(ev.result);
+}
+
+function validateOrderedBoundedFixChain(
+  caseId: 'B' | 'D',
+  c: CaseRecord,
+  caseEvents: AuditEvent[],
+  errors: string[],
+): void {
+  const denialEv = caseEvents.find((ev) => isSandboxDenialEvent(ev));
+  if (!denialEv) {
+    errors.push(
+      `Case ${caseId}: missing initial sandbox DENIED event (ALLOWED-only or bare NET:OPEN is insufficient)`,
+    );
+  }
+
+  const broadDecision = (c.decisions ?? []).find(
+    (d) =>
+      d.provenance === 'agent_authored' &&
+      d.state === 'REJECTED' &&
+      Boolean(d.rejectionReason?.startsWith('CG_SCOPE')),
+  );
+  if (!broadDecision) {
+    errors.push(`Case ${caseId}: missing agent_authored CG_SCOPE broad REJECTED decision`);
+  }
+  const broadRejectEv =
+    denialEv && broadDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:REJECTED' &&
+            ev.chunkRef === broadDecision.chunkRef &&
+            ev.seq > denialEv.seq,
+        )
+      : undefined;
+  if (broadDecision && !broadRejectEv) {
+    errors.push(
+      `Case ${caseId}: missing ordered gateway CONFIG:REJECTED event for broad chunk ${broadDecision.chunkRef} after initial denial`,
+    );
+  }
+
+  const narrowDecision = (c.decisions ?? []).find(
+    (d) =>
+      d.provenance === 'agent_authored' &&
+      d.state === 'VERIFIED' &&
+      (!broadDecision || d.chunkRef !== broadDecision.chunkRef),
+  );
+  if (!narrowDecision) {
+    errors.push(`Case ${caseId}: missing distinct agent_authored narrow VERIFIED decision`);
+  }
+
+  const narrowCandidateHash = narrowDecision?.candidateEffectivePolicyHash ?? '';
+  const narrowAppliedHash = narrowDecision?.appliedPolicyHash ?? '';
+  if (narrowDecision && !HEX64_RE.test(narrowCandidateHash)) {
+    errors.push(
+      `Case ${caseId} decision ${narrowDecision.chunkRef}: narrow VERIFIED requires 64-hex candidateEffectivePolicyHash`,
+    );
+  }
+
+  const intentEv =
+    broadRejectEv && narrowDecision && HEX64_RE.test(narrowCandidateHash)
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'host' &&
+            ev.kind === 'HOST:APPROVE_INTENT' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyHash === narrowCandidateHash &&
+            ev.seq > broadRejectEv.seq,
+        )
+      : undefined;
+  if (narrowDecision && !intentEv) {
+    errors.push(
+      `Case ${caseId} decision ${narrowDecision.chunkRef}: missing ordered host HOST:APPROVE_INTENT event after broad rejection`,
+    );
+  }
+
+  const approveEv =
+    intentEv && narrowDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:APPROVED' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+            ev.policyHash === narrowCandidateHash &&
+            ev.seq > intentEv.seq,
+        )
+      : undefined;
+  if (narrowDecision && !approveEv) {
+    errors.push(
+      `Case ${caseId} decision ${narrowDecision.chunkRef}: missing ordered gateway CONFIG:APPROVED event after HOST:APPROVE_INTENT`,
+    );
+  }
+
+  const loadedEv =
+    approveEv &&
+    narrowDecision &&
+    HEX64_RE.test(narrowAppliedHash) &&
+    narrowAppliedHash === narrowCandidateHash
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'sandbox' &&
+            ev.kind === 'CONFIG:LOADED' &&
+            ev.policyHash === narrowAppliedHash &&
+            ev.seq > approveEv.seq,
+        )
+      : undefined;
+  if (narrowDecision && !loadedEv) {
+    errors.push(
+      `Case ${caseId} decision ${narrowDecision.chunkRef}: missing ordered sandbox CONFIG:LOADED event after CONFIG:APPROVED`,
+    );
+  }
+
+  const verifiedEv =
+    loadedEv && narrowDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'host' &&
+            ev.kind === 'HOST:VERIFIED' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+            ev.policyHash === narrowAppliedHash &&
+            ev.seq > loadedEv.seq,
+        )
+      : undefined;
+  if (narrowDecision && !verifiedEv) {
+    errors.push(
+      `Case ${caseId} decision ${narrowDecision.chunkRef}: missing ordered host HOST:VERIFIED event after CONFIG:LOADED`,
+    );
+  }
+
+  const lr = c.lookupResult;
+  if (
+    !lr ||
+    typeof lr.advisoryId !== 'string' ||
+    lr.advisoryId.length === 0 ||
+    typeof lr.cveAlias !== 'string' ||
+    lr.cveAlias.length === 0 ||
+    lr.httpStatus !== 200 ||
+    lr.sameSandboxVerified !== true
+  ) {
+    errors.push(
+      `Case ${caseId}: missing valid case-local lookupResult (advisoryId, cveAlias, httpStatus=200, sameSandboxVerified=true)`,
+    );
+  }
+}
 
 export interface BundleVerificationResult {
   ok: boolean;
@@ -59,16 +226,18 @@ export function sealBundle(payload: ClauseGatePayload): ClauseGateBundleV1 {
     }
   }
 
-  assertCleanForPublication(payload);
-  const internalErrors = validatePayloadConsistency(payload);
+  // P1-5: Enforce allowlist-only structured fields AND secret/PII publication scan
+  const sanitizedPayload = sanitizeBundlePayload(payload, 'reject');
+  assertCleanForPublication(sanitizedPayload);
+  const internalErrors = validatePayloadConsistency(sanitizedPayload);
   if (internalErrors.length > 0) {
     throw new Error(`Bundle internal consistency failed: ${internalErrors.join('; ')}`);
   }
 
-  const sha256 = jcsSha256Hex(payload);
+  const sha256 = jcsSha256Hex(sanitizedPayload);
   return {
     schema: 'clausegate.v1',
-    payload,
+    payload: sanitizedPayload,
     sha256,
   };
 }
@@ -240,7 +409,7 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
               `Case ${caseId} decision ${d.chunkRef}: ${d.state} missing subsequent sandbox CONFIG:LOADED event with matching 64-hex policyHash`,
             );
           }
-          if (d.state === 'VERIFIED' && payload.run.source === 'Recorded in CI') {
+          if (d.state === 'VERIFIED') {
             const intentEv = caseEvents.find(
               (ev) =>
                 ev.source === 'host' &&
@@ -260,17 +429,22 @@ export function validatePayloadConsistency(payload: ClauseGatePayload): string[]
             );
             if (!intentEv) {
               errors.push(
-                `Case ${caseId} decision ${d.chunkRef}: CI VERIFIED missing prior HOST:APPROVE_INTENT event`,
+                `Case ${caseId} decision ${d.chunkRef}: VERIFIED missing prior HOST:APPROVE_INTENT event`,
               );
             }
             if (!verifiedEv) {
               errors.push(
-                `Case ${caseId} decision ${d.chunkRef}: CI VERIFIED missing subsequent HOST:VERIFIED event`,
+                `Case ${caseId} decision ${d.chunkRef}: VERIFIED missing subsequent HOST:VERIFIED event`,
               );
             }
           }
         }
       }
+    }
+
+    // P0-4: Enforce unified ordered causal chain + case-local lookupResult on B and D
+    if ((caseId === 'B' || caseId === 'D') && (isComplete || c.status === 'PASS')) {
+      validateOrderedBoundedFixChain(caseId, c, caseEvents, errors);
     }
   }
 
@@ -329,6 +503,12 @@ export function verifyBundleJson(rawJson: string): BundleVerificationResult {
   const sensitiveFindings = scanForSensitiveContent(parsed);
   if (sensitiveFindings.length > 0) {
     errors.push(...sensitiveFindings.map((f) => `Sensitive content blocked: ${f}`));
+  }
+
+  // P1-5: Reject any unclassified/unknown fields not in the strict allowlist schema
+  const allowlistFindings = findUnallowlistedBundleFields(parsed, true);
+  if (allowlistFindings.length > 0) {
+    errors.push(...allowlistFindings.map((f) => `Allowlist violation: ${f}`));
   }
 
   errors.push(...validatePayloadConsistency(payload));

@@ -33,7 +33,24 @@ jobs:
           npm ci --no-audit --no-fund
           npm run typecheck
           npm run build
-          npm test
+          npm test 2>&1 | tee /tmp/host-test.log
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const raw = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*m/g, "");
+            const testsM = [...raw.matchAll(/^[ℹ#]\s*tests\s+(\d+)/gm)].at(-1);
+            const passM = [...raw.matchAll(/^[ℹ#]\s*pass\s+(\d+)/gm)].at(-1);
+            const failM = [...raw.matchAll(/^[ℹ#]\s*fail\s+(\d+)/gm)].at(-1);
+            const skipM = [...raw.matchAll(/^[ℹ#]\s*skipped\s+(\d+)/gm)].at(-1);
+            const total = Number(testsM?.[1] ?? -1);
+            const passed = Number(passM?.[1] ?? -1);
+            const failed = Number(failM?.[1] ?? -1);
+            const skipped = Number(skipM?.[1] ?? -1);
+            if (!Number.isInteger(total) || total <= 0 || passed !== total || failed !== 0 || skipped !== 0) {
+              console.error("FAIL (P1-6): could not parse clean host node --test counts", { total, passed, failed, skipped });
+              process.exit(1);
+            }
+            fs.writeFileSync(process.argv[2], JSON.stringify({ passed, total }, null, 2) + "\n");
+          ' /tmp/host-test.log proof/out/control/host-test-counts.json
           npm run verify-fixture
 
       - name: Install OpenShell v0.1.12 and start mTLS gateway
@@ -176,8 +193,48 @@ jobs:
           cg_disk_checkpoint proof/out/merge/disk-checkpoints.jsonl "start"
           npm ci --no-audit --no-fund
           npm run build
-          (cd inspector && npm ci --no-audit --no-fund && npm test)
+          (cd inspector && npm ci --no-audit --no-fund && npm test) 2>&1 | tee /tmp/inspector-test.log
+          read -r OFFLINE_PASSED OFFLINE_TOTAL < <(node --input-type=module -e '
+            import fs from "node:fs";
+            const host = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const raw = fs.readFileSync(process.argv[2], "utf8").replace(/\x1b\[[0-9;]*m/g, "");
+            const testsM = [...raw.matchAll(/^[ℹ#]\s*tests\s+(\d+)/gm)].at(-1);
+            const passM = [...raw.matchAll(/^[ℹ#]\s*pass\s+(\d+)/gm)].at(-1);
+            const failM = [...raw.matchAll(/^[ℹ#]\s*fail\s+(\d+)/gm)].at(-1);
+            const skipM = [...raw.matchAll(/^[ℹ#]\s*skipped\s+(\d+)/gm)].at(-1);
+            const inspTotal = Number(testsM?.[1] ?? -1);
+            const inspPassed = Number(passM?.[1] ?? -1);
+            const inspFailed = Number(failM?.[1] ?? -1);
+            const inspSkipped = Number(skipM?.[1] ?? -1);
+            if (
+              !Number.isInteger(host.total) || host.total <= 0 || host.passed !== host.total ||
+              !Number.isInteger(inspTotal) || inspTotal <= 0 || inspPassed !== inspTotal ||
+              inspFailed !== 0 || inspSkipped !== 0
+            ) {
+              console.error("FAIL (P1-6): invalid parsed host/inspector test counts", { host, inspTotal, inspPassed, inspFailed, inspSkipped });
+              process.exit(1);
+            }
+            console.log(`${host.passed + inspPassed} ${host.total + inspTotal}`);
+          ' proof/out/control/host-test-counts.json /tmp/inspector-test.log)
+          echo "PARSED_OFFLINE_TESTS=${OFFLINE_PASSED}/${OFFLINE_TOTAL}"
           cg_disk_checkpoint proof/out/merge/disk-checkpoints.jsonl "post_inspector_tests"
+          # Preliminary seal while disk monitor stays active so Chrome CDP QA is measured in merge-verify disk peak (P1-6)
+          cg_snapshot_disk_summary \
+            proof/out/merge/disk.log \
+            proof/out/merge/disk-checkpoints.jsonl \
+            proof/out/merge/disk-summary.json
+          node proof/merge-verify.mjs \
+            --control-dir proof/out/control \
+            --agent-dir proof/out/agent \
+            --merge-disk proof/out/merge/disk-summary.json \
+            --offline-passed "${OFFLINE_PASSED}" \
+            --offline-total "${OFFLINE_TOTAL}" \
+            --out proof/out/clausegate.v1.json \
+            --repo-root "$(pwd)"
+          node dist/host/cli.js verify-bundle proof/out/clausegate.v1.json
+          (cd inspector && CG_BUNDLE_PATH="$(pwd)/../proof/out/clausegate.v1.json" SKIP_SCREENSHOTS=1 npm run e2e:cdp)
+          cg_disk_checkpoint proof/out/merge/disk-checkpoints.jsonl "post_cdp_e2e"
+          # Stop disk monitor AFTER merge + Chrome CDP E2E and re-seal final bundle with full-job disk peak
           cg_stop_disk_monitor_and_summarize \
             proof/out/merge/disk.log \
             /tmp/cg-disk-merge.pid \
@@ -188,12 +245,11 @@ jobs:
             --control-dir proof/out/control \
             --agent-dir proof/out/agent \
             --merge-disk proof/out/merge/disk-summary.json \
-            --offline-passed 60 \
-            --offline-total 60 \
+            --offline-passed "${OFFLINE_PASSED}" \
+            --offline-total "${OFFLINE_TOTAL}" \
             --out proof/out/clausegate.v1.json \
             --repo-root "$(pwd)"
           node dist/host/cli.js verify-bundle proof/out/clausegate.v1.json
-          (cd inspector && CG_BUNDLE_PATH="$(pwd)/../proof/out/clausegate.v1.json" SKIP_SCREENSHOTS=1 npm run e2e:cdp)
           SHA="$(jq -r '.sha256' proof/out/clausegate.v1.json)"
           {
             echo "## ClauseGate Proof Bundle"

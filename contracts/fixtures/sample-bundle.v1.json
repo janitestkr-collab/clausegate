@@ -410,7 +410,9 @@
           5,
           6,
           7,
-          8
+          8,
+          9,
+          10
         ],
         "lookupResult": {
           "advisoryId": "GHSA-jfh8-c2jp-5v3q",
@@ -485,7 +487,7 @@
           }
         ],
         "eventSeqs": [
-          9
+          11
         ],
         "defenseEvidence": {
           "plainDockerReadSucceeded": true,
@@ -640,10 +642,12 @@
           }
         ],
         "eventSeqs": [
-          10,
-          11,
           12,
-          13
+          13,
+          14,
+          15,
+          16,
+          17
         ],
         "agentSession": {
           "model": "ollama/qwen3:4b-instruct-2507-q4_K_M",
@@ -746,6 +750,19 @@
         "seq": 7,
         "observedAtUtc": "2026-12-19T00:00:12.000Z",
         "sourceAtUtc": "2026-12-19T00:00:12.000Z",
+        "source": "host",
+        "sandboxRef": "sb-03",
+        "chunkRef": "chunk-04",
+        "kind": "HOST:APPROVE_INTENT",
+        "actor": "clausegate-host",
+        "policyVersion": null,
+        "policyHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "result": "PINNED"
+      },
+      {
+        "seq": 8,
+        "observedAtUtc": "2026-12-19T00:00:12.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:12.000Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-04",
@@ -756,7 +773,7 @@
         "result": "APPROVED"
       },
       {
-        "seq": 8,
+        "seq": 9,
         "observedAtUtc": "2026-12-19T00:00:18.000Z",
         "sourceAtUtc": "2026-12-19T00:00:18.000Z",
         "source": "sandbox",
@@ -769,7 +786,20 @@
         "result": "require_binary_identity=true"
       },
       {
-        "seq": 9,
+        "seq": 10,
+        "observedAtUtc": "2026-12-19T00:00:18.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:18.000Z",
+        "source": "host",
+        "sandboxRef": "sb-03",
+        "chunkRef": "chunk-04",
+        "kind": "HOST:VERIFIED",
+        "actor": "clausegate-host",
+        "policyVersion": 2,
+        "policyHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "result": "VERIFIED"
+      },
+      {
+        "seq": 11,
         "observedAtUtc": "2026-12-19T00:00:18.000Z",
         "sourceAtUtc": "2026-12-19T00:00:18.000Z",
         "source": "host",
@@ -782,7 +812,7 @@
         "result": "landlock_eacces=13 non_curl=blocked audit_exit=3 placeholder=ok"
       },
       {
-        "seq": 10,
+        "seq": 12,
         "observedAtUtc": "2026-12-19T00:00:18.000Z",
         "sourceAtUtc": "2026-12-19T00:00:18.000Z",
         "source": "sandbox",
@@ -795,7 +825,7 @@
         "result": "DENIED"
       },
       {
-        "seq": 11,
+        "seq": 13,
         "observedAtUtc": "2026-12-19T00:00:20.000Z",
         "sourceAtUtc": "2026-12-19T00:00:20.000Z",
         "source": "gateway",
@@ -808,7 +838,20 @@
         "result": "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
       },
       {
-        "seq": 12,
+        "seq": 14,
+        "observedAtUtc": "2026-12-19T00:00:22.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:22.000Z",
+        "source": "host",
+        "sandboxRef": "sb-05",
+        "chunkRef": "chunk-06",
+        "kind": "HOST:APPROVE_INTENT",
+        "actor": "clausegate-host",
+        "policyVersion": null,
+        "policyHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "result": "PINNED"
+      },
+      {
+        "seq": 15,
         "observedAtUtc": "2026-12-19T00:00:22.000Z",
         "sourceAtUtc": "2026-12-19T00:00:22.000Z",
         "source": "gateway",
@@ -821,7 +864,7 @@
         "result": "APPROVED"
       },
       {
-        "seq": 13,
+        "seq": 16,
         "observedAtUtc": "2026-12-19T00:00:25.000Z",
         "sourceAtUtc": "2026-12-19T00:00:25.000Z",
         "source": "sandbox",
@@ -832,6 +875,19 @@
         "policyVersion": 2,
         "policyHash": "4444444444444444444444444444444444444444444444444444444444444444",
         "result": "require_binary_identity=true"
+      },
+      {
+        "seq": 17,
+        "observedAtUtc": "2026-12-19T00:00:25.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:25.000Z",
+        "source": "host",
+        "sandboxRef": "sb-05",
+        "chunkRef": "chunk-06",
+        "kind": "HOST:VERIFIED",
+        "actor": "clausegate-host",
+        "policyVersion": 2,
+        "policyHash": "4444444444444444444444444444444444444444444444444444444444444444",
+        "result": "VERIFIED"
       }
     ],
     "checks": {
@@ -860,5 +916,5 @@
       "The RFC 8785 JCS SHA-256 checksum detects modifications against a published digest and is not a publisher signature."
     ]
   },
-  "sha256": "ca7f19d0236ffdb9a3b346f02dbd2d9207aea50928fdd87b25b6e0add78601ee"
+  "sha256": "f8180cd52cb44b24c1c6533a671a408b99c905d261bd8cd49e8fa9abdd76d876"
 }

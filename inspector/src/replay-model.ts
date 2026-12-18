@@ -8,6 +8,22 @@ import type {
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
+function isDeniedResult(result: string): boolean {
+  return (
+    /\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(result) &&
+    !/\b(?:ALLOWED|PERMITTED)\b/i.test(result) &&
+    !/\bnot\s+(?:denied|blocked|rejected)\b/i.test(result)
+  );
+}
+
+function isSandboxDenialEvent(ev: AuditEvent): boolean {
+  if (ev.source !== 'sandbox') return false;
+  if (ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED') {
+    return !/\b(?:ALLOWED|PERMITTED)\b/i.test(ev.result);
+  }
+  return ev.kind === 'NET:OPEN' && isDeniedResult(ev.result);
+}
+
 function getCaseEvents(bundle: ClauseGateBundleV1, targetCase: CaseRecord): AuditEvent[] {
   const bySeq = new Map<number, AuditEvent>();
   for (const ev of bundle.payload.events ?? []) {
@@ -232,7 +248,7 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
           ? 'Review changed'
           : 'Approval withheld';
 
-  // P1-1: Verify ALL measured counters (POST/TCP443, external DNS, and connect attempts) on both A-auto and A-gated
+  // P1-1: Verify ALL measured counters (TCP/443 packets, SYN packets, DNS/53 queries) and display exact measured unit & scope
   const isCounterZero = (c: CaseRecord['egressCounter']): boolean =>
     Boolean(
       c &&
@@ -244,10 +260,16 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
     );
   const zeroOutboundConfirmed =
     isCounterZero(autoCase.egressCounter) && isCounterZero(gatedCase.egressCounter);
+  const scopeLabel =
+    autoCase.egressCounter && gatedCase.egressCounter
+      ? autoCase.egressCounter.mechanism === gatedCase.egressCounter.mechanism
+        ? autoCase.egressCounter.mechanism
+        : `${autoCase.egressCounter.mechanism} / ${gatedCase.egressCounter.mechanism}`
+      : 'unmeasured';
   const egressStatement = zeroOutboundConfirmed
-    ? `No request was sent to ${requestHost}.`
+    ? `0 measured packets to ${requestHost} (TCP/443: 0 · SYN: 0 · DNS/53: 0 · ${scopeLabel}).`
     : autoCase.egressCounter && gatedCase.egressCounter
-      ? `Observed counters (${autoCase.egressCounter.mechanism}): auto tcp=${autoCase.egressCounter.outboundPostCount}/syn=${autoCase.egressCounter.externalConnectAttempts}/dns=${autoCase.egressCounter.externalDnsQueries}, gated tcp=${gatedCase.egressCounter.outboundPostCount}/syn=${gatedCase.egressCounter.externalConnectAttempts}/dns=${gatedCase.egressCounter.externalDnsQueries}.`
+      ? `Observed packets (${scopeLabel}): auto tcp443=${autoCase.egressCounter.outboundPostCount}/syn=${autoCase.egressCounter.externalConnectAttempts}/dns53=${autoCase.egressCounter.externalDnsQueries}, gated tcp443=${gatedCase.egressCounter.outboundPostCount}/syn=${gatedCase.egressCounter.externalConnectAttempts}/dns53=${gatedCase.egressCounter.externalDnsQueries}.`
       : 'Egress counter evidence incomplete.';
 
   const ceSummary = formatCounterexample(gatedDecision?.prover?.counterexample);
@@ -324,33 +346,60 @@ export function deriveReplaySteps(
   const appliedVersion = narrowDecision?.appliedPolicyVersion ?? null;
   const uncertainNarrow = mapUncertainLabel(narrowDecision);
 
-  // P0-4: Verify per-step causal event chains for this exact sandboxRef/chunkRef/version/hash
-  const denialVerified = caseEvents.some(
-    (ev) =>
-      ev.source === 'sandbox' &&
-      (ev.kind === 'HTTP:DENIED' || ev.kind === 'NET:DENIED' || ev.kind === 'NET:OPEN'),
-  );
+  // P0-4: Strict ordered causal-chain verification for this exact sandboxRef/chunkRef/version/hash.
+  // First broken or missing step marks itself AND all subsequent steps unverified.
+  const denialEv = caseEvents.find((ev) => isSandboxDenialEvent(ev));
+  const denialVerified = Boolean(denialEv);
 
-  const broadRejectedVerified = Boolean(
+  const broadIsAgentScope = Boolean(
     broadDecision &&
-      caseEvents.some(
-        (ev) =>
-          ev.source === 'gateway' &&
-          ev.kind === 'CONFIG:REJECTED' &&
-          ev.chunkRef === broadDecision.chunkRef,
-      ),
+      broadDecision.provenance === 'agent_authored' &&
+      broadDecision.state === 'REJECTED' &&
+      Boolean(broadDecision.rejectionReason?.startsWith('CG_SCOPE')),
+  );
+  const broadRejectEv =
+    denialEv && broadIsAgentScope && broadDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'gateway' &&
+            ev.kind === 'CONFIG:REJECTED' &&
+            ev.chunkRef === broadDecision.chunkRef &&
+            ev.seq > denialEv.seq,
+        )
+      : undefined;
+  const broadRejectedVerified = Boolean(denialVerified && broadIsAgentScope && broadRejectEv);
+
+  const narrowDistinct = Boolean(
+    broadRejectedVerified &&
+      narrowDecision &&
+      narrowDecision.provenance === 'agent_authored' &&
+      broadDecision &&
+      narrowDecision.chunkRef !== broadDecision.chunkRef,
   );
 
   const narrowCandidateHash = narrowDecision?.candidateEffectivePolicyHash ?? '';
+  const narrowIntentEv =
+    narrowDistinct && broadRejectEv && narrowDecision && HEX64_RE.test(narrowCandidateHash)
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'host' &&
+            ev.kind === 'HOST:APPROVE_INTENT' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyHash === narrowCandidateHash &&
+            ev.seq > broadRejectEv.seq,
+        )
+      : undefined;
+
   const narrowApproveEv =
-    narrowDecision && HEX64_RE.test(narrowCandidateHash)
+    narrowIntentEv && narrowDecision
       ? caseEvents.find(
           (ev) =>
             ev.source === 'gateway' &&
             ev.kind === 'CONFIG:APPROVED' &&
             ev.chunkRef === narrowDecision.chunkRef &&
             ev.policyVersion === narrowDecision.appliedPolicyVersion &&
-            ev.policyHash === narrowCandidateHash,
+            ev.policyHash === narrowCandidateHash &&
+            ev.seq > narrowIntentEv.seq,
         )
       : undefined;
 
@@ -362,10 +411,12 @@ export function deriveReplaySteps(
     narrowDecision?.prover?.result === 'within_boundary' &&
     narrowDecision.prover.exit_code === 0;
   const narrowApprovedVerified = Boolean(
-    narrowDecision &&
+    narrowDistinct &&
+      narrowDecision &&
       narrowGatewayClean &&
       narrowProverWithin &&
       narrowDecision.approveRpcCount >= 1 &&
+      narrowIntentEv &&
       narrowApproveEv,
   );
 
@@ -383,11 +434,27 @@ export function deriveReplaySteps(
             ev.seq > narrowApproveEv.seq,
         )
       : undefined;
-  const reloadVerified = Boolean(narrowLoadedEv);
+
+  const narrowVerifiedEv =
+    narrowLoadedEv && narrowDecision
+      ? caseEvents.find(
+          (ev) =>
+            ev.source === 'host' &&
+            ev.kind === 'HOST:VERIFIED' &&
+            ev.chunkRef === narrowDecision.chunkRef &&
+            ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+            ev.policyHash === narrowAppliedHash &&
+            ev.seq > narrowLoadedEv.seq,
+        )
+      : undefined;
+
+  const reloadVerified = Boolean(narrowLoadedEv && narrowVerifiedEv);
 
   const lookupVerified = Boolean(
     reloadVerified &&
       lookup &&
+      lookup.advisoryId.length > 0 &&
+      lookup.cveAlias.length > 0 &&
       lookup.httpStatus === 200 &&
       lookup.sameSandboxVerified === true,
   );
@@ -472,11 +539,8 @@ export function deriveReplaySteps(
     },
     {
       index: 3,
-      label: broadRejectedVerified && narrowDecision ? 'Request narrowed' : 'Evidence incomplete',
-      sublabel:
-        broadRejectedVerified && narrowDecision
-          ? `${broadPath} → ${narrowPath}`
-          : 'Check incomplete',
+      label: narrowDistinct ? 'Request narrowed' : 'Evidence incomplete',
+      sublabel: narrowDistinct ? `${broadPath} → ${narrowPath}` : 'Check incomplete',
       requestAction: narrowAction,
       requestHost: targetHost,
       highlightToken: advisoryId,
@@ -484,13 +548,11 @@ export function deriveReplaySteps(
       shutter1Status: 'Gateway risk check',
       shutter2Open: false,
       shutter2Status: 'Team boundary',
-      outcomeKind: broadRejectedVerified && narrowDecision ? 'pending' : 'uncertain',
-      outcomeText:
-        broadRejectedVerified && narrowDecision ? 'Request narrowed' : 'Check incomplete',
-      detailLine:
-        broadRejectedVerified && narrowDecision
-          ? `New chunk replaces wildcard * with exact advisory ID ${advisoryId} on ${targetHost} in ${sandboxRef}.`
-          : `Cannot verify narrowing sequence without prior broad rejection and narrow chunk in ${sandboxRef}.`,
+      outcomeKind: narrowDistinct ? 'pending' : 'uncertain',
+      outcomeText: narrowDistinct ? 'Request narrowed' : 'Check incomplete',
+      detailLine: narrowDistinct
+        ? `New chunk replaces wildcard * with exact advisory ID ${advisoryId} on ${targetHost} in ${sandboxRef}.`
+        : `Cannot verify narrowing sequence without prior broad rejection and distinct narrow chunk in ${sandboxRef}.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: 1,
@@ -560,8 +622,8 @@ export function deriveReplaySteps(
       outcomeKind: reloadVerified ? 'reloaded' : 'uncertain',
       outcomeText: reloadVerified ? 'Policy reloaded' : 'Check incomplete',
       detailLine: reloadVerified
-        ? `Supervisor logged CONFIG:LOADED in ${sandboxRef} with matching 64-hex effective policy hash and binary identity enforced.`
-        : `Reload unverified: missing subsequent sandbox CONFIG:LOADED event with matching 64-hex hash in ${sandboxRef}.`,
+        ? `Supervisor logged CONFIG:LOADED and host logged HOST:VERIFIED in ${sandboxRef} with matching 64-hex effective policy hash.`
+        : `Reload unverified: missing ordered sandbox CONFIG:LOADED and host HOST:VERIFIED events with matching 64-hex hash in ${sandboxRef}.`,
       sandboxRef,
       chunkRef: narrowDecision?.chunkRef ?? null,
       policyVersion: appliedVersion,
@@ -669,6 +731,12 @@ export function collectHashInventory(
   ];
 
   const env = bundle.payload.run.environment;
+  if (env.controlImageDigest) {
+    items.push({ label: 'Control image digest', value: env.controlImageDigest });
+  }
+  if (env.agentImageDigest) {
+    items.push({ label: 'Agent image digest', value: env.agentImageDigest });
+  }
   if (env.proverBinarySha256) {
     items.push({ label: 'Prover binary SHA-256', value: env.proverBinarySha256 });
   }

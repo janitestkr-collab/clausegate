@@ -60,6 +60,8 @@
                 "openclawVersion": { "type": ["string", "null"] },
                 "openclawPluginVersion": { "type": ["string", "null"] },
                 "imageDigest": { "type": "string" },
+                "controlImageDigest": { "type": ["string", "null"] },
+                "agentImageDigest": { "type": ["string", "null"] },
                 "curlSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
                 "ollamaModel": { "type": ["string", "null"] },
                 "ollamaManifestSha256": { "type": ["string", "null"] }
