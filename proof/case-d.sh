@@ -147,7 +147,8 @@ TRANSCRIPT_RAW="$(mktemp)"
       tools: {
         ...(existing.tools || {}),
         allow: ["exec"],
-        exec: { host: "sandbox", elevated: { enabled: false } },
+        exec: { host: "sandbox" },
+        elevated: { enabled: false },
       },
       agents: {
         ...(existing.agents || {}),
