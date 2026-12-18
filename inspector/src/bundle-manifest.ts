@@ -11,8 +11,8 @@ export interface PublishedBundleManifest {
  * Never embeds synthetic sample data in production source.
  */
 export const PUBLISHED_BUNDLE: PublishedBundleManifest = {
-  url: "/bundles/clausegate-39bff2da45256082.v1.json",
-  expectedSha256: "39bff2da45256082d28b2ec896b4a8eef9eb8302ad503afb8f228caaa715f672",
-  runId: "50390839285",
-  commit: "e5b9c36cfe3428be288c420b3ed50fdd562d16ff",
+  url: "/bundles/clausegate-85be8bf01b33998a.v1.json",
+  expectedSha256: "85be8bf01b33998a9a8f0acdabb075172f0850eb1c563d7768509931241aa116",
+  runId: "50399011237",
+  commit: "95b8210df3f3e67e3df327890f661b12e6a6dad4",
 };
