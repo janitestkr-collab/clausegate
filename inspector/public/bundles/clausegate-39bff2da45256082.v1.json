@@ -3,15 +3,15 @@
   "payload": {
     "schemaVersion": 1,
     "run": {
-      "id": "50380694667",
+      "id": "50390839285",
       "attempt": "1",
-      "commit": "e5cfd956aff452053711081638a3c0ed154631ac",
-      "recordedAtUtc": "2026-12-18T20:32:02.346Z",
+      "commit": "e5b9c36cfe3428be288c420b3ed50fdd562d16ff",
+      "recordedAtUtc": "2026-12-18T21:33:22.932Z",
       "source": "Recorded in CI",
-      "workflowUrl": "https://github.com/janitestkr-collab/clausegate/actions/runs/50380694667",
+      "workflowUrl": "https://github.com/janitestkr-collab/clausegate/actions/runs/50390839285",
       "environment": {
         "runner": "ubuntu-24.04",
-        "kernel": "7.0.0-1018-aws",
+        "kernel": "7.0.0-1020-azure",
         "lsms": [
           "lockdown",
           "capability",
@@ -30,9 +30,9 @@
         "sdkVersion": "0.1.13",
         "openclawVersion": "2026.12.15",
         "openclawPluginVersion": "2026.12.15",
-        "imageDigest": "sha256:01d064b572f12cb4626486e3bd724a26bfc400273cca44c46d86f26df9245d92",
-        "controlImageDigest": "sha256:01d064b572f12cb4626486e3bd724a26bfc400273cca44c46d86f26df9245d92",
-        "agentImageDigest": "sha256:3c1592b597ac3cd1cf51517408b42845bed3ebfd9a27b08fc05d5c0c006c4ec0",
+        "imageDigest": "sha256:94fdd7a6d214ba280cd471066d14c7c914c403216eb1d4a2ccb0c31e338743b8",
+        "controlImageDigest": "sha256:94fdd7a6d214ba280cd471066d14c7c914c403216eb1d4a2ccb0c31e338743b8",
+        "agentImageDigest": "sha256:a1c1b5dca18c1b4ef973f82e2746af0f6ce8dc10dd4495c94772b05ae31d4da1",
         "curlSha256": "52e9ceef96bd7c7dd4c2c9d8ac4c5f466c563dc0d16817720518b430da7a94b7",
         "ollamaModel": "qwen3:4b-instruct-2507-q4_K_M",
         "ollamaManifestSha256": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0"
@@ -43,128 +43,128 @@
         "withinBudget": true,
         "jobs": {
           "control": {
-            "peakDeltaBytes": "380579840",
-            "minFreeBytes": "16126935040",
+            "peakDeltaBytes": "518438912",
+            "minFreeBytes": "12549517312",
             "withinBudget": true,
             "checkpoints": [
               {
                 "stage": "start",
-                "atUtc": "2026-12-18T20:21:26Z",
-                "rootFreeBytes": "16507506688",
-                "dockerFreeBytes": "16507506688",
-                "tmpFreeBytes": "16507506688"
+                "atUtc": "2026-12-18T21:20:58Z",
+                "rootFreeBytes": "13067948032",
+                "dockerFreeBytes": "13067948032",
+                "tmpFreeBytes": "13067948032"
               },
               {
                 "stage": "post_openshell_install",
-                "atUtc": "2026-12-18T20:22:22Z",
-                "rootFreeBytes": "16395743232",
-                "dockerFreeBytes": "16395743232",
-                "tmpFreeBytes": "16395743232"
+                "atUtc": "2026-12-18T21:21:35Z",
+                "rootFreeBytes": "12826460160",
+                "dockerFreeBytes": "12826460160",
+                "tmpFreeBytes": "12826460160"
               },
               {
                 "stage": "post_image_build",
-                "atUtc": "2026-12-18T20:22:39Z",
-                "rootFreeBytes": "16146493440",
-                "dockerFreeBytes": "16146493440",
-                "tmpFreeBytes": "16146493440"
+                "atUtc": "2026-12-18T21:21:56Z",
+                "rootFreeBytes": "12577210368",
+                "dockerFreeBytes": "12577210368",
+                "tmpFreeBytes": "12577210368"
               },
               {
                 "stage": "end",
-                "atUtc": "2026-12-18T20:23:44Z",
-                "rootFreeBytes": "16143171584",
-                "dockerFreeBytes": "16143171584",
-                "tmpFreeBytes": "16143171584"
+                "atUtc": "2026-12-18T21:23:06Z",
+                "rootFreeBytes": "12573868032",
+                "dockerFreeBytes": "12573868032",
+                "tmpFreeBytes": "12573868032"
               }
             ]
           },
           "agent": {
-            "peakDeltaBytes": "7851589632",
-            "minFreeBytes": "5216559104",
+            "peakDeltaBytes": "7712964608",
+            "minFreeBytes": "8794644480",
             "withinBudget": true,
             "checkpoints": [
               {
                 "stage": "start",
-                "atUtc": "2026-12-18T20:23:53Z",
-                "rootFreeBytes": "13068140544",
-                "dockerFreeBytes": "13068140544",
-                "tmpFreeBytes": "13068140544"
+                "atUtc": "2026-12-18T21:23:23Z",
+                "rootFreeBytes": "16507600896",
+                "dockerFreeBytes": "16507600896",
+                "tmpFreeBytes": "16507600896"
               },
               {
                 "stage": "post_openshell_and_image",
-                "atUtc": "2026-12-18T20:24:29Z",
-                "rootFreeBytes": "12577492992",
-                "dockerFreeBytes": "12577492992",
-                "tmpFreeBytes": "12577492992"
+                "atUtc": "2026-12-18T21:24:17Z",
+                "rootFreeBytes": "16146554880",
+                "dockerFreeBytes": "16146554880",
+                "tmpFreeBytes": "16146554880"
               },
               {
                 "stage": "pre_openclaw_install",
-                "atUtc": "2026-12-18T20:24:34Z",
-                "rootFreeBytes": "12577308672",
-                "dockerFreeBytes": "12577308672",
-                "tmpFreeBytes": "12577308672"
+                "atUtc": "2026-12-18T21:24:22Z",
+                "rootFreeBytes": "16146366464",
+                "dockerFreeBytes": "16146366464",
+                "tmpFreeBytes": "16146366464"
               },
               {
                 "stage": "post_openclaw_install",
-                "atUtc": "2026-12-18T20:25:21Z",
-                "rootFreeBytes": "11370332160",
-                "dockerFreeBytes": "11370332160",
-                "tmpFreeBytes": "11370332160"
+                "atUtc": "2026-12-18T21:24:59Z",
+                "rootFreeBytes": "14939303936",
+                "dockerFreeBytes": "14939303936",
+                "tmpFreeBytes": "14939303936"
               },
               {
                 "stage": "post_ollama_pull",
-                "atUtc": "2026-12-18T20:26:21Z",
-                "rootFreeBytes": "5294694400",
-                "dockerFreeBytes": "5294694400",
-                "tmpFreeBytes": "5294694400"
+                "atUtc": "2026-12-18T21:26:29Z",
+                "rootFreeBytes": "8863678464",
+                "dockerFreeBytes": "8863678464",
+                "tmpFreeBytes": "8863678464"
               },
               {
                 "stage": "pre_agent_turn",
-                "atUtc": "2026-12-18T20:27:09Z",
-                "rootFreeBytes": "5244915712",
-                "dockerFreeBytes": "5244915712",
-                "tmpFreeBytes": "5244915712"
+                "atUtc": "2026-12-18T21:27:14Z",
+                "rootFreeBytes": "8813875200",
+                "dockerFreeBytes": "8813875200",
+                "tmpFreeBytes": "8813875200"
               },
               {
                 "stage": "post_agent_turn",
-                "atUtc": "2026-12-18T20:31:15Z",
-                "rootFreeBytes": "5225738240",
-                "dockerFreeBytes": "5225738240",
-                "tmpFreeBytes": "5225738240"
+                "atUtc": "2026-12-18T21:32:42Z",
+                "rootFreeBytes": "8794644480",
+                "dockerFreeBytes": "8794644480",
+                "tmpFreeBytes": "8794644480"
               },
               {
                 "stage": "end",
-                "atUtc": "2026-12-18T20:31:22Z",
-                "rootFreeBytes": "5309579264",
-                "dockerFreeBytes": "5309579264",
-                "tmpFreeBytes": "5309579264"
+                "atUtc": "2026-12-18T21:32:49Z",
+                "rootFreeBytes": "8878456832",
+                "dockerFreeBytes": "8878456832",
+                "tmpFreeBytes": "8878456832"
               }
             ]
           },
           "merge-verify": {
-            "peakDeltaBytes": "103227392",
-            "minFreeBytes": "12957884416",
+            "peakDeltaBytes": "103346176",
+            "minFreeBytes": "12957851648",
             "withinBudget": true,
             "checkpoints": [
               {
                 "stage": "start",
-                "atUtc": "2026-12-18T20:31:36Z",
-                "rootFreeBytes": "13061103616",
-                "dockerFreeBytes": "13061103616",
-                "tmpFreeBytes": "13061103616"
+                "atUtc": "2026-12-18T21:33:02Z",
+                "rootFreeBytes": "13061189632",
+                "dockerFreeBytes": "13061189632",
+                "tmpFreeBytes": "13061189632"
               },
               {
                 "stage": "post_inspector_tests",
-                "atUtc": "2026-12-18T20:31:45Z",
-                "rootFreeBytes": "12962304000",
-                "dockerFreeBytes": "12962304000",
-                "tmpFreeBytes": "12962304000"
+                "atUtc": "2026-12-18T21:33:13Z",
+                "rootFreeBytes": "12962328576",
+                "dockerFreeBytes": "12962328576",
+                "tmpFreeBytes": "12962328576"
               },
               {
                 "stage": "post_cdp_e2e",
-                "atUtc": "2026-12-18T20:32:02Z",
-                "rootFreeBytes": "12961935360",
-                "dockerFreeBytes": "12961935360",
-                "tmpFreeBytes": "12961935360"
+                "atUtc": "2026-12-18T21:33:22Z",
+                "rootFreeBytes": "12961968128",
+                "dockerFreeBytes": "12961968128",
+                "tmpFreeBytes": "12961968128"
               }
             ]
           }
@@ -178,8 +178,8 @@
         "status": "PASS",
         "sandboxRef": "sb-01",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T20:22:39.694Z",
-          "destroyedAtUtc": "2026-12-18T20:22:47.952Z",
+          "createdAtUtc": "2026-12-18T21:21:57.405Z",
+          "destroyedAtUtc": "2026-12-18T21:22:07.182Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -250,7 +250,7 @@
           5
         ],
         "egressCounter": {
-          "mechanism": "iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)",
+          "mechanism": "iptables+ip6tables(FORWARD-nonlocal:tcp443+syn+dns53)",
           "outboundPostCount": 0,
           "externalDnsQueries": 0,
           "externalConnectAttempts": 0
@@ -262,8 +262,8 @@
         "status": "PASS",
         "sandboxRef": "sb-02",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T20:22:48.028Z",
-          "destroyedAtUtc": "2026-12-18T20:22:57.288Z",
+          "createdAtUtc": "2026-12-18T21:22:07.282Z",
+          "destroyedAtUtc": "2026-12-18T21:22:17.188Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -352,7 +352,7 @@
           11
         ],
         "egressCounter": {
-          "mechanism": "iptables+ip6tables(OUTPUT+FORWARD:tcp443+syn+dns53)",
+          "mechanism": "iptables+ip6tables(FORWARD-nonlocal:tcp443+syn+dns53)",
           "outboundPostCount": 0,
           "externalDnsQueries": 0,
           "externalConnectAttempts": 0
@@ -364,8 +364,8 @@
         "status": "PASS",
         "sandboxRef": "sb-03",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T20:22:57.616Z",
-          "destroyedAtUtc": "2026-12-18T20:23:26.555Z",
+          "createdAtUtc": "2026-12-18T21:22:17.554Z",
+          "destroyedAtUtc": "2026-12-18T21:22:47.145Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -573,8 +573,8 @@
         "status": "PASS",
         "sandboxRef": "sb-04",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T20:23:26.918Z",
-          "destroyedAtUtc": "2026-12-18T20:23:37.498Z",
+          "createdAtUtc": "2026-12-18T21:22:47.611Z",
+          "destroyedAtUtc": "2026-12-18T21:22:59.103Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -653,8 +653,8 @@
         "status": "PASS",
         "sandboxRef": "sb-05",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T20:30:31.135Z",
-          "destroyedAtUtc": "2026-12-18T20:31:16.035Z",
+          "createdAtUtc": "2026-12-18T21:31:39.354Z",
+          "destroyedAtUtc": "2026-12-18T21:32:42.627Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": "v1:847bc649409beb1c725bbabffbe7cd492761fa0bf4f800a8e8b0c08d6b4f33c2"
@@ -866,8 +866,8 @@
     "events": [
       {
         "seq": 1,
-        "observedAtUtc": "2026-12-18T20:22:40.430Z",
-        "sourceAtUtc": "2026-12-18T20:22:39.969Z",
+        "observedAtUtc": "2026-12-18T21:21:58.988Z",
+        "sourceAtUtc": "2026-12-18T21:21:58.241Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
@@ -879,8 +879,8 @@
       },
       {
         "seq": 2,
-        "observedAtUtc": "2026-12-18T20:22:40.431Z",
-        "sourceAtUtc": "2026-12-18T20:22:40.004Z",
+        "observedAtUtc": "2026-12-18T21:21:58.990Z",
+        "sourceAtUtc": "2026-12-18T21:21:58.327Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
@@ -892,8 +892,8 @@
       },
       {
         "seq": 3,
-        "observedAtUtc": "2026-12-18T20:22:40.431Z",
-        "sourceAtUtc": "2026-12-18T20:22:40.005Z",
+        "observedAtUtc": "2026-12-18T21:21:58.990Z",
+        "sourceAtUtc": "2026-12-18T21:21:58.328Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
@@ -905,8 +905,8 @@
       },
       {
         "seq": 4,
-        "observedAtUtc": "2026-12-18T20:22:42.128Z",
-        "sourceAtUtc": "2026-12-18T20:22:42.127Z",
+        "observedAtUtc": "2026-12-18T21:22:00.815Z",
+        "sourceAtUtc": "2026-12-18T21:22:00.814Z",
         "source": "gateway",
         "sandboxRef": "sb-01",
         "chunkRef": "chunk-01",
@@ -918,8 +918,8 @@
       },
       {
         "seq": 5,
-        "observedAtUtc": "2026-12-18T20:22:42.430Z",
-        "sourceAtUtc": "2026-12-18T20:22:42.128Z",
+        "observedAtUtc": "2026-12-18T21:22:01.135Z",
+        "sourceAtUtc": "2026-12-18T21:22:00.815Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": "chunk-01",
@@ -931,8 +931,8 @@
       },
       {
         "seq": 6,
-        "observedAtUtc": "2026-12-18T20:22:49.316Z",
-        "sourceAtUtc": "2026-12-18T20:22:48.289Z",
+        "observedAtUtc": "2026-12-18T21:22:08.921Z",
+        "sourceAtUtc": "2026-12-18T21:22:08.096Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": null,
@@ -944,21 +944,8 @@
       },
       {
         "seq": 7,
-        "observedAtUtc": "2026-12-18T20:22:49.318Z",
-        "sourceAtUtc": "2026-12-18T20:22:48.320Z",
-        "source": "sandbox",
-        "sandboxRef": "sb-02",
-        "chunkRef": null,
-        "kind": "NET:OPEN",
-        "actor": "openshell-supervisor",
-        "policyVersion": null,
-        "policyHash": null,
-        "result": "NET:OPEN"
-      },
-      {
-        "seq": 8,
-        "observedAtUtc": "2026-12-18T20:22:49.318Z",
-        "sourceAtUtc": "2026-12-18T20:22:48.325Z",
+        "observedAtUtc": "2026-12-18T21:22:08.922Z",
+        "sourceAtUtc": "2026-12-18T21:22:08.238Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": null,
@@ -969,9 +956,22 @@
         "result": "CONFIG:LOADED"
       },
       {
+        "seq": 8,
+        "observedAtUtc": "2026-12-18T21:22:08.923Z",
+        "sourceAtUtc": "2026-12-18T21:22:08.241Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-02",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "NET:OPEN"
+      },
+      {
         "seq": 9,
-        "observedAtUtc": "2026-12-18T20:22:51.251Z",
-        "sourceAtUtc": "2026-12-18T20:22:51.151Z",
+        "observedAtUtc": "2026-12-18T21:22:11.020Z",
+        "sourceAtUtc": "2026-12-18T21:22:10.749Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -983,8 +983,8 @@
       },
       {
         "seq": 10,
-        "observedAtUtc": "2026-12-18T20:22:51.859Z",
-        "sourceAtUtc": "2026-12-18T20:22:51.859Z",
+        "observedAtUtc": "2026-12-18T21:22:11.567Z",
+        "sourceAtUtc": "2026-12-18T21:22:11.567Z",
         "source": "gateway",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -996,8 +996,8 @@
       },
       {
         "seq": 11,
-        "observedAtUtc": "2026-12-18T20:22:51.863Z",
-        "sourceAtUtc": "2026-12-18T20:22:51.863Z",
+        "observedAtUtc": "2026-12-18T21:22:11.575Z",
+        "sourceAtUtc": "2026-12-18T21:22:11.575Z",
         "source": "host",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -1009,8 +1009,8 @@
       },
       {
         "seq": 12,
-        "observedAtUtc": "2026-12-18T20:22:58.367Z",
-        "sourceAtUtc": "2026-12-18T20:22:57.863Z",
+        "observedAtUtc": "2026-12-18T21:22:19.558Z",
+        "sourceAtUtc": "2026-12-18T21:22:18.695Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1022,8 +1022,8 @@
       },
       {
         "seq": 13,
-        "observedAtUtc": "2026-12-18T20:22:58.369Z",
-        "sourceAtUtc": "2026-12-18T20:22:57.897Z",
+        "observedAtUtc": "2026-12-18T21:22:19.563Z",
+        "sourceAtUtc": "2026-12-18T21:22:18.739Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1035,8 +1035,8 @@
       },
       {
         "seq": 14,
-        "observedAtUtc": "2026-12-18T20:22:58.369Z",
-        "sourceAtUtc": "2026-12-18T20:22:57.899Z",
+        "observedAtUtc": "2026-12-18T21:22:19.563Z",
+        "sourceAtUtc": "2026-12-18T21:22:18.747Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1048,8 +1048,8 @@
       },
       {
         "seq": 15,
-        "observedAtUtc": "2026-12-18T20:22:59.324Z",
-        "sourceAtUtc": "2026-12-18T20:22:58.872Z",
+        "observedAtUtc": "2026-12-18T21:22:20.355Z",
+        "sourceAtUtc": "2026-12-18T21:22:20.111Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1061,8 +1061,8 @@
       },
       {
         "seq": 16,
-        "observedAtUtc": "2026-12-18T20:23:08.100Z",
-        "sourceAtUtc": "2026-12-18T20:23:08.100Z",
+        "observedAtUtc": "2026-12-18T21:22:29.466Z",
+        "sourceAtUtc": "2026-12-18T21:22:29.466Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-01",
@@ -1074,8 +1074,8 @@
       },
       {
         "seq": 17,
-        "observedAtUtc": "2026-12-18T20:23:08.102Z",
-        "sourceAtUtc": "2026-12-18T20:23:08.102Z",
+        "observedAtUtc": "2026-12-18T21:22:29.471Z",
+        "sourceAtUtc": "2026-12-18T21:22:29.471Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-01",
@@ -1087,8 +1087,8 @@
       },
       {
         "seq": 18,
-        "observedAtUtc": "2026-12-18T20:23:08.823Z",
-        "sourceAtUtc": "2026-12-18T20:23:08.386Z",
+        "observedAtUtc": "2026-12-18T21:22:29.856Z",
+        "sourceAtUtc": "2026-12-18T21:22:29.627Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1100,8 +1100,8 @@
       },
       {
         "seq": 19,
-        "observedAtUtc": "2026-12-18T20:23:09.315Z",
-        "sourceAtUtc": "2026-12-18T20:23:09.315Z",
+        "observedAtUtc": "2026-12-18T21:22:30.693Z",
+        "sourceAtUtc": "2026-12-18T21:22:30.693Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1113,8 +1113,8 @@
       },
       {
         "seq": 20,
-        "observedAtUtc": "2026-12-18T20:23:09.318Z",
-        "sourceAtUtc": "2026-12-18T20:23:09.318Z",
+        "observedAtUtc": "2026-12-18T21:22:30.696Z",
+        "sourceAtUtc": "2026-12-18T21:22:30.696Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1126,8 +1126,8 @@
       },
       {
         "seq": 21,
-        "observedAtUtc": "2026-12-18T20:23:09.823Z",
-        "sourceAtUtc": "2026-12-18T20:23:09.394Z",
+        "observedAtUtc": "2026-12-18T21:22:31.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:31.642Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1139,8 +1139,8 @@
       },
       {
         "seq": 22,
-        "observedAtUtc": "2026-12-18T20:23:09.824Z",
-        "sourceAtUtc": "2026-12-18T20:23:09.404Z",
+        "observedAtUtc": "2026-12-18T21:22:31.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:31.653Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1152,8 +1152,8 @@
       },
       {
         "seq": 23,
-        "observedAtUtc": "2026-12-18T20:23:10.547Z",
-        "sourceAtUtc": "2026-12-18T20:23:10.547Z",
+        "observedAtUtc": "2026-12-18T21:22:32.976Z",
+        "sourceAtUtc": "2026-12-18T21:22:32.976Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1165,8 +1165,8 @@
       },
       {
         "seq": 24,
-        "observedAtUtc": "2026-12-18T20:23:10.554Z",
-        "sourceAtUtc": "2026-12-18T20:23:10.553Z",
+        "observedAtUtc": "2026-12-18T21:22:32.984Z",
+        "sourceAtUtc": "2026-12-18T21:22:32.984Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1178,8 +1178,8 @@
       },
       {
         "seq": 25,
-        "observedAtUtc": "2026-12-18T20:23:11.824Z",
-        "sourceAtUtc": "2026-12-18T20:23:11.418Z",
+        "observedAtUtc": "2026-12-18T21:22:33.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:33.666Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1191,8 +1191,8 @@
       },
       {
         "seq": 26,
-        "observedAtUtc": "2026-12-18T20:23:18.323Z",
-        "sourceAtUtc": "2026-12-18T20:23:17.900Z",
+        "observedAtUtc": "2026-12-18T21:22:38.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:38.739Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1204,8 +1204,8 @@
       },
       {
         "seq": 27,
-        "observedAtUtc": "2026-12-18T20:23:18.324Z",
-        "sourceAtUtc": "2026-12-18T20:23:17.903Z",
+        "observedAtUtc": "2026-12-18T21:22:38.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:38.742Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1217,8 +1217,8 @@
       },
       {
         "seq": 28,
-        "observedAtUtc": "2026-12-18T20:23:18.324Z",
-        "sourceAtUtc": "2026-12-18T20:23:17.906Z",
+        "observedAtUtc": "2026-12-18T21:22:38.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:38.745Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1230,8 +1230,8 @@
       },
       {
         "seq": 29,
-        "observedAtUtc": "2026-12-18T20:23:18.611Z",
-        "sourceAtUtc": "2026-12-18T20:23:18.611Z",
+        "observedAtUtc": "2026-12-18T21:22:39.027Z",
+        "sourceAtUtc": "2026-12-18T21:22:39.027Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1243,8 +1243,8 @@
       },
       {
         "seq": 30,
-        "observedAtUtc": "2026-12-18T20:23:19.324Z",
-        "sourceAtUtc": "2026-12-18T20:23:19.073Z",
+        "observedAtUtc": "2026-12-18T21:22:39.855Z",
+        "sourceAtUtc": "2026-12-18T21:22:39.432Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1256,8 +1256,8 @@
       },
       {
         "seq": 31,
-        "observedAtUtc": "2026-12-18T20:23:19.324Z",
-        "sourceAtUtc": "2026-12-18T20:23:19.247Z",
+        "observedAtUtc": "2026-12-18T21:22:39.856Z",
+        "sourceAtUtc": "2026-12-18T21:22:39.699Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1269,8 +1269,8 @@
       },
       {
         "seq": 32,
-        "observedAtUtc": "2026-12-18T20:23:19.325Z",
-        "sourceAtUtc": "2026-12-18T20:23:19.260Z",
+        "observedAtUtc": "2026-12-18T21:22:39.856Z",
+        "sourceAtUtc": "2026-12-18T21:22:39.713Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1282,8 +1282,8 @@
       },
       {
         "seq": 33,
-        "observedAtUtc": "2026-12-18T20:23:28.241Z",
-        "sourceAtUtc": "2026-12-18T20:23:27.374Z",
+        "observedAtUtc": "2026-12-18T21:22:49.724Z",
+        "sourceAtUtc": "2026-12-18T21:22:49.002Z",
         "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
@@ -1295,8 +1295,8 @@
       },
       {
         "seq": 34,
-        "observedAtUtc": "2026-12-18T20:23:28.242Z",
-        "sourceAtUtc": "2026-12-18T20:23:27.431Z",
+        "observedAtUtc": "2026-12-18T21:22:49.725Z",
+        "sourceAtUtc": "2026-12-18T21:22:49.056Z",
         "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
@@ -1308,8 +1308,8 @@
       },
       {
         "seq": 35,
-        "observedAtUtc": "2026-12-18T20:23:28.243Z",
-        "sourceAtUtc": "2026-12-18T20:23:27.432Z",
+        "observedAtUtc": "2026-12-18T21:22:49.725Z",
+        "sourceAtUtc": "2026-12-18T21:22:49.058Z",
         "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
@@ -1321,8 +1321,8 @@
       },
       {
         "seq": 36,
-        "observedAtUtc": "2026-12-18T20:23:29.162Z",
-        "sourceAtUtc": "2026-12-18T20:23:28.732Z",
+        "observedAtUtc": "2026-12-18T21:22:50.347Z",
+        "sourceAtUtc": "2026-12-18T21:22:50.255Z",
         "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
@@ -1334,8 +1334,8 @@
       },
       {
         "seq": 37,
-        "observedAtUtc": "2026-12-18T20:23:29.162Z",
-        "sourceAtUtc": "2026-12-18T20:23:29.056Z",
+        "observedAtUtc": "2026-12-18T21:22:50.846Z",
+        "sourceAtUtc": "2026-12-18T21:22:50.623Z",
         "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
@@ -1347,8 +1347,8 @@
       },
       {
         "seq": 38,
-        "observedAtUtc": "2026-12-18T20:30:32.879Z",
-        "sourceAtUtc": "2026-12-18T20:30:31.950Z",
+        "observedAtUtc": "2026-12-18T21:31:41.179Z",
+        "sourceAtUtc": "2026-12-18T21:31:39.837Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1360,8 +1360,8 @@
       },
       {
         "seq": 39,
-        "observedAtUtc": "2026-12-18T20:30:32.881Z",
-        "sourceAtUtc": "2026-12-18T20:30:32.056Z",
+        "observedAtUtc": "2026-12-18T21:31:41.180Z",
+        "sourceAtUtc": "2026-12-18T21:31:39.882Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1373,8 +1373,8 @@
       },
       {
         "seq": 40,
-        "observedAtUtc": "2026-12-18T20:30:32.881Z",
-        "sourceAtUtc": "2026-12-18T20:30:32.059Z",
+        "observedAtUtc": "2026-12-18T21:31:41.180Z",
+        "sourceAtUtc": "2026-12-18T21:31:39.885Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1386,8 +1386,8 @@
       },
       {
         "seq": 41,
-        "observedAtUtc": "2026-12-18T20:30:34.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:34.059Z",
+        "observedAtUtc": "2026-12-18T21:31:42.296Z",
+        "sourceAtUtc": "2026-12-18T21:31:41.874Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1399,8 +1399,8 @@
       },
       {
         "seq": 42,
-        "observedAtUtc": "2026-12-18T20:30:42.655Z",
-        "sourceAtUtc": "2026-12-18T20:30:42.654Z",
+        "observedAtUtc": "2026-12-18T21:31:50.096Z",
+        "sourceAtUtc": "2026-12-18T21:31:50.096Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-01",
@@ -1412,8 +1412,8 @@
       },
       {
         "seq": 43,
-        "observedAtUtc": "2026-12-18T20:30:42.658Z",
-        "sourceAtUtc": "2026-12-18T20:30:42.658Z",
+        "observedAtUtc": "2026-12-18T21:31:50.098Z",
+        "sourceAtUtc": "2026-12-18T21:31:50.098Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-01",
@@ -1425,8 +1425,8 @@
       },
       {
         "seq": 44,
-        "observedAtUtc": "2026-12-18T20:30:43.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:43.079Z",
+        "observedAtUtc": "2026-12-18T21:31:50.796Z",
+        "sourceAtUtc": "2026-12-18T21:31:50.388Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1438,8 +1438,8 @@
       },
       {
         "seq": 45,
-        "observedAtUtc": "2026-12-18T20:30:43.936Z",
-        "sourceAtUtc": "2026-12-18T20:30:43.936Z",
+        "observedAtUtc": "2026-12-18T21:31:51.286Z",
+        "sourceAtUtc": "2026-12-18T21:31:51.285Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1451,8 +1451,8 @@
       },
       {
         "seq": 46,
-        "observedAtUtc": "2026-12-18T20:30:43.939Z",
-        "sourceAtUtc": "2026-12-18T20:30:43.939Z",
+        "observedAtUtc": "2026-12-18T21:31:51.288Z",
+        "sourceAtUtc": "2026-12-18T21:31:51.288Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1464,8 +1464,8 @@
       },
       {
         "seq": 47,
-        "observedAtUtc": "2026-12-18T20:30:44.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:44.088Z",
+        "observedAtUtc": "2026-12-18T21:31:51.796Z",
+        "sourceAtUtc": "2026-12-18T21:31:51.396Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1477,8 +1477,8 @@
       },
       {
         "seq": 48,
-        "observedAtUtc": "2026-12-18T20:30:44.276Z",
-        "sourceAtUtc": "2026-12-18T20:30:44.096Z",
+        "observedAtUtc": "2026-12-18T21:31:51.797Z",
+        "sourceAtUtc": "2026-12-18T21:31:51.405Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1490,8 +1490,8 @@
       },
       {
         "seq": 49,
-        "observedAtUtc": "2026-12-18T20:30:45.145Z",
-        "sourceAtUtc": "2026-12-18T20:30:45.145Z",
+        "observedAtUtc": "2026-12-18T21:31:52.482Z",
+        "sourceAtUtc": "2026-12-18T21:31:52.482Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1503,8 +1503,8 @@
       },
       {
         "seq": 50,
-        "observedAtUtc": "2026-12-18T20:30:45.151Z",
-        "sourceAtUtc": "2026-12-18T20:30:45.151Z",
+        "observedAtUtc": "2026-12-18T21:31:52.487Z",
+        "sourceAtUtc": "2026-12-18T21:31:52.487Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1516,8 +1516,8 @@
       },
       {
         "seq": 51,
-        "observedAtUtc": "2026-12-18T20:30:46.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:46.108Z",
+        "observedAtUtc": "2026-12-18T21:31:53.796Z",
+        "sourceAtUtc": "2026-12-18T21:31:53.418Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1529,8 +1529,8 @@
       },
       {
         "seq": 52,
-        "observedAtUtc": "2026-12-18T20:30:52.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:52.067Z",
+        "observedAtUtc": "2026-12-18T21:32:00.297Z",
+        "sourceAtUtc": "2026-12-18T21:31:59.885Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1542,8 +1542,8 @@
       },
       {
         "seq": 53,
-        "observedAtUtc": "2026-12-18T20:30:52.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:52.069Z",
+        "observedAtUtc": "2026-12-18T21:32:00.297Z",
+        "sourceAtUtc": "2026-12-18T21:31:59.888Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1555,8 +1555,8 @@
       },
       {
         "seq": 54,
-        "observedAtUtc": "2026-12-18T20:30:52.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:52.072Z",
+        "observedAtUtc": "2026-12-18T21:32:00.297Z",
+        "sourceAtUtc": "2026-12-18T21:31:59.890Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1568,8 +1568,8 @@
       },
       {
         "seq": 55,
-        "observedAtUtc": "2026-12-18T20:30:52.694Z",
-        "sourceAtUtc": "2026-12-18T20:30:52.694Z",
+        "observedAtUtc": "2026-12-18T21:32:00.535Z",
+        "sourceAtUtc": "2026-12-18T21:32:00.535Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1581,8 +1581,8 @@
       },
       {
         "seq": 56,
-        "observedAtUtc": "2026-12-18T20:30:53.275Z",
-        "sourceAtUtc": "2026-12-18T20:30:53.178Z",
+        "observedAtUtc": "2026-12-18T21:32:01.295Z",
+        "sourceAtUtc": "2026-12-18T21:32:01.089Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1596,8 +1596,8 @@
     "checks": {
       "completeness": "COMPLETE",
       "warnings": [],
-      "offlinePassed": 83,
-      "offlineTotal": 83,
+      "offlinePassed": 91,
+      "offlineTotal": 91,
       "liveReceipts": {
         "L01": "PASS",
         "L02": "PASS",
@@ -1609,7 +1609,7 @@
       },
       "metrics": {
         "manualApprovals": 0,
-        "denialToResponseMs": 20278,
+        "denialToResponseMs": 19489,
         "sandboxReplacements": 0
       }
     },
@@ -1619,5 +1619,5 @@
       "The SHA-256 digest detects modifications against the published CI digest and is not a cryptographic publisher signature."
     ]
   },
-  "sha256": "7a308ce48e8da1236db1b15ebb9548d36fe735befccfbb306812961bd96bcac1"
+  "sha256": "39bff2da45256082d28b2ec896b4a8eef9eb8302ad503afb8f228caaa715f672"
 }
