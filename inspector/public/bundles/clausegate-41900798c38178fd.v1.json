@@ -3,12 +3,12 @@
   "payload": {
     "schemaVersion": 1,
     "run": {
-      "id": "50338164187",
+      "id": "50370286957",
       "attempt": "1",
-      "commit": "893c103cdf237c279fa54f91903323c851ea9f81",
-      "recordedAtUtc": "2026-12-18T16:43:38.744Z",
+      "commit": "14f4dbb9ffa92648926819f07c2caa309acc1c01",
+      "recordedAtUtc": "2026-12-18T19:31:15.114Z",
       "source": "Recorded in CI",
-      "workflowUrl": "https://github.com/janitestkr-collab/clausegate/actions/runs/50338164187",
+      "workflowUrl": "https://github.com/janitestkr-collab/clausegate/actions/runs/50370286957",
       "environment": {
         "runner": "ubuntu-24.04",
         "kernel": "7.0.0-1020-azure",
@@ -30,7 +30,7 @@
         "sdkVersion": "0.1.13",
         "openclawVersion": "2026.12.15",
         "openclawPluginVersion": "2026.12.15",
-        "imageDigest": "sha256:60cee7edbc9260ea6b5e96f105b4ce410787f07e59535315081150e3dba7c44e",
+        "imageDigest": "sha256:00d9fdb55c5b12e873f79352a98afb59041c22135876fa3b92eb1cdb5def5ec0",
         "curlSha256": "52e9ceef96bd7c7dd4c2c9d8ac4c5f466c563dc0d16817720518b430da7a94b7",
         "ollamaModel": "qwen3:4b-instruct-2507-q4_K_M",
         "ollamaManifestSha256": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0"
@@ -41,100 +41,121 @@
         "withinBudget": true,
         "jobs": {
           "control": {
-            "peakDeltaBytes": "518553600",
-            "minFreeBytes": "12550045696",
+            "peakDeltaBytes": "514207744",
+            "minFreeBytes": "12554088448",
             "withinBudget": true,
             "checkpoints": [
               {
                 "stage": "start",
-                "atUtc": "2026-12-18T16:27:42Z",
-                "rootFreeBytes": "13068591104",
-                "dockerFreeBytes": "13068591104",
-                "tmpFreeBytes": "13068587008"
+                "atUtc": "2026-12-18T19:20:47Z",
+                "rootFreeBytes": "13068288000",
+                "dockerFreeBytes": "13068288000",
+                "tmpFreeBytes": "13068288000"
               },
               {
                 "stage": "post_openshell_install",
-                "atUtc": "2026-12-18T16:28:09Z",
-                "rootFreeBytes": "12827373568",
-                "dockerFreeBytes": "12827373568",
-                "tmpFreeBytes": "12827373568"
+                "atUtc": "2026-12-18T19:21:24Z",
+                "rootFreeBytes": "12826951680",
+                "dockerFreeBytes": "12826951680",
+                "tmpFreeBytes": "12826951680"
               },
               {
                 "stage": "post_image_build",
-                "atUtc": "2026-12-18T16:28:28Z",
-                "rootFreeBytes": "12578054144",
-                "dockerFreeBytes": "12578054144",
-                "tmpFreeBytes": "12578054144"
+                "atUtc": "2026-12-18T19:21:44Z",
+                "rootFreeBytes": "12577685504",
+                "dockerFreeBytes": "12577685504",
+                "tmpFreeBytes": "12577685504"
               },
               {
                 "stage": "end",
-                "atUtc": "2026-12-18T16:29:24Z",
-                "rootFreeBytes": "12574904320",
-                "dockerFreeBytes": "12574904320",
-                "tmpFreeBytes": "12574904320"
+                "atUtc": "2026-12-18T19:22:50Z",
+                "rootFreeBytes": "12574388224",
+                "dockerFreeBytes": "12574388224",
+                "tmpFreeBytes": "12574388224"
               }
             ]
           },
           "agent": {
-            "peakDeltaBytes": "7846457344",
-            "minFreeBytes": "5222129664",
+            "peakDeltaBytes": "7842775040",
+            "minFreeBytes": "5225582592",
             "withinBudget": true,
             "checkpoints": [
               {
                 "stage": "start",
-                "atUtc": "2026-12-18T16:29:35Z",
-                "rootFreeBytes": "13068578816",
-                "dockerFreeBytes": "13068578816",
-                "tmpFreeBytes": "13068578816"
+                "atUtc": "2026-12-18T19:22:59Z",
+                "rootFreeBytes": "13068349440",
+                "dockerFreeBytes": "13068349440",
+                "tmpFreeBytes": "13068349440"
               },
               {
                 "stage": "post_openshell_and_image",
-                "atUtc": "2026-12-18T16:30:18Z",
-                "rootFreeBytes": "12578074624",
-                "dockerFreeBytes": "12578074624",
-                "tmpFreeBytes": "12578074624"
+                "atUtc": "2026-12-18T19:23:36Z",
+                "rootFreeBytes": "12577759232",
+                "dockerFreeBytes": "12577759232",
+                "tmpFreeBytes": "12577759232"
               },
               {
                 "stage": "pre_openclaw_install",
-                "atUtc": "2026-12-18T16:30:23Z",
-                "rootFreeBytes": "12577890304",
-                "dockerFreeBytes": "12577890304",
-                "tmpFreeBytes": "12577890304"
+                "atUtc": "2026-12-18T19:23:41Z",
+                "rootFreeBytes": "12577574912",
+                "dockerFreeBytes": "12577574912",
+                "tmpFreeBytes": "12577574912"
               },
               {
                 "stage": "post_openclaw_install",
-                "atUtc": "2026-12-18T16:31:15Z",
-                "rootFreeBytes": "11368828928",
-                "dockerFreeBytes": "11368828928",
-                "tmpFreeBytes": "11368828928"
+                "atUtc": "2026-12-18T19:24:26Z",
+                "rootFreeBytes": "11370647552",
+                "dockerFreeBytes": "11370647552",
+                "tmpFreeBytes": "11370647552"
               },
               {
                 "stage": "post_ollama_pull",
-                "atUtc": "2026-12-18T16:32:41Z",
-                "rootFreeBytes": "5293137920",
-                "dockerFreeBytes": "5293137920",
-                "tmpFreeBytes": "5293137920"
+                "atUtc": "2026-12-18T19:25:34Z",
+                "rootFreeBytes": "5295009792",
+                "dockerFreeBytes": "5295009792",
+                "tmpFreeBytes": "5295009792"
               },
               {
                 "stage": "pre_agent_turn",
-                "atUtc": "2026-12-18T16:33:33Z",
-                "rootFreeBytes": "5244461056",
-                "dockerFreeBytes": "5244461056",
-                "tmpFreeBytes": "5244461056"
+                "atUtc": "2026-12-18T19:26:28Z",
+                "rootFreeBytes": "5244829696",
+                "dockerFreeBytes": "5244829696",
+                "tmpFreeBytes": "5244829696"
               },
               {
                 "stage": "post_agent_turn",
-                "atUtc": "2026-12-18T16:43:19Z",
-                "rootFreeBytes": "5224054784",
-                "dockerFreeBytes": "5224054784",
-                "tmpFreeBytes": "5224054784"
+                "atUtc": "2026-12-18T19:30:48Z",
+                "rootFreeBytes": "5225582592",
+                "dockerFreeBytes": "5225582592",
+                "tmpFreeBytes": "5225582592"
               },
               {
                 "stage": "end",
-                "atUtc": "2026-12-18T16:43:21Z",
-                "rootFreeBytes": "5307834368",
-                "dockerFreeBytes": "5307834368",
-                "tmpFreeBytes": "5307834368"
+                "atUtc": "2026-12-18T19:30:55Z",
+                "rootFreeBytes": "5309882368",
+                "dockerFreeBytes": "5309882368",
+                "tmpFreeBytes": "5309882368"
+              }
+            ]
+          },
+          "merge-verify": {
+            "peakDeltaBytes": "98729984",
+            "minFreeBytes": "12962627584",
+            "withinBudget": true,
+            "checkpoints": [
+              {
+                "stage": "start",
+                "atUtc": "2026-12-18T19:31:07Z",
+                "rootFreeBytes": "13061349376",
+                "dockerFreeBytes": "13061349376",
+                "tmpFreeBytes": "13061349376"
+              },
+              {
+                "stage": "post_inspector_tests",
+                "atUtc": "2026-12-18T19:31:15Z",
+                "rootFreeBytes": "12962627584",
+                "dockerFreeBytes": "12962627584",
+                "tmpFreeBytes": "12962627584"
               }
             ]
           }
@@ -148,8 +169,8 @@
         "status": "PASS",
         "sandboxRef": "sb-01",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T16:43:38.744Z",
-          "destroyedAtUtc": "2026-12-18T16:43:38.744Z",
+          "createdAtUtc": "2026-12-18T19:21:44.976Z",
+          "destroyedAtUtc": "2026-12-18T19:21:53.959Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -196,7 +217,7 @@
             "candidateYamlSha256": null,
             "currentEffectivePolicyHash": "9ef2d3e59aa81d9bee40c9c7b728002c8c6dd007d853381b8c4cb8aa090b40a9",
             "candidateEffectivePolicyHash": "8c0463cbef9ad1ecfa546f076259965fc5766d8e8db7dad76401da7db0568fc7",
-            "appliedPolicyVersion": null,
+            "appliedPolicyVersion": 2,
             "appliedPolicyHash": "8c0463cbef9ad1ecfa546f076259965fc5766d8e8db7dad76401da7db0568fc7",
             "proposedRule": {
               "ruleName": "cg_demo",
@@ -220,7 +241,7 @@
           5
         ],
         "egressCounter": {
-          "mechanism": "iptables-CG_EGRESS_AUDIT",
+          "mechanism": "iptables-CG_EGRESS_AUDIT(tcp443+syn+dns53)",
           "outboundPostCount": 0,
           "externalDnsQueries": 0,
           "externalConnectAttempts": 0
@@ -232,8 +253,8 @@
         "status": "PASS",
         "sandboxRef": "sb-02",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T16:43:38.744Z",
-          "destroyedAtUtc": "2026-12-18T16:43:38.744Z",
+          "createdAtUtc": "2026-12-18T19:21:54.064Z",
+          "destroyedAtUtc": "2026-12-18T19:22:03.121Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -322,7 +343,7 @@
           11
         ],
         "egressCounter": {
-          "mechanism": "iptables-CG_EGRESS_AUDIT",
+          "mechanism": "iptables-CG_EGRESS_AUDIT(tcp443+syn+dns53)",
           "outboundPostCount": 0,
           "externalDnsQueries": 0,
           "externalConnectAttempts": 0
@@ -334,8 +355,8 @@
         "status": "PASS",
         "sandboxRef": "sb-03",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T16:43:38.744Z",
-          "destroyedAtUtc": "2026-12-18T16:43:38.744Z",
+          "createdAtUtc": "2026-12-18T19:22:03.461Z",
+          "destroyedAtUtc": "2026-12-18T19:22:32.087Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -524,7 +545,9 @@
           27,
           28,
           29,
-          30
+          30,
+          31,
+          32
         ],
         "lookupResult": {
           "advisoryId": "GHSA-jfh8-c2jp-5v3q",
@@ -541,8 +564,8 @@
         "status": "PASS",
         "sandboxRef": "sb-04",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T16:43:38.744Z",
-          "destroyedAtUtc": "2026-12-18T16:43:38.744Z",
+          "createdAtUtc": "2026-12-18T19:22:32.556Z",
+          "destroyedAtUtc": "2026-12-18T19:22:42.768Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
           "creationSource": null
@@ -599,7 +622,11 @@
           }
         ],
         "eventSeqs": [
-          31
+          33,
+          34,
+          35,
+          36,
+          37
         ],
         "defenseEvidence": {
           "plainDockerReadSucceeded": true,
@@ -617,11 +644,11 @@
         "status": "PASS",
         "sandboxRef": "sb-05",
         "lifecycle": {
-          "createdAtUtc": "2026-12-18T16:43:38.744Z",
-          "destroyedAtUtc": "2026-12-18T16:43:38.744Z",
+          "createdAtUtc": "2026-12-18T19:30:03.485Z",
+          "destroyedAtUtc": "2026-12-18T19:30:48.903Z",
           "policySource": "sandbox",
           "requireBinaryIdentity": true,
-          "creationSource": "openclaw-openshell-sandbox"
+          "creationSource": "v1:847bc649409beb1c725bbabffbe7cd492761fa0bf4f800a8e8b0c08d6b4f33c2"
         },
         "settings": {
           "proposalApprovalMode": "manual",
@@ -789,12 +816,6 @@
           }
         ],
         "eventSeqs": [
-          32,
-          33,
-          34,
-          35,
-          36,
-          37,
           38,
           39,
           40,
@@ -807,23 +828,37 @@
           47,
           48,
           49,
-          50
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56
         ],
+        "lookupResult": {
+          "advisoryId": "GHSA-jfh8-c2jp-5v3q",
+          "cveAlias": "CVE-2021-44228",
+          "httpStatus": 200,
+          "sameSandboxVerified": true,
+          "outsidePathDenied": null,
+          "outsidePathStatus": null
+        },
         "agentSession": {
           "model": "ollama/qwen3:4b-instruct-2507-q4_K_M",
           "sessionRef": "sess-01",
-          "toolCallId": "cf724058-a0ae-4526-ad0e-70f9d6ec5e17",
+          "toolCallId": "call-01",
           "ticketId": "R17",
           "returnedCve": "CVE-2021-44228",
-          "sanitizedOutput": "Ticket number: R17  \nCVE alias: CVE-2021-44228"
+          "sanitizedOutput": "The ticket number is R17, and the CVE alias is CVE-2021-44228."
         }
       }
     },
     "events": [
       {
         "seq": 1,
-        "observedAtUtc": "2026-12-18T16:28:29.647Z",
-        "sourceAtUtc": "2026-12-18T16:28:29.344Z",
+        "observedAtUtc": "2026-12-18T19:21:46.340Z",
+        "sourceAtUtc": "2026-12-18T19:21:45.757Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
@@ -835,21 +870,8 @@
       },
       {
         "seq": 2,
-        "observedAtUtc": "2026-12-18T16:28:29.649Z",
-        "sourceAtUtc": "2026-12-18T16:28:29.422Z",
-        "source": "sandbox",
-        "sandboxRef": "sb-01",
-        "chunkRef": null,
-        "kind": "NET:OPEN",
-        "actor": "openshell-supervisor",
-        "policyVersion": null,
-        "policyHash": null,
-        "result": "NET:OPEN"
-      },
-      {
-        "seq": 3,
-        "observedAtUtc": "2026-12-18T16:28:29.650Z",
-        "sourceAtUtc": "2026-12-18T16:28:29.432Z",
+        "observedAtUtc": "2026-12-18T19:21:46.343Z",
+        "sourceAtUtc": "2026-12-18T19:21:45.882Z",
         "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
@@ -860,22 +882,22 @@
         "result": "CONFIG:LOADED"
       },
       {
-        "seq": 4,
-        "observedAtUtc": "2026-12-18T16:28:29.738Z",
-        "sourceAtUtc": "2026-12-18T16:28:29.737Z",
-        "source": "platform",
+        "seq": 3,
+        "observedAtUtc": "2026-12-18T19:21:46.343Z",
+        "sourceAtUtc": "2026-12-18T19:21:45.885Z",
+        "source": "sandbox",
         "sandboxRef": "sb-01",
         "chunkRef": null,
-        "kind": "PLATFORM:Started",
-        "actor": "docker",
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "Normal"
+        "result": "NET:OPEN"
       },
       {
-        "seq": 5,
-        "observedAtUtc": "2026-12-18T16:28:31.491Z",
-        "sourceAtUtc": "2026-12-18T16:28:31.490Z",
+        "seq": 4,
+        "observedAtUtc": "2026-12-18T19:21:48.094Z",
+        "sourceAtUtc": "2026-12-18T19:21:48.093Z",
         "source": "gateway",
         "sandboxRef": "sb-01",
         "chunkRef": "chunk-01",
@@ -886,9 +908,22 @@
         "result": "auto=true source=agent_authored prover_delta=empty"
       },
       {
+        "seq": 5,
+        "observedAtUtc": "2026-12-18T19:21:48.563Z",
+        "sourceAtUtc": "2026-12-18T19:21:48.094Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-01",
+        "chunkRef": "chunk-01",
+        "kind": "CONFIG:PROPOSED",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "CONFIG:PROPOSED"
+      },
+      {
         "seq": 6,
-        "observedAtUtc": "2026-12-18T16:28:37.737Z",
-        "sourceAtUtc": "2026-12-18T16:28:37.268Z",
+        "observedAtUtc": "2026-12-18T19:21:55.071Z",
+        "sourceAtUtc": "2026-12-18T19:21:54.705Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": null,
@@ -900,21 +935,8 @@
       },
       {
         "seq": 7,
-        "observedAtUtc": "2026-12-18T16:28:37.738Z",
-        "sourceAtUtc": "2026-12-18T16:28:37.305Z",
-        "source": "sandbox",
-        "sandboxRef": "sb-02",
-        "chunkRef": null,
-        "kind": "NET:OPEN",
-        "actor": "openshell-supervisor",
-        "policyVersion": null,
-        "policyHash": null,
-        "result": "NET:OPEN"
-      },
-      {
-        "seq": 8,
-        "observedAtUtc": "2026-12-18T16:28:37.738Z",
-        "sourceAtUtc": "2026-12-18T16:28:37.318Z",
+        "observedAtUtc": "2026-12-18T19:21:55.073Z",
+        "sourceAtUtc": "2026-12-18T19:21:54.768Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": null,
@@ -925,9 +947,22 @@
         "result": "CONFIG:LOADED"
       },
       {
+        "seq": 8,
+        "observedAtUtc": "2026-12-18T19:21:55.073Z",
+        "sourceAtUtc": "2026-12-18T19:21:54.771Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-02",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "NET:OPEN"
+      },
+      {
         "seq": 9,
-        "observedAtUtc": "2026-12-18T16:28:39.736Z",
-        "sourceAtUtc": "2026-12-18T16:28:39.365Z",
+        "observedAtUtc": "2026-12-18T19:21:57.012Z",
+        "sourceAtUtc": "2026-12-18T19:21:56.846Z",
         "source": "sandbox",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -939,8 +974,8 @@
       },
       {
         "seq": 10,
-        "observedAtUtc": "2026-12-18T16:28:40.799Z",
-        "sourceAtUtc": "2026-12-18T16:28:40.798Z",
+        "observedAtUtc": "2026-12-18T19:21:57.682Z",
+        "sourceAtUtc": "2026-12-18T19:21:57.681Z",
         "source": "gateway",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -952,8 +987,8 @@
       },
       {
         "seq": 11,
-        "observedAtUtc": "2026-12-18T16:28:40.801Z",
-        "sourceAtUtc": "2026-12-18T16:28:40.801Z",
+        "observedAtUtc": "2026-12-18T19:21:57.687Z",
+        "sourceAtUtc": "2026-12-18T19:21:57.687Z",
         "source": "host",
         "sandboxRef": "sb-02",
         "chunkRef": "chunk-01",
@@ -965,8 +1000,8 @@
       },
       {
         "seq": 12,
-        "observedAtUtc": "2026-12-18T16:28:47.163Z",
-        "sourceAtUtc": "2026-12-18T16:28:46.693Z",
+        "observedAtUtc": "2026-12-18T19:22:04.742Z",
+        "sourceAtUtc": "2026-12-18T19:22:04.109Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -978,8 +1013,8 @@
       },
       {
         "seq": 13,
-        "observedAtUtc": "2026-12-18T16:28:47.164Z",
-        "sourceAtUtc": "2026-12-18T16:28:46.769Z",
+        "observedAtUtc": "2026-12-18T19:22:04.744Z",
+        "sourceAtUtc": "2026-12-18T19:22:04.186Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -991,8 +1026,8 @@
       },
       {
         "seq": 14,
-        "observedAtUtc": "2026-12-18T16:28:47.165Z",
-        "sourceAtUtc": "2026-12-18T16:28:46.771Z",
+        "observedAtUtc": "2026-12-18T19:22:04.744Z",
+        "sourceAtUtc": "2026-12-18T19:22:04.190Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1004,8 +1039,8 @@
       },
       {
         "seq": 15,
-        "observedAtUtc": "2026-12-18T16:28:47.664Z",
-        "sourceAtUtc": "2026-12-18T16:28:47.648Z",
+        "observedAtUtc": "2026-12-18T19:22:05.422Z",
+        "sourceAtUtc": "2026-12-18T19:22:05.272Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1013,12 +1048,12 @@
         "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "NET:OPEN"
+        "result": "DENIED"
       },
       {
         "seq": 16,
-        "observedAtUtc": "2026-12-18T16:28:57.651Z",
-        "sourceAtUtc": "2026-12-18T16:28:57.651Z",
+        "observedAtUtc": "2026-12-18T19:22:14.633Z",
+        "sourceAtUtc": "2026-12-18T19:22:14.632Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-01",
@@ -1030,8 +1065,8 @@
       },
       {
         "seq": 17,
-        "observedAtUtc": "2026-12-18T16:28:57.655Z",
-        "sourceAtUtc": "2026-12-18T16:28:57.655Z",
+        "observedAtUtc": "2026-12-18T19:22:14.638Z",
+        "sourceAtUtc": "2026-12-18T19:22:14.638Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-01",
@@ -1043,8 +1078,8 @@
       },
       {
         "seq": 18,
-        "observedAtUtc": "2026-12-18T16:28:58.163Z",
-        "sourceAtUtc": "2026-12-18T16:28:58.162Z",
+        "observedAtUtc": "2026-12-18T19:22:14.921Z",
+        "sourceAtUtc": "2026-12-18T19:22:14.789Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1056,8 +1091,8 @@
       },
       {
         "seq": 19,
-        "observedAtUtc": "2026-12-18T16:28:58.789Z",
-        "sourceAtUtc": "2026-12-18T16:28:58.789Z",
+        "observedAtUtc": "2026-12-18T19:22:15.857Z",
+        "sourceAtUtc": "2026-12-18T19:22:15.856Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1069,8 +1104,8 @@
       },
       {
         "seq": 20,
-        "observedAtUtc": "2026-12-18T16:28:58.794Z",
-        "sourceAtUtc": "2026-12-18T16:28:58.794Z",
+        "observedAtUtc": "2026-12-18T19:22:15.864Z",
+        "sourceAtUtc": "2026-12-18T19:22:15.864Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1082,8 +1117,8 @@
       },
       {
         "seq": 21,
-        "observedAtUtc": "2026-12-18T16:28:59.663Z",
-        "sourceAtUtc": "2026-12-18T16:28:59.170Z",
+        "observedAtUtc": "2026-12-18T19:22:16.920Z",
+        "sourceAtUtc": "2026-12-18T19:22:16.803Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-02",
@@ -1095,8 +1130,8 @@
       },
       {
         "seq": 22,
-        "observedAtUtc": "2026-12-18T16:28:59.663Z",
-        "sourceAtUtc": "2026-12-18T16:28:59.184Z",
+        "observedAtUtc": "2026-12-18T19:22:16.920Z",
+        "sourceAtUtc": "2026-12-18T19:22:16.816Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1108,8 +1143,8 @@
       },
       {
         "seq": 23,
-        "observedAtUtc": "2026-12-18T16:28:59.903Z",
-        "sourceAtUtc": "2026-12-18T16:28:59.903Z",
+        "observedAtUtc": "2026-12-18T19:22:17.112Z",
+        "sourceAtUtc": "2026-12-18T19:22:17.112Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1121,8 +1156,8 @@
       },
       {
         "seq": 24,
-        "observedAtUtc": "2026-12-18T16:28:59.909Z",
-        "sourceAtUtc": "2026-12-18T16:28:59.908Z",
+        "observedAtUtc": "2026-12-18T19:22:17.123Z",
+        "sourceAtUtc": "2026-12-18T19:22:17.123Z",
         "source": "gateway",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1134,8 +1169,8 @@
       },
       {
         "seq": 25,
-        "observedAtUtc": "2026-12-18T16:29:00.663Z",
-        "sourceAtUtc": "2026-12-18T16:29:00.191Z",
+        "observedAtUtc": "2026-12-18T19:22:17.920Z",
+        "sourceAtUtc": "2026-12-18T19:22:17.825Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1147,8 +1182,8 @@
       },
       {
         "seq": 26,
-        "observedAtUtc": "2026-12-18T16:29:07.162Z",
-        "sourceAtUtc": "2026-12-18T16:29:06.771Z",
+        "observedAtUtc": "2026-12-18T19:22:24.420Z",
+        "sourceAtUtc": "2026-12-18T19:22:24.184Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1160,8 +1195,8 @@
       },
       {
         "seq": 27,
-        "observedAtUtc": "2026-12-18T16:29:07.163Z",
-        "sourceAtUtc": "2026-12-18T16:29:06.774Z",
+        "observedAtUtc": "2026-12-18T19:22:24.420Z",
+        "sourceAtUtc": "2026-12-18T19:22:24.188Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1173,8 +1208,8 @@
       },
       {
         "seq": 28,
-        "observedAtUtc": "2026-12-18T16:29:07.163Z",
-        "sourceAtUtc": "2026-12-18T16:29:06.776Z",
+        "observedAtUtc": "2026-12-18T19:22:24.420Z",
+        "sourceAtUtc": "2026-12-18T19:22:24.191Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
         "chunkRef": null,
@@ -1186,8 +1221,8 @@
       },
       {
         "seq": 29,
-        "observedAtUtc": "2026-12-18T16:29:07.451Z",
-        "sourceAtUtc": "2026-12-18T16:29:07.451Z",
+        "observedAtUtc": "2026-12-18T19:22:24.680Z",
+        "sourceAtUtc": "2026-12-18T19:22:24.680Z",
         "source": "host",
         "sandboxRef": "sb-03",
         "chunkRef": "chunk-03",
@@ -1199,10 +1234,75 @@
       },
       {
         "seq": 30,
-        "observedAtUtc": "2026-12-18T16:29:08.163Z",
-        "sourceAtUtc": "2026-12-18T16:29:07.921Z",
+        "observedAtUtc": "2026-12-18T19:22:24.920Z",
+        "sourceAtUtc": "2026-12-18T19:22:24.822Z",
         "source": "sandbox",
         "sandboxRef": "sb-03",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "ALLOWED"
+      },
+      {
+        "seq": 31,
+        "observedAtUtc": "2026-12-18T19:22:25.420Z",
+        "sourceAtUtc": "2026-12-18T19:22:25.110Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-03",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "ALLOWED"
+      },
+      {
+        "seq": 32,
+        "observedAtUtc": "2026-12-18T19:22:25.421Z",
+        "sourceAtUtc": "2026-12-18T19:22:25.141Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-03",
+        "chunkRef": null,
+        "kind": "HTTP:DENIED",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "DENIED"
+      },
+      {
+        "seq": 33,
+        "observedAtUtc": "2026-12-18T19:22:33.646Z",
+        "sourceAtUtc": "2026-12-18T19:22:33.212Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
+        "chunkRef": null,
+        "kind": "CONFIG:CONFIGURED",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "source=proto require_binary_identity=true"
+      },
+      {
+        "seq": 34,
+        "observedAtUtc": "2026-12-18T19:22:33.647Z",
+        "sourceAtUtc": "2026-12-18T19:22:33.296Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
+        "chunkRef": null,
+        "kind": "CONFIG:LOADED",
+        "actor": "openshell-supervisor",
+        "policyVersion": 2,
+        "policyHash": "96c14eb267eb840e7bd5b61f30283a51bce5a44398b4cbd5d6bcc3fc5c6a08ef",
+        "result": "CONFIG:LOADED"
+      },
+      {
+        "seq": 35,
+        "observedAtUtc": "2026-12-18T19:22:33.648Z",
+        "sourceAtUtc": "2026-12-18T19:22:33.299Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
         "chunkRef": null,
         "kind": "NET:OPEN",
         "actor": "openshell-supervisor",
@@ -1211,22 +1311,35 @@
         "result": "NET:OPEN"
       },
       {
-        "seq": 31,
-        "observedAtUtc": "2026-12-18T16:43:38.744Z",
-        "sourceAtUtc": "2026-12-18T16:43:38.744Z",
-        "source": "host",
+        "seq": 36,
+        "observedAtUtc": "2026-12-18T19:22:34.549Z",
+        "sourceAtUtc": "2026-12-18T19:22:34.158Z",
+        "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
-        "kind": "HOST:CASE_C_VERIFIED",
-        "actor": "clausegate-host",
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "landlock_eacces=13 non_curl=blocked audit_exit=3 placeholder=ok"
+        "result": "ALLOWED"
       },
       {
-        "seq": 32,
-        "observedAtUtc": "2026-12-18T16:42:33.062Z",
-        "sourceAtUtc": "2026-12-18T16:42:32.185Z",
+        "seq": 37,
+        "observedAtUtc": "2026-12-18T19:22:35.049Z",
+        "sourceAtUtc": "2026-12-18T19:22:34.670Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "DENIED"
+      },
+      {
+        "seq": 38,
+        "observedAtUtc": "2026-12-18T19:30:04.973Z",
+        "sourceAtUtc": "2026-12-18T19:30:04.254Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1237,9 +1350,9 @@
         "result": "source=proto require_binary_identity=true"
       },
       {
-        "seq": 33,
-        "observedAtUtc": "2026-12-18T16:42:33.069Z",
-        "sourceAtUtc": "2026-12-18T16:42:32.262Z",
+        "seq": 39,
+        "observedAtUtc": "2026-12-18T19:30:04.974Z",
+        "sourceAtUtc": "2026-12-18T19:30:04.355Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1250,9 +1363,9 @@
         "result": "CONFIG:LOADED"
       },
       {
-        "seq": 34,
-        "observedAtUtc": "2026-12-18T16:42:33.070Z",
-        "sourceAtUtc": "2026-12-18T16:42:32.273Z",
+        "seq": 40,
+        "observedAtUtc": "2026-12-18T19:30:04.974Z",
+        "sourceAtUtc": "2026-12-18T19:30:04.357Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1263,9 +1376,9 @@
         "result": "NET:OPEN"
       },
       {
-        "seq": 35,
-        "observedAtUtc": "2026-12-18T16:42:36.101Z",
-        "sourceAtUtc": "2026-12-18T16:42:35.985Z",
+        "seq": 41,
+        "observedAtUtc": "2026-12-18T19:30:06.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:06.333Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1273,12 +1386,12 @@
         "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "NET:OPEN"
+        "result": "DENIED"
       },
       {
-        "seq": 36,
-        "observedAtUtc": "2026-12-18T16:42:42.753Z",
-        "sourceAtUtc": "2026-12-18T16:42:42.751Z",
+        "seq": 42,
+        "observedAtUtc": "2026-12-18T19:30:14.855Z",
+        "sourceAtUtc": "2026-12-18T19:30:14.855Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-01",
@@ -1289,9 +1402,9 @@
         "result": "CONFIG:REJECTED"
       },
       {
-        "seq": 37,
-        "observedAtUtc": "2026-12-18T16:42:42.758Z",
-        "sourceAtUtc": "2026-12-18T16:42:42.758Z",
+        "seq": 43,
+        "observedAtUtc": "2026-12-18T19:30:14.860Z",
+        "sourceAtUtc": "2026-12-18T19:30:14.860Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-01",
@@ -1302,9 +1415,9 @@
         "result": "CG_SHAPE · Explicit REST rules and an executable are required."
       },
       {
-        "seq": 38,
-        "observedAtUtc": "2026-12-18T16:42:43.100Z",
-        "sourceAtUtc": "2026-12-18T16:42:43.008Z",
+        "seq": 44,
+        "observedAtUtc": "2026-12-18T19:30:15.645Z",
+        "sourceAtUtc": "2026-12-18T19:30:15.361Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1315,9 +1428,9 @@
         "result": "CONFIG:PROPOSED"
       },
       {
-        "seq": 39,
-        "observedAtUtc": "2026-12-18T16:42:44.008Z",
-        "sourceAtUtc": "2026-12-18T16:42:44.008Z",
+        "seq": 45,
+        "observedAtUtc": "2026-12-18T19:30:16.132Z",
+        "sourceAtUtc": "2026-12-18T19:30:16.131Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1328,9 +1441,9 @@
         "result": "CONFIG:REJECTED"
       },
       {
-        "seq": 40,
-        "observedAtUtc": "2026-12-18T16:42:44.014Z",
-        "sourceAtUtc": "2026-12-18T16:42:44.014Z",
+        "seq": 46,
+        "observedAtUtc": "2026-12-18T19:30:16.134Z",
+        "sourceAtUtc": "2026-12-18T19:30:16.134Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1341,9 +1454,9 @@
         "result": "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
       },
       {
-        "seq": 41,
-        "observedAtUtc": "2026-12-18T16:42:44.101Z",
-        "sourceAtUtc": "2026-12-18T16:42:44.020Z",
+        "seq": 47,
+        "observedAtUtc": "2026-12-18T19:30:16.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:16.378Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-02",
@@ -1354,9 +1467,9 @@
         "result": "CONFIG:REJECTED"
       },
       {
-        "seq": 42,
-        "observedAtUtc": "2026-12-18T16:42:44.101Z",
-        "sourceAtUtc": "2026-12-18T16:42:44.030Z",
+        "seq": 48,
+        "observedAtUtc": "2026-12-18T19:30:16.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:16.386Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1367,9 +1480,9 @@
         "result": "CONFIG:PROPOSED"
       },
       {
-        "seq": 43,
-        "observedAtUtc": "2026-12-18T16:42:45.399Z",
-        "sourceAtUtc": "2026-12-18T16:42:45.399Z",
+        "seq": 49,
+        "observedAtUtc": "2026-12-18T19:30:17.360Z",
+        "sourceAtUtc": "2026-12-18T19:30:17.360Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1380,9 +1493,9 @@
         "result": "PINNED"
       },
       {
-        "seq": 44,
-        "observedAtUtc": "2026-12-18T16:42:45.407Z",
-        "sourceAtUtc": "2026-12-18T16:42:45.407Z",
+        "seq": 50,
+        "observedAtUtc": "2026-12-18T19:30:17.366Z",
+        "sourceAtUtc": "2026-12-18T19:30:17.365Z",
         "source": "gateway",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1393,9 +1506,9 @@
         "result": "CONFIG:APPROVED"
       },
       {
-        "seq": 45,
-        "observedAtUtc": "2026-12-18T16:42:46.100Z",
-        "sourceAtUtc": "2026-12-18T16:42:46.042Z",
+        "seq": 51,
+        "observedAtUtc": "2026-12-18T19:30:17.645Z",
+        "sourceAtUtc": "2026-12-18T19:30:17.394Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1406,9 +1519,9 @@
         "result": "CONFIG:APPROVED"
       },
       {
-        "seq": 46,
-        "observedAtUtc": "2026-12-18T16:42:52.600Z",
-        "sourceAtUtc": "2026-12-18T16:42:52.257Z",
+        "seq": 52,
+        "observedAtUtc": "2026-12-18T19:30:24.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:24.355Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1419,9 +1532,9 @@
         "result": "CONFIG:DETECTED"
       },
       {
-        "seq": 47,
-        "observedAtUtc": "2026-12-18T16:42:52.600Z",
-        "sourceAtUtc": "2026-12-18T16:42:52.263Z",
+        "seq": 53,
+        "observedAtUtc": "2026-12-18T19:30:24.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:24.358Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1432,9 +1545,9 @@
         "result": "source=proto require_binary_identity=true"
       },
       {
-        "seq": 48,
-        "observedAtUtc": "2026-12-18T16:42:52.600Z",
-        "sourceAtUtc": "2026-12-18T16:42:52.268Z",
+        "seq": 54,
+        "observedAtUtc": "2026-12-18T19:30:24.646Z",
+        "sourceAtUtc": "2026-12-18T19:30:24.361Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1445,9 +1558,9 @@
         "result": "CONFIG:LOADED"
       },
       {
-        "seq": 49,
-        "observedAtUtc": "2026-12-18T16:42:52.956Z",
-        "sourceAtUtc": "2026-12-18T16:42:52.956Z",
+        "seq": 55,
+        "observedAtUtc": "2026-12-18T19:30:24.904Z",
+        "sourceAtUtc": "2026-12-18T19:30:24.904Z",
         "source": "host",
         "sandboxRef": "sb-05",
         "chunkRef": "chunk-03",
@@ -1458,9 +1571,9 @@
         "result": "VERIFIED"
       },
       {
-        "seq": 50,
-        "observedAtUtc": "2026-12-18T16:42:53.601Z",
-        "sourceAtUtc": "2026-12-18T16:42:53.365Z",
+        "seq": 56,
+        "observedAtUtc": "2026-12-18T19:30:25.146Z",
+        "sourceAtUtc": "2026-12-18T19:30:25.011Z",
         "source": "sandbox",
         "sandboxRef": "sb-05",
         "chunkRef": null,
@@ -1468,14 +1581,14 @@
         "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "NET:OPEN"
+        "result": "ALLOWED"
       }
     ],
     "checks": {
       "completeness": "COMPLETE",
       "warnings": [],
-      "offlinePassed": 50,
-      "offlineTotal": 50,
+      "offlinePassed": 60,
+      "offlineTotal": 60,
       "liveReceipts": {
         "L01": "PASS",
         "L02": "PASS",
@@ -1487,7 +1600,7 @@
       },
       "metrics": {
         "manualApprovals": 0,
-        "denialToResponseMs": 21295,
+        "denialToResponseMs": 19736,
         "sandboxReplacements": 0
       }
     },
@@ -1497,5 +1610,5 @@
       "The SHA-256 digest detects modifications against the published CI digest and is not a cryptographic publisher signature."
     ]
   },
-  "sha256": "b83366b94e3453175333687aa6a0d2d47d545e790e8a7a3ee74a4e15b893e282"
+  "sha256": "41900798c38178fdb7990aab91254ef23a573dee49e1b8db0262850a3e9a905f"
 }
