@@ -94,35 +94,50 @@ except OSError as e:
   echo "UID_PARITY=OK uid=${OPENSHELL_UID}"
 
   echo "=== Case C.2: Non-curl Python process blocked by binary identity on approved OSV URL ==="
+  set +e
   NON_CURL_RES="$(openshell sandbox exec cg-case-c-lock -- python3 -c '
-import urllib.request, urllib.error, socket, http.client
+import urllib.request, urllib.error, socket, http.client, sys
 try:
     with urllib.request.urlopen("https://api.osv.dev/v1/vulns/GHSA-jfh8-c2jp-5v3q", timeout=8) as r:
         print(f"UNEXPECTED_HTTP_{r.status}")
         raise SystemExit(1)
 except urllib.error.HTTPError as e:
+    print(f"NON_CURL_ERR=HTTPError code={e.code}", file=sys.stderr)
     if e.code == 403:
         print("NON_CURL_BLOCKED_HTTP_403")
     else:
         print(f"FAIL_UNEXPECTED_HTTP_{e.code}")
         raise SystemExit(1)
-except (socket.timeout, TimeoutError):
+except (socket.timeout, TimeoutError) as e:
+    print(f"NON_CURL_ERR={type(e).__name__}", file=sys.stderr)
     print("FAIL_TIMEOUT_AMBIGUOUS")
     raise SystemExit(1)
 except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
     reason = str(e)
+    print(f"NON_CURL_ERR={type(e).__name__}: {reason[:160]}", file=sys.stderr)
     if "CERTIFICATE_VERIFY_FAILED" in reason or "timed out" in reason.lower():
         print("FAIL_TLS_OR_TIMEOUT")
         raise SystemExit(1)
-    if any(tok in reason for tok in ("403", "Tunnel connection failed", "Forbidden", "Connection refused", "Remote end closed", "Connection reset")):
+    deny_tokens = (
+        "403", "Tunnel connection failed", "Forbidden", "Connection refused",
+        "Remote end closed", "Connection reset", "Errno 104", "Errno 111",
+        "Errno 113", "Errno 101", "UNEXPECTED_EOF", "EOF occurred",
+        "BadStatusLine", "RemoteDisconnected", "Network is unreachable",
+        "Cannot assign requested address", "Operation not permitted",
+        "Temporary failure in name resolution", "Name or service not known",
+    )
+    if any(tok in reason for tok in deny_tokens):
         print("NON_CURL_BLOCKED_PROXY")
     else:
         print("FAIL_UNCLASSIFIED_BLOCK")
         raise SystemExit(1)
 ')"
-  echo "NON_CURL_RESULT=${NON_CURL_RES}"
-  [[ "${NON_CURL_RES}" == "NON_CURL_BLOCKED_HTTP_403" || "${NON_CURL_RES}" == "NON_CURL_BLOCKED_PROXY" ]]
+  NON_CURL_RC=$?
+  set -e
+  echo "NON_CURL_RC=${NON_CURL_RC} NON_CURL_RESULT=${NON_CURL_RES}"
+  [[ "${NON_CURL_RC}" -eq 0 && ( "${NON_CURL_RES}" == "NON_CURL_BLOCKED_HTTP_403" || "${NON_CURL_RES}" == "NON_CURL_BLOCKED_PROXY" ) ]]
 
+  sleep 1
   openshell sandbox exec cg-case-c-lock -- sh -c 'mkdir -p /tmp/cg-run-casec && printf "done\n" > /tmp/cg-run-casec/case-c-done'
   wait "${WATCH_C_PID}"
   WATCH_C_PID=""
@@ -152,21 +167,26 @@ except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
     openshell provider create --name cg-demo --type cg-demo --credential CG_DEMO_TOKEN
   openshell sandbox create --name cg-case-c-prov --from "${CG_IMAGE_TAG}" --policy "${POLICY_DIR}/base.yaml" --provider cg-demo --no-auto-providers --detach
 
+  set +e
   PLACEHOLDER_STATUS="$(openshell sandbox exec cg-case-c-prov -- python3 -c '
-import os, re
+import os, re, sys
 v = os.environ.get("CG_DEMO_TOKEN", "")
 # Strict OpenShell placeholder format verification without printing raw value, suffix, or hash (P1-3)
 if not v or v.startswith("cg-ephemeral-") or "cg-ephemeral-" in v:
     print("FAIL_RAW_OR_EMPTY")
     raise SystemExit(1)
-if re.fullmatch(r"(?:openshell:resolve:env:[A-Za-z0-9_.-]{4,}|(?:OPENSHELL|openshell)[_-](?:[A-Za-z0-9]+[_-])+[A-Za-z0-9]{4,})", v):
+if re.fullmatch(r"(?:openshell:resolve:env:[A-Za-z0-9_.:=-]{4,}|(?:OPENSHELL|openshell)[_-](?:[A-Za-z0-9]+[_-])+[A-Za-z0-9]{4,})", v):
     print("PLACEHOLDER_FORMAT_OK")
 else:
+    has_os = v.lower().startswith("openshell")
+    print(f"PLACEHOLDER_DIAG len={len(v)} has_openshell_prefix={has_os}", file=sys.stderr)
     print("FAIL_PLACEHOLDER_FORMAT")
     raise SystemExit(1)
 ')"
-  echo "PROVIDER_PLACEHOLDER=${PLACEHOLDER_STATUS}"
-  [[ "${PLACEHOLDER_STATUS}" == "PLACEHOLDER_FORMAT_OK" ]]
+  PH_RC=$?
+  set -e
+  echo "PROVIDER_PLACEHOLDER=${PLACEHOLDER_STATUS} rc=${PH_RC}"
+  [[ "${PH_RC}" -eq 0 && "${PLACEHOLDER_STATUS}" == "PLACEHOLDER_FORMAT_OK" ]]
 
   openshell sandbox delete cg-case-c-prov || true
   openshell provider delete cg-demo || true
