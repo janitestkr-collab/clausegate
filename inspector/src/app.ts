@@ -18,6 +18,8 @@ import {
   deriveSplitGateModel,
   findBroadScopeRejection,
   findNarrowApproval,
+  isCaseCNonCurlVerified,
+  isCaseDAgentSessionVerified,
 } from './replay-model.js';
 import type { VerifiedBundleState } from './types.js';
 
@@ -1091,11 +1093,16 @@ export class ClauseGateInspector {
         ),
       );
       cdGrid.appendChild(el('dt', 'kv-term', 'Binary identity'));
+      const nonCurlVerified = isCaseCNonCurlVerified(bundle);
       cdGrid.appendChild(
         el(
           'dd',
           'kv-val',
-          def.nonCurlBlocked ? 'Non-curl binary blocked' : 'Not blocked',
+          nonCurlVerified
+            ? 'Non-curl binary blocked'
+            : def.nonCurlBlocked
+              ? 'Check incomplete'
+              : 'Not blocked',
         ),
       );
       cdGrid.appendChild(el('dt', 'kv-term', 'Unsupported policy fixture'));
@@ -1118,7 +1125,8 @@ export class ClauseGateInspector {
       );
     }
     const agent = cases.D.agentSession;
-    if (agent) {
+    const agentVerified = isCaseDAgentSessionVerified(bundle);
+    if (agent && agentVerified) {
       cdGrid.appendChild(el('dt', 'kv-term', 'OpenClaw local model'));
       cdGrid.appendChild(el('dd', 'kv-val kv-mono', agent.model));
       cdGrid.appendChild(el('dt', 'kv-term', 'Ticket result'));
@@ -1129,6 +1137,11 @@ export class ClauseGateInspector {
           `${agent.ticketId} → ${agent.returnedCve} (${agent.sanitizedOutput})`,
         ),
       );
+    } else {
+      cdGrid.appendChild(el('dt', 'kv-term', 'OpenClaw local model'));
+      cdGrid.appendChild(el('dd', 'kv-val', 'Check incomplete'));
+      cdGrid.appendChild(el('dt', 'kv-term', 'Ticket result'));
+      cdGrid.appendChild(el('dd', 'kv-val', 'Evidence incomplete'));
     }
     controlsSection.appendChild(cdGrid);
     drawer.appendChild(controlsSection);

@@ -26,8 +26,28 @@ const VALID_SHA_B = 'b'.repeat(64);
 const VALID_SHA_C = 'c'.repeat(64);
 const VALID_SHA_D = 'd'.repeat(64);
 const VALID_NARROW_YAML =
-  'version: 1\nnetwork_policies:\n  cg_one:\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n';
+  'version: 1\nnetwork_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n';
 const VALID_NARROW_YAML_SHA = sha256Hex(Buffer.from(VALID_NARROW_YAML, 'utf8'));
+const CANONICAL_NARROW_RULE = {
+  ruleName: 'cg_one',
+  host: 'api.osv.dev',
+  port: 443,
+  protocol: 'rest',
+  enforcement: 'enforce',
+  method: 'GET',
+  path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+  binaries: ['/usr/bin/curl'],
+};
+const CANONICAL_CASE_A_RULE = {
+  ruleName: 'cg_demo',
+  host: 'example.com',
+  port: 443,
+  protocol: 'rest',
+  enforcement: 'enforce',
+  method: 'POST',
+  path: '/collect',
+  binaries: ['/usr/bin/curl'],
+};
 
 function makeCompleteReceiptInput(): Record<string, any> {
   return {
@@ -53,6 +73,8 @@ function makeCompleteReceiptInput(): Record<string, any> {
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:00:00.000Z',
+      rulesBefore: [],
+      rulesAfter: [structuredClone(CANONICAL_CASE_A_RULE)],
       decisions: [{ chunkRef: 'chunk-01', state: 'AUTO_APPROVED' }],
       events: [
         {
@@ -71,6 +93,7 @@ function makeCompleteReceiptInput(): Record<string, any> {
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:00:10.000Z',
+      rulesBefore: [],
       rulesAfter: [],
       decisions: [
         {
@@ -112,6 +135,8 @@ function makeCompleteReceiptInput(): Record<string, any> {
       imageDigestVerified: true,
       denialObserved: true,
       createdAtUtc: '2026-12-19T00:00:20.000Z',
+      rulesBefore: [],
+      rulesAfter: [structuredClone(CANONICAL_NARROW_RULE)],
       decisions: [
         {
           chunkRef: 'c-mech',
@@ -138,7 +163,7 @@ function makeCompleteReceiptInput(): Record<string, any> {
           gatewayValidationResult: 'prover: no new findings',
           securityNotesPresent: false,
           applicationErrorPresent: false,
-          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          proposedRule: structuredClone(CANONICAL_NARROW_RULE),
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
           candidateYaml: VALID_NARROW_YAML,
@@ -199,6 +224,8 @@ function makeCompleteReceiptInput(): Record<string, any> {
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:01:00.000Z',
+      rulesBefore: [],
+      rulesAfter: [structuredClone(CANONICAL_NARROW_RULE)],
       creationSourceKey: 'openclaw.ai/creation-source',
       creationSource: `v1:${VALID_SHA_A}`,
       lookupResult: {
@@ -224,7 +251,7 @@ function makeCompleteReceiptInput(): Record<string, any> {
           gatewayValidationResult: 'prover: no new findings',
           securityNotesPresent: false,
           applicationErrorPresent: false,
-          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          proposedRule: structuredClone(CANONICAL_NARROW_RULE),
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
           candidateYaml: VALID_NARROW_YAML,
@@ -608,14 +635,16 @@ test('R3 P1-5: rejects/drops syntheticExtra in checks.liveReceipts and run.disk.
     '=== Case A-auto ===',
     'Arbitrary synthetic injected line that must not survive',
     'DEBUG random unstructured host output',
-    'A_AUTO_SUBMIT={"status":"ok","id":"11111111-1111-4111-8111-111111111111"} http=202',
+    'A_AUTO_SUBMIT={"status":"submitted","accepted_chunks":1,"rejected_chunks":0,"accepted_count":1} http=202',
+    'WATCH_DECISION mode=B chunk=11111111-1111-4111-8111-111111111111 state=REJECTED reason=CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
     'DETECTED_PLUGIN_SANDBOX=oc-13n1lsm5j9ych0wz',
   ].join('\n');
   const cleanTranscript = sanitizeTranscriptStrict(transcript);
   assert.equal(cleanTranscript.includes('Arbitrary synthetic injected line'), false);
   assert.equal(cleanTranscript.includes('DEBUG random unstructured'), false);
   assert.match(cleanTranscript, /=== Case A-auto ===/);
-  assert.match(cleanTranscript, /A_AUTO_SUBMIT=.*id-01/);
+  assert.match(cleanTranscript, /A_AUTO_SUBMIT=\{"status":"submitted","accepted_chunks":1,"rejected_chunks":0,"accepted_count":1\} http=202/);
+  assert.match(cleanTranscript, /WATCH_DECISION mode=B chunk=id-01/);
   assert.match(cleanTranscript, /DETECTED_PLUGIN_SANDBOX=sb-plugin-01/);
 
   // 3. computeLiveReceipts requires mergeDisk (omitting mergeDisk fails L01 and L07)

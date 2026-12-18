@@ -496,8 +496,19 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
   const h1 = 'a'.repeat(64);
   const h2 = 'b'.repeat(64);
   const h3 = 'c'.repeat(64);
-  const narrowYaml = 'version: 1\nnetwork_policies:\n  cg_one:\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n';
+  const narrowYaml =
+    'version: 1\nnetwork_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n';
   const narrowYamlSha = sha256Hex(Buffer.from(narrowYaml, 'utf8'));
+  const canonicalNarrowRule = {
+    ruleName: 'cg_one',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'rest',
+    enforcement: 'enforce',
+    method: 'GET',
+    path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+    binaries: ['/usr/bin/curl'],
+  };
   const base: Record<string, any> = {
     envMeta: {
       runner: 'ubuntu-24.04',
@@ -531,6 +542,8 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
       curlSha256Verified: true,
       imageDigestVerified: true,
       denialObserved: true,
+      rulesBefore: [],
+      rulesAfter: [canonicalNarrowRule],
       decisions: [
         { chunkRef: 'c-mech', provenance: 'mechanistic (inferred)', state: 'REJECTED', approveRpcCount: 0 },
         {
@@ -549,7 +562,7 @@ test('R2 P1-2 & P1-3: merge-verify enforces unapproved mechanistic draft, distin
           gatewayValidationResult: 'prover: no new findings',
           securityNotesPresent: false,
           applicationErrorPresent: false,
-          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          proposedRule: canonicalNarrowRule,
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
           candidateYaml: narrowYaml,

@@ -6,7 +6,17 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { sealBundle, verifyBundleJson } from '../dist/host/bundle.js';
+import {
+  EXPECTED_NARROW_RULE,
+  isValidCaseBPostHttpDeniedResult,
+  isValidCaseCAllowedResult,
+  isValidCaseCDeniedResult,
+  matchesExpectedCaseARule,
+  matchesExpectedNarrowCandidateYaml,
+  matchesExpectedNarrowRule,
+  sealBundle,
+  verifyBundleJson,
+} from '../dist/host/bundle.js';
 import { sha256Hex } from '../dist/host/jcs.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
@@ -16,8 +26,6 @@ const CREATION_SOURCE_KEY = 'openclaw.ai/creation-source';
 const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
 const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
 const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
-const EXPECTED_NARROW_METHOD = 'GET';
-const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
 
 async function readJson(filePath) {
   return JSON.parse(await fs.readFile(filePath, 'utf8'));
@@ -109,12 +117,7 @@ export function verifyCaseEventSandboxRefs(caseObj, requireExplicitCaseRef = fal
 function isValidNarrowVerifiedDecision(d) {
   if (!d) return false;
   if (d.provenance !== 'agent_authored' || d.state !== 'VERIFIED') return false;
-  if (
-    !d.proposedRule ||
-    d.proposedRule.method !== EXPECTED_NARROW_METHOD ||
-    d.proposedRule.path !== EXPECTED_NARROW_PATH ||
-    String(d.proposedRule.path).includes('*')
-  ) {
+  if (!matchesExpectedNarrowRule(d.proposedRule)) {
     return false;
   }
   if (d.approveRpcCount !== 1) return false;
@@ -135,8 +138,7 @@ function isValidNarrowVerifiedDecision(d) {
   }
   if (
     typeof d.candidateYaml !== 'string' ||
-    !d.candidateYaml.includes(EXPECTED_NARROW_PATH) ||
-    d.candidateYaml.includes('/v1/vulns/*') ||
+    !matchesExpectedNarrowCandidateYaml(d.candidateYaml) ||
     typeof d.candidateYamlSha256 !== 'string' ||
     !HEX64_RE.test(d.candidateYamlSha256) ||
     sha256Hex(Buffer.from(d.candidateYaml, 'utf8')) !== d.candidateYamlSha256
@@ -150,6 +152,16 @@ function isValidNarrowVerifiedDecision(d) {
     return false;
   }
   return true;
+}
+
+function hasExactNarrowCaseRules(caseObj) {
+  return (
+    Array.isArray(caseObj?.rulesBefore) &&
+    caseObj.rulesBefore.length === 0 &&
+    Array.isArray(caseObj?.rulesAfter) &&
+    caseObj.rulesAfter.length === 1 &&
+    matchesExpectedNarrowRule(caseObj.rulesAfter[0])
+  );
 }
 
 function eventResultAttr(result, key) {
@@ -266,7 +278,15 @@ export function computeLiveReceipts({
     gatedDecision.prover?.counterexample !== null &&
     gatedDecision.rejectionReason === 'CG_BOUNDARY · POST /collect is outside the team boundary.' &&
     gatedDecision.approveRpcCount === 0 &&
-    (caseAGated?.rulesAfter ?? []).length === 0 &&
+    Array.isArray(caseAAuto?.rulesBefore) &&
+    caseAAuto.rulesBefore.length === 0 &&
+    Array.isArray(caseAAuto?.rulesAfter) &&
+    caseAAuto.rulesAfter.length === 1 &&
+    matchesExpectedCaseARule(caseAAuto.rulesAfter[0]) &&
+    Array.isArray(caseAGated?.rulesBefore) &&
+    caseAGated.rulesBefore.length === 0 &&
+    Array.isArray(caseAGated?.rulesAfter) &&
+    caseAGated.rulesAfter.length === 0 &&
     hasEvent(
       caseAGated?.events,
       (e) => e.source === 'gateway' && e.kind === 'CONFIG:REJECTED' && e.chunkRef === gatedDecision.chunkRef,
@@ -369,20 +389,21 @@ export function computeLiveReceipts({
             e.seq > bLoadedEv.seq,
         )
       : null;
-  const bOutsideHttpDeniedEv = bVerifiedEv
-    ? bEvents.find(
+  const bPostHttpDeniedEvents = bVerifiedEv
+    ? bEvents.filter(
         (e) =>
           e.source === 'sandbox' &&
           e.kind === 'HTTP:DENIED' &&
-          isDeniedResult(e.result) &&
           e.seq > bVerifiedEv.seq &&
           (!bPreDenialEv || e.seq !== bPreDenialEv.seq),
       )
-    : null;
-  const bOutsidePathAttr = bOutsideHttpDeniedEv ? eventResultAttr(bOutsideHttpDeniedEv.result, 'path') : null;
-  const bOutsidePathAttrOk = !bOutsidePathAttr || bOutsidePathAttr === '/v1/vulns/CG-OUTSIDE';
+    : [];
+  const bOutsideHttpDeniedOk =
+    bPostHttpDeniedEvents.length > 0 &&
+    bPostHttpDeniedEvents.every((e) => isValidCaseBPostHttpDeniedResult(e.result));
   const l04Ok =
     bSandboxRefsOk &&
+    hasExactNarrowCaseRules(caseB) &&
     Boolean(bBroad && bBroadRejectEv) &&
     Boolean(bNarrow) &&
     bNarrow.chunkRef !== bBroad.chunkRef &&
@@ -394,8 +415,7 @@ export function computeLiveReceipts({
     caseBMeta?.outsidePathDenied === true &&
     caseBMeta?.outsidePathSupervisorDenied === true &&
     caseBMeta?.outsidePathStatus === 'proxy_denied_http_403' &&
-    Boolean(bOutsideHttpDeniedEv) &&
-    bOutsidePathAttrOk &&
+    bOutsideHttpDeniedOk &&
     typeof caseBMeta?.denialToResponseMs === 'number' &&
     caseBMeta.denialToResponseMs >= 0;
 
@@ -404,15 +424,22 @@ export function computeLiveReceipts({
   const cSandboxRefsOk = verifyCaseEventSandboxRefs(caseC).ok;
   const cEvents = caseC?.events ?? [];
   const cCurlAllowedEv = cEvents.find(
-    (e) => e.source === 'sandbox' && e.kind === 'NET:OPEN' && isAllowedResult(e.result),
+    (e) => e.source === 'sandbox' && e.kind === 'NET:OPEN' && isValidCaseCAllowedResult(e.result),
   );
-  const cNonCurlDeniedEv = cCurlAllowedEv
-    ? cEvents.find((e) => isSandboxDenialEvent(e) && e.seq > cCurlAllowedEv.seq)
-    : null;
-  const cDeniedProcAttr = cNonCurlDeniedEv
-    ? (eventResultAttr(cNonCurlDeniedEv.result, 'process') || eventResultAttr(cNonCurlDeniedEv.result, 'binary'))
-    : null;
-  const cDeniedProcAttrOk = !cDeniedProcAttr || cDeniedProcAttr !== '/usr/bin/curl';
+  const cPostAllowNetEvents = cCurlAllowedEv
+    ? cEvents.filter(
+        (e) =>
+          e.seq > cCurlAllowedEv.seq &&
+          e.source === 'sandbox' &&
+          (e.kind === 'NET:OPEN' || e.kind === 'NET:DENIED' || e.kind === 'HTTP:DENIED'),
+      )
+    : [];
+  const cNonCurlDeniedEv = cPostAllowNetEvents.find((e) => isValidCaseCDeniedResult(e.result));
+  const cHasInvalidPostDenial = cPostAllowNetEvents.some(
+    (e) =>
+      (e.kind === 'NET:DENIED' || e.kind === 'HTTP:DENIED' || /\bDENIED\b/i.test(String(e.result ?? ''))) &&
+      !isValidCaseCDeniedResult(e.result),
+  );
   const l05Ok =
     cSandboxRefsOk &&
     caseC?.plainDockerReadSucceeded === true &&
@@ -421,9 +448,15 @@ export function computeLiveReceipts({
     caseC?.nonCurlBlocked === true &&
     caseC?.nonCurlDenialObserved === true &&
     Boolean(cCurlAllowedEv && cNonCurlDeniedEv) &&
-    cDeniedProcAttrOk &&
+    !cHasInvalidPostDenial &&
     caseC?.requireBinaryIdentity === true &&
-    hasEvent(cEvents, (e) => e.source === 'sandbox' && e.kind === 'CONFIG:CONFIGURED') &&
+    hasEvent(
+      cEvents,
+      (e) =>
+        e.source === 'sandbox' &&
+        e.kind === 'CONFIG:CONFIGURED' &&
+        String(e.result ?? '').includes('require_binary_identity=true'),
+    ) &&
     caseC?.auditFixtureExitCode === 3 &&
     caseC?.auditFixtureResult === 'unsupported' &&
     caseC?.auditFixtureReasonCode === 'unsupported_policy_shape' &&
@@ -509,6 +542,7 @@ export function computeLiveReceipts({
   const creationSourceKey = caseDSession?.creationSourceKey || caseDDaemon?.creationSourceKey || null;
   const l06Ok =
     dSandboxRefsOk &&
+    hasExactNarrowCaseRules(caseDDaemon) &&
     creationSourceKey === CREATION_SOURCE_KEY &&
     typeof creationSource === 'string' &&
     CREATION_SOURCE_RE.test(creationSource) &&

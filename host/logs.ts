@@ -59,8 +59,14 @@ const ALLOWED_LOG_FIELD_KEYS = new Set([
   'http_status',
   'status_code',
   'method',
+  'http_method',
   'host',
+  'hostname',
+  'dst_host',
+  'request_host',
   'path',
+  'request_path',
+  'url',
   'binary',
   'process',
 ]);
@@ -70,6 +76,38 @@ const ALLOWED_VERDICT_RE = /^(?:allowed|allow|permitted|permit|success|succeeded
 
 function sanitizeToken(raw: string, maxLen = 64): string {
   return raw.replace(/[\r\n\t]/g, ' ').trim().slice(0, maxLen);
+}
+
+function extractSafeHostAndPathFromUrl(rawUrl: string): { host: string | null; path: string | null } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { host: null, path: null };
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const host = u.hostname ? sanitizeToken(u.hostname, 80) : null;
+      const pathname = u.pathname ? sanitizeToken(u.pathname, 80) : null;
+      return { host, path: pathname };
+    } catch {
+      return { host: null, path: null };
+    }
+  }
+  if (trimmed.startsWith('/')) {
+    const noQuery = trimmed.split(/[?#]/)[0] ?? '';
+    return { host: null, path: noQuery ? sanitizeToken(noQuery, 80) : null };
+  }
+  return { host: null, path: null };
+}
+
+function sanitizePathOnly(raw: string): string | null {
+  const noQuery = raw.trim().split(/[?#]/)[0] ?? '';
+  if (!noQuery || !noQuery.startsWith('/')) return null;
+  return sanitizeToken(noQuery, 80);
+}
+
+function sanitizeHostOnly(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^https?:\/\//i, '').split(/[/:?#]/)[0] ?? '';
+  if (!cleaned || !/^[A-Za-z0-9.-]+$/.test(cleaned)) return null;
+  return sanitizeToken(cleaned, 80);
 }
 
 /**
@@ -130,9 +168,30 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
         const httpReq = parsed.http_request as Record<string, unknown> | undefined;
         if (httpReq && typeof httpReq === 'object') {
           if (typeof httpReq.http_method === 'string') ocsfJsonMeta.method = httpReq.http_method;
-          const urlObj = httpReq.url as Record<string, unknown> | undefined;
-          if (urlObj && typeof urlObj.path === 'string') ocsfJsonMeta.path = urlObj.path;
-          if (urlObj && typeof urlObj.hostname === 'string') ocsfJsonMeta.host = urlObj.hostname;
+          if (typeof httpReq.url === 'string') {
+            const parsedUrl = extractSafeHostAndPathFromUrl(httpReq.url);
+            if (parsedUrl.host && !ocsfJsonMeta.host) ocsfJsonMeta.host = parsedUrl.host;
+            if (parsedUrl.path && !ocsfJsonMeta.path) ocsfJsonMeta.path = parsedUrl.path;
+          } else {
+            const urlObj = httpReq.url as Record<string, unknown> | undefined;
+            if (urlObj && typeof urlObj === 'object') {
+              if (typeof urlObj.path === 'string') ocsfJsonMeta.path = urlObj.path;
+              if (typeof urlObj.hostname === 'string') ocsfJsonMeta.host = urlObj.hostname;
+              if (typeof urlObj.url_string === 'string') {
+                const parsedUrl = extractSafeHostAndPathFromUrl(urlObj.url_string);
+                if (parsedUrl.host && !ocsfJsonMeta.host) ocsfJsonMeta.host = parsedUrl.host;
+                if (parsedUrl.path && !ocsfJsonMeta.path) ocsfJsonMeta.path = parsedUrl.path;
+              }
+            }
+          }
+        }
+        if (typeof parsed.method === 'string' && !ocsfJsonMeta.method) ocsfJsonMeta.method = parsed.method;
+        if (typeof parsed.host === 'string' && !ocsfJsonMeta.host) ocsfJsonMeta.host = parsed.host;
+        if (typeof parsed.path === 'string' && !ocsfJsonMeta.path) ocsfJsonMeta.path = parsed.path;
+        if (typeof parsed.url === 'string') {
+          const parsedUrl = extractSafeHostAndPathFromUrl(parsed.url);
+          if (parsedUrl.host && !ocsfJsonMeta.host) ocsfJsonMeta.host = parsedUrl.host;
+          if (parsedUrl.path && !ocsfJsonMeta.path) ocsfJsonMeta.path = parsedUrl.path;
         }
         const httpResp = parsed.http_response as Record<string, unknown> | undefined;
         if (httpResp && typeof httpResp.code === 'number') {
@@ -214,12 +273,38 @@ export function parseStructuredOcsfLine(line: LogLine): ParsedOcsfRecord | null 
 
   const sourceTag = getMeta('source') ?? null;
   const proverDelta = getMeta('prover_delta') ?? null;
-  const rawMethod = getMeta('method');
+  const urlMeta = getMeta('url');
+  const fromUrlMeta = urlMeta ? extractSafeHostAndPathFromUrl(urlMeta) : { host: null, path: null };
+
+  // Also extract shorthand `GET https://host/path` when structured fields omit them (never preserves query strings)
+  let shorthandMethod: string | null = null;
+  let shorthandHost: string | null = null;
+  let shorthandPath: string | null = null;
+  const urlInMsg = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?:\/\/[^\s"'\]<>]+|\/[A-Za-z0-9._~:/@-]+)/.exec(
+    line.message,
+  );
+  if (urlInMsg) {
+    shorthandMethod = urlInMsg[1];
+    const extracted = extractSafeHostAndPathFromUrl(urlInMsg[2]);
+    shorthandHost = extracted.host;
+    shorthandPath = extracted.path;
+  }
+
+  const rawMethod = getMeta('method') || getMeta('http_method') || shorthandMethod || undefined;
   const method = rawMethod && /^[A-Z]{3,10}$/.test(rawMethod.trim().toUpperCase())
     ? rawMethod.trim().toUpperCase()
     : null;
-  const host = getMeta('host') ? sanitizeToken(getMeta('host')!, 80) : null;
-  const reqPath = getMeta('path') ? sanitizeToken(getMeta('path')!, 80) : null;
+  const rawHost =
+    getMeta('host') ||
+    getMeta('hostname') ||
+    getMeta('dst_host') ||
+    getMeta('request_host') ||
+    fromUrlMeta.host ||
+    shorthandHost ||
+    '';
+  const host = rawHost ? sanitizeHostOnly(rawHost) : null;
+  const rawPath = getMeta('path') || getMeta('request_path') || fromUrlMeta.path || shorthandPath || '';
+  const reqPath = rawPath ? sanitizePathOnly(rawPath) : null;
   const rawProc = getMeta('binary') || getMeta('process') || '';
   const sanitizedProc =
     rawProc && /^(\/usr\/(?:local\/)?bin\/[A-Za-z0-9._-]+|\/bin\/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)$/.test(rawProc.trim())

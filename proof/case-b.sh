@@ -150,20 +150,45 @@ TRANSCRIPT_RAW="$(mktemp)"
             e.seq < approveEv.seq,
         )
       : null;
-    const postHttpDeniedEv = verifiedEv
-      ? events.find(
+    const isValidPostHttpDeniedResult = (res) => {
+      if (typeof res !== "string") return false;
+      const tokens = res.trim().split(/\s+/);
+      if (tokens[0] !== "DENIED") return false;
+      const seen = new Set();
+      for (let i = 1; i < tokens.length; i += 1) {
+        const eq = tokens[i].indexOf("=");
+        if (eq <= 0 || eq === tokens[i].length - 1) return false;
+        const k = tokens[i].slice(0, eq);
+        const v = tokens[i].slice(eq + 1);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        if (k === "method" && v !== "GET") return false;
+        else if (k === "host" && v !== "api.osv.dev") return false;
+        else if (k === "path" && v !== "/v1/vulns/CG-OUTSIDE") return false;
+        else if (k === "http_status" && v !== "403") return false;
+        else if (!["method", "host", "path", "http_status"].includes(k)) return false;
+      }
+      return true;
+    };
+    const postHttpDeniedEvents = verifiedEv
+      ? events.filter(
           (e) =>
             e.source === "sandbox" &&
             e.sandboxRef === caseSandboxRef &&
             e.kind === "HTTP:DENIED" &&
-            isDenied(e.result) &&
             e.seq > verifiedEv.seq &&
             (!preDenialEv || e.seq !== preDenialEv.seq),
         )
-      : null;
+      : [];
+    const invalidPostEv = postHttpDeniedEvents.find((e) => !isValidPostHttpDeniedResult(e.result));
+    const postHttpDeniedEv = postHttpDeniedEvents.find((e) => isValidPostHttpDeniedResult(e.result)) || null;
 
     if (!preDenialEv) {
       console.error("FAIL (P1-2): Case B missing distinct pre-approval sandbox denial event");
+      process.exit(1);
+    }
+    if (invalidPostEv) {
+      console.error("FAIL (P1-2): Case B post-verification HTTP:DENIED has invalid/mismatched result:", invalidPostEv.result);
       process.exit(1);
     }
     if (!postHttpDeniedEv) {
@@ -171,11 +196,6 @@ TRANSCRIPT_RAW="$(mktemp)"
         outsideHttp,
         outsideSnippetLen: outsideSnippet.length,
       });
-      process.exit(1);
-    }
-    const pathMatch = /(?:^|\s)path=([^\s]+)/.exec(String(postHttpDeniedEv.result || ""));
-    if (pathMatch && pathMatch[1] !== "/v1/vulns/CG-OUTSIDE") {
-      console.error("FAIL (P1-2): Case B post-verification HTTP:DENIED attributed to unexpected path:", pathMatch[1]);
       process.exit(1);
     }
 

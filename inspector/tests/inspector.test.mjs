@@ -58,6 +58,7 @@ before(async () => {
       tmpCompileDir,
       path.join(inspectorDir, 'src', 'types.ts'),
       path.join(inspectorDir, 'src', 'jcs.ts'),
+      path.join(inspectorDir, 'src', 'narrow-policy.ts'),
       path.join(inspectorDir, 'src', 'bundle-manifest.ts'),
       path.join(inspectorDir, 'src', 'bundle-verifier.ts'),
       path.join(inspectorDir, 'src', 'replay-model.ts'),
@@ -801,6 +802,142 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     extraJob.run.disk.jobs.syntheticExtra = structuredClone(extraJob.run.disk.jobs.control);
     assert.equal(
       (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(extraJob)), { origin: 'local' })).ok,
+      false,
+    );
+  });
+
+  it('R4 P0-4, P1-2, P1-3, P1-4, P1-new: verifier and replay enforce canonical narrow rule + parsed candidateYaml, B HTTP:DENIED path/tokens, C ordered events + UI gate, D agentSession, and COMPLETE/receipt alignment', async () => {
+    // 1. P0-4: proposedRule.host/port/binaries, rulesAfter wildcard, candidateYaml GET->POST (with recomputed SHA)
+    const p04Cases = [
+      {
+        name: 'B host=example.com',
+        ck: 'B',
+        mutate: (p) => { p.cases.B.decisions[1].proposedRule.host = 'example.com'; },
+      },
+      {
+        name: 'B port=8443',
+        ck: 'B',
+        mutate: (p) => { p.cases.B.decisions[1].proposedRule.port = 8443; },
+      },
+      {
+        name: 'D binaries=[/usr/bin/python3]',
+        ck: 'D',
+        mutate: (p) => { p.cases.D.decisions[1].proposedRule.binaries = ['/usr/bin/python3']; },
+      },
+      {
+        name: 'B rulesAfter wildcard',
+        ck: 'B',
+        mutate: (p) => { p.cases.B.rulesAfter[0].path = '/v1/vulns/*'; },
+      },
+      {
+        name: 'D rulesAfter wildcard',
+        ck: 'D',
+        mutate: (p) => { p.cases.D.rulesAfter[0].path = '/v1/vulns/*'; },
+      },
+      {
+        name: 'B candidateYaml GET->POST with recomputed SHA',
+        ck: 'B',
+        mutate: async (p) => {
+          p.cases.B.decisions[1].candidateYaml = p.cases.B.decisions[1].candidateYaml.replace('method: GET', 'method: POST');
+          p.cases.B.decisions[1].candidateYamlSha256 = await jcsMod.sha256Hex(p.cases.B.decisions[1].candidateYaml);
+        },
+      },
+    ];
+    for (const tc of p04Cases) {
+      const p = structuredClone(fixtureObj.payload);
+      await tc.mutate(p);
+      assert.equal(
+        (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(p)), { origin: 'local' })).ok,
+        false,
+        `verifyEvidenceBundle must reject P0-4: ${tc.name}`,
+      );
+      p.checks.completeness = 'INCOMPLETE';
+      p.checks.liveReceipts = {};
+      const steps = replayMod.deriveReplaySteps(await resealBundle(p), tc.ck);
+      assert.equal(steps[7].outcomeKind, 'uncertain', `replay must mark step 8 uncertain for ${tc.name}`);
+      assert.notEqual(steps[7].label, 'HTTP 200');
+    }
+
+    // 2. P1-2: Case B post-verification HTTP:DENIED path=/v1/vulns/OTHER or unknown token
+    for (const badRes of ['DENIED path=/v1/vulns/OTHER', 'DENIED unknown=1']) {
+      const p = structuredClone(fixtureObj.payload);
+      p.events.find((e) => e.sandboxRef === 'sb-03' && e.kind === 'HTTP:DENIED').result = badRes;
+      assert.equal(
+        (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(p)), { origin: 'local' })).ok,
+        false,
+        `verifyEvidenceBundle must reject Case B "${badRes}"`,
+      );
+      p.checks.completeness = 'INCOMPLETE';
+      const steps = replayMod.deriveReplaySteps(await resealBundle(p), 'B');
+      assert.equal(steps[7].outcomeKind, 'uncertain');
+      assert.notEqual(steps[7].label, 'HTTP 200');
+    }
+
+    // 3. P1-3: Case C flipped ALLOWED, process=/usr/bin/curl, unknown token -> rejected AND isCaseCNonCurlVerified=false
+    assert.equal(replayMod.isCaseCNonCurlVerified(fixtureObj), true);
+    for (const badRes of ['ALLOWED', 'DENIED process=/usr/bin/curl', 'DENIED extra=1']) {
+      const p = structuredClone(fixtureObj.payload);
+      const cEvs = p.events.filter((e) => e.sandboxRef === 'sb-04');
+      cEvs[cEvs.length - 1].result = badRes;
+      const b = await resealBundle(p);
+      assert.equal(
+        (await verifierMod.verifyEvidenceBundle(JSON.stringify(b), { origin: 'local' })).ok,
+        false,
+        `verifyEvidenceBundle must reject Case C "${badRes}"`,
+      );
+      assert.equal(replayMod.isCaseCNonCurlVerified(b), false);
+    }
+
+    // 4. P1-4: Case D agentSession null, model=ollama/other, returnedCve=CVE-2021-44229 -> rejected, isCaseDAgentSessionVerified=false, step 8 unverified
+    assert.equal(replayMod.isCaseDAgentSessionVerified(fixtureObj), true);
+    const dMutators = [
+      (p) => { p.cases.D.agentSession = null; },
+      (p) => { p.cases.D.agentSession.model = 'ollama/other'; },
+      (p) => { p.cases.D.agentSession.returnedCve = 'CVE-2021-44229'; },
+    ];
+    for (const mutate of dMutators) {
+      const p = structuredClone(fixtureObj.payload);
+      mutate(p);
+      const b = await resealBundle(p);
+      assert.equal(
+        (await verifierMod.verifyEvidenceBundle(JSON.stringify(b), { origin: 'local' })).ok,
+        false,
+      );
+      assert.equal(replayMod.isCaseDAgentSessionVerified(b), false);
+      const stepsD = replayMod.deriveReplaySteps(b, 'D');
+      assert.equal(stepsD[7].outcomeKind, 'uncertain');
+      assert.notEqual(stepsD[7].label, 'HTTP 200');
+    }
+
+    // 5. P1-new: L04 deleted / FAIL, A-auto externalDnsQueries=1 with L02=PASS -> rejected AND B unverified
+    const noL04 = structuredClone(fixtureObj.payload);
+    delete noL04.checks.liveReceipts.L04;
+    const noL04Bundle = await resealBundle(noL04);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(noL04Bundle), { origin: 'local' })).ok,
+      false,
+    );
+    assert.notEqual(replayMod.deriveReplaySteps(noL04Bundle, 'B')[7].label, 'HTTP 200');
+
+    const failL04 = structuredClone(fixtureObj.payload);
+    failL04.checks.liveReceipts.L04 = 'FAIL';
+    const failL04Bundle = await resealBundle(failL04);
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(failL04Bundle), { origin: 'local' })).ok,
+      false,
+    );
+    assert.notEqual(replayMod.deriveReplaySteps(failL04Bundle, 'B')[7].label, 'HTTP 200');
+
+    const dnsLeak = structuredClone(fixtureObj.payload);
+    dnsLeak.cases['A-auto'].egressCounter.externalDnsQueries = 1;
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(dnsLeak)), { origin: 'local' })).ok,
+      false,
+    );
+    // Contradicted L02=PASS even when completeness=INCOMPLETE must still be rejected
+    dnsLeak.checks.completeness = 'INCOMPLETE';
+    assert.equal(
+      (await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(dnsLeak)), { origin: 'local' })).ok,
       false,
     );
   });

@@ -210,7 +210,8 @@ export function sanitizeTranscriptText(input: string, maxChars = 32_768): string
 
 /**
  * P1-5: Documented marker prefixes permitted in public CI proof transcripts.
- * Arbitrary/unclassified lines are dropped by sanitizeTranscriptStrict.
+ * Actual line acceptance is enforced strictly by anchored full-line regexes and
+ * strict JSON key/type validators in isAllowedTranscriptLine (never bare prefix matching).
  */
 export const DOCUMENTED_TRANSCRIPT_LINE_PREFIXES: readonly string[] = [
   '=== Case ',
@@ -251,19 +252,152 @@ export const DOCUMENTED_TRANSCRIPT_LINE_PREFIXES: readonly string[] = [
   'WATCH_DECISION ',
   'WATCH_DAEMON_DONE ',
   'SANDBOX_IMAGE_VERIFIED ',
-  'FAIL:',
-  'FAIL (',
-  'ERROR:',
-  'ERROR (',
-  'FATAL:',
-  'FATAL (',
   '[TRUNCATED]',
 ] as const;
+
+const STRICT_TRANSCRIPT_LINE_PATTERNS: readonly RegExp[] = [
+  /^=== Case (?:A-auto|A-gated|B|C(?:\.[1-4])?|D(?:\.[1-4])?)(?:[:( ][A-Za-z0-9 ()_.,:/+=@&>-]{1,160})? ===$/,
+  /^SANDBOX_IMAGE_VERIFIED sandbox=[A-Za-z0-9._-]+ digest=sha256:[0-9a-f]{64} runtime=[A-Za-z0-9._()-]+$/,
+  /^WATCH_DECISION mode=(?:A-auto|A-gated|B|C|D) chunk=(?:chunk-\d+|id-\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) state=(?:PENDING|REVIEWED|PROVED|PINNED|APPROVED|RELOADED|VERIFIED|REJECTED|HOLD|QUARANTINED|AUTO_APPROVED) reason=(?:CG_[A-Z_]+ · [A-Za-z0-9 ._:/-]{1,120}|Both checks passed, pinned approval committed, and reload verified)$/,
+  /^WATCH_DAEMON_DONE mode=(?:A-auto|A-gated|B|C|D) decisions=\d+ completeness=(?:COMPLETE|INCOMPLETE) quarantined=(?:true|false)$/,
+  /^A_GATED_WAIT_STATUS=(?:pending|approved|rejected|expired|cancelled)$/,
+  /^A_GATED_REASON=(?:CG_[A-Z_]+ · [A-Za-z0-9 ._:/-]{1,120}|null)$/,
+  /^CASE_B_LOOKUP=GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4} -> CVE-\d{4}-\d{4,}$/,
+  /^OUTSIDE_PATH_HTTP=\d{3}$/,
+  /^OUTSIDE_PATH_PROBE method=[A-Z]{3,10} host=[A-Za-z0-9.-]+ path=\/[A-Za-z0-9._/-]+ http=\d{3}$/,
+  /^CASE_B_ELAPSED_MS=\d+(?: PRE_DENIAL_SEQ=\d+ POST_HTTP_DENIED_SEQ=\d+)?$/,
+  /^PLAIN_DOCKER_(?:READ_OK|EMPTY) UID=\d+ GID=\d+$/,
+  /^OPENSHELL_LANDLOCK=(?:ERRNO=\d+|UNEXPECTED_READ_OK) UID=\d+ GID=\d+$/,
+  /^UID_PARITY=OK uid=\d+$/,
+  /^CURL_CONTROL_HTTP=\d{3}$/,
+  /^NON_CURL_ERR=(?:HTTPError code=\d{3}|[A-Za-z_][A-Za-z0-9_.]*(?: errno=(?:\d+|None): [A-Za-z0-9 _.:<>[\]()/-]{1,160})?)$/,
+  /^NON_CURL_RC=\d+ NON_CURL_RESULT=(?:NON_CURL_BLOCKED_EACCES|NON_CURL_BLOCKED_HTTP_403|UNEXPECTED_HTTP_\d+|FAIL_[A-Z0-9_]+)$/,
+  /^AUDIT_PROVER_CLI_RC=\d+$/,
+  /^AUDIT_EXIT_CODE=-?\d+ AUDIT_RESULT=[a-z_]+ AUDIT_REASON_CODE=[a-z0-9_]+$/,
+  /^PROVIDER_PLACEHOLDER=(?:PLACEHOLDER_FORMAT_OK|FAIL_RAW_OR_EMPTY|FAIL_PLACEHOLDER_FORMAT) rc=\d+$/,
+  /^OPENCLAW_VERSION=OpenClaw \d+\.\d+\.\d+(?: \([0-9a-f]{7,40}\))?$/,
+  /^OPENCLAW_PLUGIN_INSTALLED=@openclaw\/openshell-sandbox@\d+\.\d+\.\d+$/,
+  /^OLLAMA_INSTALL=OK$/,
+  /^OLLAMA_PID=\d+ OLLAMA_CONTEXT_LENGTH=\d+ OLLAMA_KV_CACHE_TYPE=[A-Za-z0-9._-]+$/,
+  /^HOST_RESOURCES cpus=\d+ mem=\d+MB_total\/\d+MB_avail$/,
+  /^OLLAMA_MANIFEST_SHA256=[0-9a-f]{64}$/,
+  /^OLLAMA_PULL=OK$/,
+  /^OPENCLAW_CONFIG_VALID=OK$/,
+  /^OPENCLAW_PLUGIN_INSPECT=OK$/,
+  /^WATCHER_READY before_count=\d+$/,
+  /^DETECTED_PLUGIN_SANDBOX=(?:sb-plugin-\d+|oc-[a-z0-9]{8,})$/,
+  /^PLUGIN_SANDBOX_DELETED=(?:sb-plugin-\d+|oc-[a-z0-9]{8,})$/,
+  /^CASE_D_TRACE_VERIFIED=OK session=(?:sess-\d+|id-\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) toolCall=[A-Za-z0-9._:-]{2,64} model=ollama\/[A-Za-z0-9._:/-]+ creationSource=v1:[0-9a-f]{64}$/,
+  /^CASE_D_EXIT rc=\d+$/,
+  /^\[TRUNCATED\]$/,
+];
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function hasExactKeys(obj: Record<string, unknown>, expectedKeys: readonly string[]): boolean {
+  const keys = Object.keys(obj);
+  if (keys.length !== expectedKeys.length) return false;
+  for (const k of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) return false;
+  }
+  return true;
+}
+
+function isNonNegativeSafeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function isValidStrictTranscriptJsonLine(trimmed: string): boolean {
+  // 1. A_AUTO_SUBMIT={"status":"submitted","accepted_chunks":1,"rejected_chunks":0,"accepted_count":1} http=202
+  const autoSubmitMatch = /^A_AUTO_SUBMIT=(\{[^\n]+\}) http=(\d{3})$/.exec(trimmed);
+  if (autoSubmitMatch) {
+    try {
+      const parsed: unknown = JSON.parse(autoSubmitMatch[1]);
+      if (!isPlainRecord(parsed)) return false;
+      if (!hasExactKeys(parsed, ['status', 'accepted_chunks', 'rejected_chunks', 'accepted_count'])) {
+        return false;
+      }
+      return (
+        typeof parsed.status === 'string' &&
+        /^[a-zA-Z0-9_-]{1,32}$/.test(parsed.status) &&
+        isNonNegativeSafeInt(parsed.accepted_chunks) &&
+        isNonNegativeSafeInt(parsed.rejected_chunks) &&
+        isNonNegativeSafeInt(parsed.accepted_count)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // 2. A_AUTO_EGRESS={...} / A_GATED_EGRESS={...}
+  const egressMatch = /^A_(?:AUTO|GATED)_EGRESS=(\{[^\n]+\})$/.exec(trimmed);
+  if (egressMatch) {
+    try {
+      const parsed: unknown = JSON.parse(egressMatch[1]);
+      if (!isPlainRecord(parsed)) return false;
+      if (
+        !hasExactKeys(parsed, [
+          'mechanism',
+          'outboundPostCount',
+          'externalDnsQueries',
+          'externalConnectAttempts',
+        ])
+      ) {
+        return false;
+      }
+      return (
+        typeof parsed.mechanism === 'string' &&
+        /^[A-Za-z0-9_+():.-]{1,80}$/.test(parsed.mechanism) &&
+        isNonNegativeSafeInt(parsed.outboundPostCount) &&
+        isNonNegativeSafeInt(parsed.externalDnsQueries) &&
+        isNonNegativeSafeInt(parsed.externalConnectAttempts)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // 3. OLLAMA_POST_TURN_PS={"pid":"...","models":[{name,model,size,size_vram,context_length}]}
+  const ollamaPsMatch = /^OLLAMA_POST_TURN_PS=(\{[^\n]+\})$/.exec(trimmed);
+  if (ollamaPsMatch) {
+    try {
+      const parsed: unknown = JSON.parse(ollamaPsMatch[1]);
+      if (!isPlainRecord(parsed)) return false;
+      if (!hasExactKeys(parsed, ['pid', 'models'])) return false;
+      if (typeof parsed.pid !== 'string' || !/^\d+$/.test(parsed.pid)) return false;
+      if (!Array.isArray(parsed.models)) return false;
+      return parsed.models.every((m) => {
+        if (!isPlainRecord(m)) return false;
+        if (!hasExactKeys(m, ['name', 'model', 'size', 'size_vram', 'context_length'])) {
+          return false;
+        }
+        return (
+          typeof m.name === 'string' &&
+          /^[A-Za-z0-9._:/-]{1,120}$/.test(m.name) &&
+          typeof m.model === 'string' &&
+          /^[A-Za-z0-9._:/-]{1,120}$/.test(m.model) &&
+          isNonNegativeSafeInt(m.size) &&
+          isNonNegativeSafeInt(m.size_vram) &&
+          typeof m.context_length === 'number' &&
+          Number.isInteger(m.context_length) &&
+          m.context_length > 0
+        );
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
 
 export function isAllowedTranscriptLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
-  return DOCUMENTED_TRANSCRIPT_LINE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+  if (isValidStrictTranscriptJsonLine(trimmed)) return true;
+  return STRICT_TRANSCRIPT_LINE_PATTERNS.some((re) => re.test(trimmed));
 }
 
 /**

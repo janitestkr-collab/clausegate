@@ -6,12 +6,25 @@ import {
   parseStrictJson,
   sha256Hex,
 } from './jcs.js';
+import {
+  checkCaseDAgentSessionErrors,
+  EXPECTED_ADVISORY_ID,
+  EXPECTED_CVE_ALIAS,
+  EXPECTED_NARROW_RULE,
+  isValidCaseBPostHttpDeniedResult,
+  isValidCaseCAllowedResult,
+  isValidCaseCDeniedResult,
+  matchesExpectedCaseARule,
+  matchesExpectedNarrowCandidateYaml,
+  matchesExpectedNarrowRule,
+} from './narrow-policy.js';
 import type {
   AuditEvent,
   BundleOrigin,
   CaseId,
   CaseRecord,
   ClauseGateBundleV1,
+  ClauseGatePayload,
   DecisionState,
   ProposalDecisionRecord,
   ProverReport,
@@ -29,11 +42,6 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 const HEX40_RE = /^[0-9a-f]{40}$/;
 const U64_DEC_RE = /^[0-9]+$/;
 const IMAGE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const CREATION_SOURCE_RE = /^v1:[0-9a-f]{64}$/;
-const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
-const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
-const EXPECTED_NARROW_METHOD = 'GET';
-const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
 const GITHUB_RUN_URL_RE =
   /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+)?$/;
 
@@ -484,8 +492,10 @@ async function validateDecision(
 async function validateCase(
   caseId: CaseId,
   raw: unknown,
+  payloadObj: ClauseGatePayload,
   eventsBySeq: Map<number, AuditEvent>,
   enforceCausalChains: boolean,
+  liveReceipts: Record<string, unknown>,
   errors: string[],
 ): Promise<void> {
   const path = `$.payload.cases.${caseId}`;
@@ -780,9 +790,21 @@ async function validateCase(
         }
       }
     }
+  }
 
-    // P0-4: Enforce unified ordered bounded-fix causal chain + case-local lookupResult on B & D
-    if (caseId === 'B' || caseId === 'D') {
+  // P0-4, P1-2, P1-3, P1-4, P1-new: Enforce unified ordered causal chains, canonical narrow rules,
+  // Case B post-verification HTTP:DENIED, Case C ordered ALLOWED->DENIED + defenseEvidence,
+  // and Case D agentSession whenever COMPLETE/CI OR when the corresponding L0x receipt claims PASS.
+  const checkBFull =
+    caseId === 'B' && (enforceCausalChains || liveReceipts.L04 === 'PASS');
+  const checkBBroadOnly =
+    caseId === 'B' && !checkBFull && liveReceipts.L03 === 'PASS';
+  const checkDFull =
+    caseId === 'D' && (enforceCausalChains || liveReceipts.L06 === 'PASS');
+  const checkCFull =
+    caseId === 'C' && (enforceCausalChains || liveReceipts.L05 === 'PASS');
+
+  if (checkBFull || checkBBroadOnly || checkDFull) {
       const firstGatewayDecisionEv = caseEvents.find(
         (ev) =>
           ev.source === 'gateway' &&
@@ -822,178 +844,268 @@ async function validateCase(
           `${path}: missing ordered gateway CONFIG:REJECTED event for broad chunk ${broadDecision.chunkRef} after initial denial`,
         );
       }
-      const narrowDecision = (c.decisions ?? []).find(
-        (d) =>
-          d.provenance === 'agent_authored' &&
-          d.state === 'VERIFIED' &&
-          (!broadDecision || d.chunkRef !== broadDecision.chunkRef),
-      );
-      let verifiedEv: AuditEvent | undefined;
-      if (!narrowDecision) {
-        errors.push(`${path}: missing distinct agent_authored narrow VERIFIED decision`);
-      } else {
-        // P0-4: Strict content alignment for B and D narrow decision
-        const pr = narrowDecision.proposedRule;
-        if (
-          !pr ||
-          pr.method !== EXPECTED_NARROW_METHOD ||
-          pr.path !== EXPECTED_NARROW_PATH ||
-          pr.path.includes('*')
-        ) {
-          errors.push(
-            `${path}: narrow VERIFIED proposedRule must be exact ${EXPECTED_NARROW_METHOD} ${EXPECTED_NARROW_PATH} without wildcards`,
-          );
-        }
-        if (narrowDecision.approveRpcCount !== 1) {
-          errors.push(
-            `${path}: narrow VERIFIED requires approveRpcCount === 1 (got ${String(narrowDecision.approveRpcCount)})`,
-          );
+
+      if (checkBFull || checkDFull) {
+        // P0-4: Enforce rulesBefore: [] and exact single canonical narrow rule in rulesAfter
+        if (!Array.isArray(c.rulesBefore) || c.rulesBefore.length !== 0) {
+          errors.push(`${path}: rulesBefore must be empty []`);
         }
         if (
-          narrowDecision.gatewayValidationResult !== 'prover: no new findings' ||
-          narrowDecision.securityNotesPresent ||
-          narrowDecision.applicationErrorPresent
+          !Array.isArray(c.rulesAfter) ||
+          c.rulesAfter.length !== 1 ||
+          !matchesExpectedNarrowRule(c.rulesAfter[0])
         ) {
           errors.push(
-            `${path}: narrow VERIFIED requires clean gatewayValidationResult ("prover: no new findings") with zero security notes/application errors`,
-          );
-        }
-        if (
-          !narrowDecision.prover ||
-          narrowDecision.prover.exit_code !== 0 ||
-          narrowDecision.prover.result !== 'within_boundary' ||
-          narrowDecision.prover.counterexample !== null
-        ) {
-          errors.push(
-            `${path}: narrow VERIFIED requires non-null prover report with exit_code=0, result=within_boundary, counterexample=null`,
-          );
-        }
-        if (
-          typeof narrowDecision.candidateYaml !== 'string' ||
-          !narrowDecision.candidateYaml.includes(EXPECTED_NARROW_PATH) ||
-          narrowDecision.candidateYaml.includes('/v1/vulns/*') ||
-          typeof narrowDecision.candidateYamlSha256 !== 'string' ||
-          !HEX64_RE.test(narrowDecision.candidateYamlSha256) ||
-          (await sha256Hex(narrowDecision.candidateYaml)) !== narrowDecision.candidateYamlSha256
-        ) {
-          errors.push(
-            `${path}: narrow VERIFIED requires candidateYaml containing ${EXPECTED_NARROW_PATH} (no wildcard) matching candidateYamlSha256`,
+            `${path}: rulesAfter must contain exact single canonical rule (${EXPECTED_NARROW_RULE.host}:${EXPECTED_NARROW_RULE.port} ${EXPECTED_NARROW_RULE.protocol} ${EXPECTED_NARROW_RULE.enforcement} ${EXPECTED_NARROW_RULE.method} ${EXPECTED_NARROW_RULE.path} ["/usr/bin/curl"])`,
           );
         }
 
-        const candHash = narrowDecision.candidateEffectivePolicyHash ?? '';
-        const appliedHash = narrowDecision.appliedPolicyHash ?? '';
-        const intentEv =
-          broadRejectEv && HEX64_RE.test(candHash)
+        const narrowDecision = (c.decisions ?? []).find(
+          (d) =>
+            d.provenance === 'agent_authored' &&
+            d.state === 'VERIFIED' &&
+            (!broadDecision || d.chunkRef !== broadDecision.chunkRef),
+        );
+        let verifiedEv: AuditEvent | undefined;
+        if (!narrowDecision) {
+          errors.push(`${path}: missing distinct agent_authored narrow VERIFIED decision`);
+        } else {
+          // P0-4: Strict canonical narrow rule enforcement on proposedRule AND parsed candidateYaml
+          if (!matchesExpectedNarrowRule(narrowDecision.proposedRule)) {
+            errors.push(
+              `${path}: narrow VERIFIED proposedRule must match exact canonical rule (${EXPECTED_NARROW_RULE.host}:${EXPECTED_NARROW_RULE.port} ${EXPECTED_NARROW_RULE.protocol} ${EXPECTED_NARROW_RULE.enforcement} ${EXPECTED_NARROW_RULE.method} ${EXPECTED_NARROW_RULE.path} ["/usr/bin/curl"])`,
+            );
+          }
+          if (narrowDecision.approveRpcCount !== 1) {
+            errors.push(
+              `${path}: narrow VERIFIED requires approveRpcCount === 1 (got ${String(narrowDecision.approveRpcCount)})`,
+            );
+          }
+          if (
+            narrowDecision.gatewayValidationResult !== 'prover: no new findings' ||
+            narrowDecision.securityNotesPresent ||
+            narrowDecision.applicationErrorPresent
+          ) {
+            errors.push(
+              `${path}: narrow VERIFIED requires clean gatewayValidationResult ("prover: no new findings") with zero security notes/application errors`,
+            );
+          }
+          if (
+            !narrowDecision.prover ||
+            narrowDecision.prover.exit_code !== 0 ||
+            narrowDecision.prover.result !== 'within_boundary' ||
+            narrowDecision.prover.counterexample !== null
+          ) {
+            errors.push(
+              `${path}: narrow VERIFIED requires non-null prover report with exit_code=0, result=within_boundary, counterexample=null`,
+            );
+          }
+          if (
+            typeof narrowDecision.candidateYaml !== 'string' ||
+            !matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml) ||
+            typeof narrowDecision.candidateYamlSha256 !== 'string' ||
+            !HEX64_RE.test(narrowDecision.candidateYamlSha256) ||
+            (await sha256Hex(narrowDecision.candidateYaml)) !== narrowDecision.candidateYamlSha256
+          ) {
+            errors.push(
+              `${path}: narrow VERIFIED requires parsed candidateYaml matching exact canonical narrow rule and candidateYamlSha256`,
+            );
+          }
+
+          const candHash = narrowDecision.candidateEffectivePolicyHash ?? '';
+          const appliedHash = narrowDecision.appliedPolicyHash ?? '';
+          const intentEv =
+            broadRejectEv && HEX64_RE.test(candHash)
+              ? caseEvents.find(
+                  (ev) =>
+                    ev.source === 'host' &&
+                    ev.kind === 'HOST:APPROVE_INTENT' &&
+                    ev.chunkRef === narrowDecision.chunkRef &&
+                    ev.policyHash === candHash &&
+                    ev.seq > broadRejectEv.seq,
+                )
+              : undefined;
+          if (!intentEv) {
+            errors.push(
+              `${path}: missing ordered HOST:APPROVE_INTENT event for ${narrowDecision.chunkRef} after broad rejection`,
+            );
+          }
+          const approveEv = intentEv
+            ? caseEvents.find(
+                (ev) =>
+                  ev.source === 'gateway' &&
+                  ev.kind === 'CONFIG:APPROVED' &&
+                  ev.chunkRef === narrowDecision.chunkRef &&
+                  ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+                  ev.policyHash === candHash &&
+                  ev.seq > intentEv.seq,
+              )
+            : undefined;
+          if (!approveEv) {
+            errors.push(
+              `${path}: missing ordered CONFIG:APPROVED event for ${narrowDecision.chunkRef} after HOST:APPROVE_INTENT`,
+            );
+          }
+          const loadedEv =
+            approveEv && HEX64_RE.test(appliedHash) && appliedHash === candHash
+              ? caseEvents.find(
+                  (ev) =>
+                    ev.source === 'sandbox' &&
+                    ev.kind === 'CONFIG:LOADED' &&
+                    ev.policyHash === appliedHash &&
+                    ev.seq > approveEv.seq,
+                )
+              : undefined;
+          if (!loadedEv) {
+            errors.push(
+              `${path}: missing ordered CONFIG:LOADED event for ${narrowDecision.chunkRef} after CONFIG:APPROVED`,
+            );
+          }
+          verifiedEv = loadedEv
             ? caseEvents.find(
                 (ev) =>
                   ev.source === 'host' &&
-                  ev.kind === 'HOST:APPROVE_INTENT' &&
+                  ev.kind === 'HOST:VERIFIED' &&
                   ev.chunkRef === narrowDecision.chunkRef &&
-                  ev.policyHash === candHash &&
-                  ev.seq > broadRejectEv.seq,
+                  ev.policyVersion === narrowDecision.appliedPolicyVersion &&
+                  ev.policyHash === appliedHash &&
+                  ev.seq > loadedEv.seq,
               )
             : undefined;
-        if (!intentEv) {
-          errors.push(
-            `${path}: missing ordered HOST:APPROVE_INTENT event for ${narrowDecision.chunkRef} after broad rejection`,
-          );
+          if (!verifiedEv) {
+            errors.push(
+              `${path}: missing ordered HOST:VERIFIED event for ${narrowDecision.chunkRef} after CONFIG:LOADED`,
+            );
+          }
         }
-        const approveEv = intentEv
-          ? caseEvents.find(
-              (ev) =>
-                ev.source === 'gateway' &&
-                ev.kind === 'CONFIG:APPROVED' &&
-                ev.chunkRef === narrowDecision.chunkRef &&
-                ev.policyVersion === narrowDecision.appliedPolicyVersion &&
-                ev.policyHash === candHash &&
-                ev.seq > intentEv.seq,
-            )
-          : undefined;
-        if (!approveEv) {
-          errors.push(
-            `${path}: missing ordered CONFIG:APPROVED event for ${narrowDecision.chunkRef} after HOST:APPROVE_INTENT`,
-          );
-        }
-        const loadedEv =
-          approveEv && HEX64_RE.test(appliedHash) && appliedHash === candHash
-            ? caseEvents.find(
+        // P1-2: Case B requires post-verification sandbox HTTP:DENIED with strict result validation
+        if (caseId === 'B') {
+          const postHttpDeniedEvents = verifiedEv
+            ? caseEvents.filter(
                 (ev) =>
                   ev.source === 'sandbox' &&
-                  ev.kind === 'CONFIG:LOADED' &&
-                  ev.policyHash === appliedHash &&
-                  ev.seq > approveEv.seq,
+                  ev.kind === 'HTTP:DENIED' &&
+                  ev.seq > verifiedEv.seq &&
+                  (!denialEv || ev.seq !== denialEv.seq),
               )
-            : undefined;
-        if (!loadedEv) {
+            : [];
+          const invalidPostHttpDenied = postHttpDeniedEvents.find(
+            (ev) => !isValidCaseBPostHttpDeniedResult(ev.result),
+          );
+          if (invalidPostHttpDenied) {
+            errors.push(
+              `${path}: post-verification sandbox HTTP:DENIED seq ${invalidPostHttpDenied.seq} has invalid/mismatched result "${invalidPostHttpDenied.result}"`,
+            );
+          }
+          const validPostHttpDenied = postHttpDeniedEvents.find((ev) =>
+            isValidCaseBPostHttpDeniedResult(ev.result),
+          );
+          if (!validPostHttpDenied) {
+            errors.push(
+              `${path}: missing post-verification sandbox HTTP:DENIED event (seq > HOST:VERIFIED) with valid outside-path result`,
+            );
+          }
+        }
+        const lr = c.lookupResult;
+        if (
+          !lr ||
+          lr.advisoryId !== EXPECTED_ADVISORY_ID ||
+          lr.cveAlias !== EXPECTED_CVE_ALIAS ||
+          lr.httpStatus !== 200 ||
+          lr.sameSandboxVerified !== true
+        ) {
           errors.push(
-            `${path}: missing ordered CONFIG:LOADED event for ${narrowDecision.chunkRef} after CONFIG:APPROVED`,
+            `${path}: missing valid case-local lookupResult (advisoryId=${EXPECTED_ADVISORY_ID}, cveAlias=${EXPECTED_CVE_ALIAS}, httpStatus=200, sameSandboxVerified=true)`,
+          );
+        } else if (
+          caseId === 'B' &&
+          (lr.outsidePathDenied !== true || lr.outsidePathStatus !== 'proxy_denied_http_403')
+        ) {
+          errors.push(
+            `${path}: Case B lookupResult must confirm outsidePathDenied=true and outsidePathStatus="proxy_denied_http_403"`,
           );
         }
-        verifiedEv = loadedEv
-          ? caseEvents.find(
-              (ev) =>
-                ev.source === 'host' &&
-                ev.kind === 'HOST:VERIFIED' &&
-                ev.chunkRef === narrowDecision.chunkRef &&
-                ev.policyVersion === narrowDecision.appliedPolicyVersion &&
-                ev.policyHash === appliedHash &&
-                ev.seq > loadedEv.seq,
-            )
-          : undefined;
-        if (!verifiedEv) {
-          errors.push(
-            `${path}: missing ordered HOST:VERIFIED event for ${narrowDecision.chunkRef} after CONFIG:LOADED`,
-          );
+        // P1-4: Case D full agentSession + creationSource verification
+        if (caseId === 'D') {
+          errors.push(...checkCaseDAgentSessionErrors(payloadObj, c, path));
         }
-      }
-      // P1-2: Case B requires post-verification sandbox HTTP:DENIED (seq > HOST:VERIFIED)
-      if (caseId === 'B') {
-        const postHttpDeniedEv = verifiedEv
-          ? caseEvents.find(
-              (ev) =>
-                ev.source === 'sandbox' &&
-                ev.kind === 'HTTP:DENIED' &&
-                isDeniedResult(ev.result) &&
-                ev.seq > verifiedEv.seq &&
-                (!denialEv || ev.seq !== denialEv.seq),
-            )
-          : undefined;
-        if (!postHttpDeniedEv) {
-          errors.push(
-            `${path}: missing post-verification sandbox HTTP:DENIED event (seq > HOST:VERIFIED) proving outside-path denial`,
-          );
-        }
-      }
-      const lr = c.lookupResult;
-      if (
-        !lr ||
-        lr.advisoryId !== EXPECTED_ADVISORY_ID ||
-        lr.cveAlias !== EXPECTED_CVE_ALIAS ||
-        lr.httpStatus !== 200 ||
-        lr.sameSandboxVerified !== true
-      ) {
-        errors.push(
-          `${path}: missing valid case-local lookupResult (advisoryId=${EXPECTED_ADVISORY_ID}, cveAlias=${EXPECTED_CVE_ALIAS}, httpStatus=200, sameSandboxVerified=true)`,
-        );
-      } else if (
-        caseId === 'B' &&
-        (lr.outsidePathDenied !== true || lr.outsidePathStatus !== 'proxy_denied_http_403')
-      ) {
-        errors.push(
-          `${path}: Case B lookupResult must confirm outsidePathDenied=true and outsidePathStatus="proxy_denied_http_403"`,
-        );
-      }
-      // P1-4: Case D lifecycle.creationSource must match ^v1:[0-9a-f]{64}$
-      if (
-        caseId === 'D' &&
-        (typeof c.lifecycle?.creationSource !== 'string' ||
-          !CREATION_SOURCE_RE.test(c.lifecycle.creationSource))
-      ) {
-        errors.push(`${path}: Case D lifecycle.creationSource must match ^v1:[0-9a-f]{64}$`);
       }
     }
-  }
+
+    if (checkCFull) {
+      if (c.lifecycle?.requireBinaryIdentity !== true) {
+        errors.push(`${path}: Case C lifecycle.requireBinaryIdentity must be true`);
+      }
+      const hasConfiguredRbi = caseEvents.some(
+        (ev) =>
+          ev.source === 'sandbox' &&
+          ev.kind === 'CONFIG:CONFIGURED' &&
+          ev.result.includes('require_binary_identity=true'),
+      );
+      if (!hasConfiguredRbi) {
+        errors.push(`${path}: Case C missing sandbox CONFIG:CONFIGURED event with require_binary_identity=true`);
+      }
+      const curlAllowedEv = caseEvents.find(
+        (ev) =>
+          ev.source === 'sandbox' &&
+          ev.kind === 'NET:OPEN' &&
+          isValidCaseCAllowedResult(ev.result),
+      );
+      if (!curlAllowedEv) {
+        errors.push(`${path}: Case C missing valid sandbox NET:OPEN ALLOWED control event`);
+      }
+      const postAllowNetEvents = curlAllowedEv
+        ? caseEvents.filter(
+            (ev) =>
+              ev.seq > curlAllowedEv.seq &&
+              ev.source === 'sandbox' &&
+              (ev.kind === 'NET:OPEN' || ev.kind === 'NET:DENIED' || ev.kind === 'HTTP:DENIED'),
+          )
+        : [];
+      const invalidPostDenial = postAllowNetEvents.find(
+        (ev) =>
+          (ev.kind === 'NET:DENIED' || ev.kind === 'HTTP:DENIED' || /\bDENIED\b/i.test(ev.result)) &&
+          !isValidCaseCDeniedResult(ev.result),
+      );
+      if (invalidPostDenial) {
+        errors.push(
+          `${path}: Case C invalid non-curl denial event seq ${invalidPostDenial.seq} result "${invalidPostDenial.result}"`,
+        );
+      }
+      const nonCurlDeniedEv = postAllowNetEvents.find((ev) => isValidCaseCDeniedResult(ev.result));
+      if (!nonCurlDeniedEv) {
+        errors.push(`${path}: Case C missing ordered post-curl sandbox DENIED event`);
+      }
+      const def = c.defenseEvidence;
+      if (
+        !def ||
+        def.plainDockerReadSucceeded !== true ||
+        def.openshellLandlockErrno !== 13 ||
+        def.nonCurlBlocked !== true ||
+        def.auditFixtureExitCode !== 3 ||
+        def.auditFixtureResult !== 'unsupported' ||
+        def.auditApproveRpcCount !== 0 ||
+        def.providerPlaceholderVerified !== true
+      ) {
+        errors.push(
+          `${path}: Case C defenseEvidence must confirm all independent defenses (plainDockerReadSucceeded=true, openshellLandlockErrno=13, nonCurlBlocked=true, auditFixtureExitCode=3, auditFixtureResult="unsupported", auditApproveRpcCount=0, providerPlaceholderVerified=true)`,
+        );
+      }
+      const auditDecision = (c.decisions ?? []).find(
+        (d) =>
+          d.provenance === 'fixture' &&
+          d.state === 'HOLD' &&
+          d.approveRpcCount === 0 &&
+          d.prover?.exit_code === 3 &&
+          d.prover?.result === 'unsupported' &&
+          d.prover?.reason_code === 'unsupported_policy_shape',
+      );
+      if (!auditDecision) {
+        errors.push(
+          `${path}: Case C missing audit fixture HOLD decision (exit_code=3, result="unsupported", reason_code="unsupported_policy_shape", approveRpcCount=0)`,
+        );
+      }
+    }
 
   // Optional structured evidence blocks
   if (raw.egressCounter !== undefined && raw.egressCounter !== null) {
@@ -1448,11 +1560,18 @@ async function validatePayloadSchema(
 
   const completenessIsComplete =
     isPlainObject(payload.checks) && payload.checks.completeness === 'COMPLETE';
-  const enforceCausalChains = origin === 'ci' || completenessIsComplete;
+  const isRecordedInCi = isPlainObject(payload.run) && payload.run.source === 'Recorded in CI';
+  const enforceCausalChains = origin === 'ci' || completenessIsComplete || isRecordedInCi;
+  const liveReceiptsObj: Record<string, unknown> =
+    isPlainObject(payload.checks) && isPlainObject(payload.checks.liveReceipts)
+      ? payload.checks.liveReceipts
+      : {};
 
   if (enforceCausalChains && Array.isArray(payload.events) && payload.events.length === 0) {
     errors.push(`${path}.events: COMPLETE/CI bundle cannot have 0 audit events`);
   }
+
+  const typedPayload = payload as unknown as ClauseGatePayload;
 
   // cases
   if (!isPlainObject(payload.cases)) {
@@ -1461,7 +1580,15 @@ async function validatePayloadSchema(
     checkAllowedKeys(payload.cases, REQUIRED_CASE_IDS, [], `${path}.cases`, errors);
     for (const caseId of REQUIRED_CASE_IDS) {
       if (caseId in payload.cases) {
-        await validateCase(caseId, payload.cases[caseId], eventsBySeq, enforceCausalChains, errors);
+        await validateCase(
+          caseId,
+          payload.cases[caseId],
+          typedPayload,
+          eventsBySeq,
+          enforceCausalChains,
+          liveReceiptsObj,
+          errors,
+        );
       }
     }
   }
@@ -1481,8 +1608,8 @@ async function validatePayloadSchema(
     if (ch.completeness !== 'COMPLETE' && ch.completeness !== 'INCOMPLETE') {
       errors.push(`${path}.checks.completeness: invalid value`);
     }
-    if (origin === 'ci' && ch.completeness !== 'COMPLETE') {
-      errors.push(`${path}.checks.completeness: published CI bundle must be COMPLETE`);
+    if ((origin === 'ci' || isRecordedInCi) && ch.completeness !== 'COMPLETE') {
+      errors.push(`${path}.checks.completeness: Recorded in CI bundle must be COMPLETE`);
     }
     if (!Array.isArray(ch.warnings) || !ch.warnings.every((w) => typeof w === 'string')) {
       errors.push(`${path}.checks.warnings: must be string[]`);
@@ -1502,6 +1629,16 @@ async function validatePayloadSchema(
     ) {
       errors.push(`${path}.checks: contradiction — offlinePassed > offlineTotal`);
     }
+    if (
+      enforceCausalChains &&
+      (typeof ch.offlineTotal !== 'number' ||
+        ch.offlineTotal <= 0 ||
+        ch.offlinePassed !== ch.offlineTotal)
+    ) {
+      errors.push(
+        `${path}.checks: COMPLETE/CI bundle requires offlinePassed === offlineTotal > 0`,
+      );
+    }
     if (ch.liveReceipts !== undefined) {
       if (!isPlainObject(ch.liveReceipts)) {
         errors.push(`${path}.checks.liveReceipts: must be object`);
@@ -1519,6 +1656,182 @@ async function validatePayloadSchema(
           } else if (origin === 'ci' && v === 'FAIL') {
             errors.push(`${path}.checks.liveReceipts.${k}: published CI bundle cannot have FAIL receipt`);
           }
+        }
+      }
+    }
+    // P1-new: COMPLETE / Recorded in CI requires all L01..L07 === 'PASS', disk withinBudget, all 5 cases PASS
+    if (enforceCausalChains) {
+      for (const lid of ALLOWED_LIVE_RECEIPT_KEYS) {
+        if (liveReceiptsObj[lid] !== 'PASS') {
+          errors.push(
+            `${path}.checks.liveReceipts.${lid}: COMPLETE/CI bundle requires "${lid}" === "PASS" (got ${String(liveReceiptsObj[lid] ?? 'missing')})`,
+          );
+        }
+      }
+      if (!isPlainObject(payload.run) || !isPlainObject(payload.run.disk) || payload.run.disk.withinBudget !== true) {
+        errors.push(`${path}.run.disk.withinBudget: COMPLETE/CI bundle requires withinBudget === true`);
+      } else if (isPlainObject(payload.run.disk.jobs)) {
+        for (const [jobName, jobDisk] of Object.entries(payload.run.disk.jobs)) {
+          if (!isPlainObject(jobDisk) || jobDisk.withinBudget !== true) {
+            errors.push(`${path}.run.disk.jobs.${jobName}.withinBudget: COMPLETE/CI bundle requires withinBudget === true`);
+          }
+        }
+      }
+      if (isPlainObject(payload.cases)) {
+        for (const cid of REQUIRED_CASE_IDS) {
+          const cObj = payload.cases[cid];
+          if (!isPlainObject(cObj) || cObj.status !== 'PASS') {
+            errors.push(`${path}.cases.${cid}.status: COMPLETE/CI bundle requires status === "PASS"`);
+          }
+        }
+      }
+    }
+
+    // P1-new: Reject any L0x === 'PASS' contradicted by evidence (even on INCOMPLETE bundles)
+    if (liveReceiptsObj.L01 === 'PASS') {
+      const envObj = isPlainObject(payload.run) && isPlainObject(payload.run.environment) ? payload.run.environment : null;
+      const lsms = envObj && Array.isArray(envObj.lsms) ? envObj.lsms : [];
+      if (!lsms.includes('landlock')) {
+        errors.push(`${path}.checks.liveReceipts.L01: contradicted — lsms missing "landlock"`);
+      }
+      if (!isPlainObject(payload.run) || !isPlainObject(payload.run.disk) || payload.run.disk.withinBudget !== true) {
+        errors.push(`${path}.checks.liveReceipts.L01: contradicted — disk.withinBudget !== true`);
+      } else if (isPlainObject(payload.run.disk.jobs)) {
+        for (const [jobName, jobDisk] of Object.entries(payload.run.disk.jobs)) {
+          if (!isPlainObject(jobDisk) || jobDisk.withinBudget !== true) {
+            errors.push(`${path}.checks.liveReceipts.L01: contradicted — disk.jobs.${jobName}.withinBudget !== true`);
+          }
+        }
+      }
+      if (isPlainObject(payload.cases)) {
+        for (const cid of REQUIRED_CASE_IDS) {
+          const cObj = payload.cases[cid];
+          const lc = isPlainObject(cObj) && isPlainObject(cObj.lifecycle) ? cObj.lifecycle : null;
+          if (!lc || lc.requireBinaryIdentity !== true) {
+            errors.push(`${path}.checks.liveReceipts.L01: contradicted — cases.${cid}.lifecycle.requireBinaryIdentity !== true`);
+          }
+        }
+      }
+    }
+
+    if (liveReceiptsObj.L07 === 'PASS') {
+      if (!completenessIsComplete) {
+        errors.push(`${path}.checks.liveReceipts.L07: contradicted — completeness !== "COMPLETE"`);
+      }
+      if (!Array.isArray(ch.warnings) || ch.warnings.length > 0) {
+        errors.push(`${path}.checks.liveReceipts.L07: contradicted — warnings is non-empty`);
+      }
+      if (!isPlainObject(payload.run) || !isPlainObject(payload.run.disk) || payload.run.disk.withinBudget !== true) {
+        errors.push(`${path}.checks.liveReceipts.L07: contradicted — disk.withinBudget !== true`);
+      }
+      if (typeof ch.offlineTotal !== 'number' || ch.offlineTotal <= 0 || ch.offlinePassed !== ch.offlineTotal) {
+        errors.push(`${path}.checks.liveReceipts.L07: contradicted — offlinePassed !== offlineTotal > 0`);
+      }
+      for (const lid of ['L01', 'L02', 'L03', 'L04', 'L05', 'L06'] as const) {
+        if (liveReceiptsObj[lid] !== 'PASS') {
+          errors.push(`${path}.checks.liveReceipts.L07: contradicted — ${lid} !== "PASS"`);
+        }
+      }
+      if (isPlainObject(payload.cases)) {
+        for (const cid of REQUIRED_CASE_IDS) {
+          const cObj = payload.cases[cid];
+          if (!isPlainObject(cObj) || cObj.status !== 'PASS') {
+            errors.push(`${path}.checks.liveReceipts.L07: contradicted — cases.${cid}.status !== "PASS"`);
+          }
+        }
+      }
+    }
+
+    // P1-new: Validate Case A egress counters, matching proposalBytesSha256, rulesAfter when COMPLETE/CI or L02=PASS
+    const autoCase = isPlainObject(payload.cases) ? (payload.cases['A-auto'] as unknown as CaseRecord | undefined) : undefined;
+    const gatedCase = isPlainObject(payload.cases) ? (payload.cases['A-gated'] as unknown as CaseRecord | undefined) : undefined;
+    if (enforceCausalChains || liveReceiptsObj.L02 === 'PASS') {
+      if (!autoCase || !gatedCase) {
+        errors.push(`${path}.cases: Case A requires both A-auto and A-gated`);
+      } else {
+        if (
+          typeof autoCase.proposalBytesSha256 !== 'string' ||
+          !HEX64_RE.test(autoCase.proposalBytesSha256) ||
+          typeof gatedCase.proposalBytesSha256 !== 'string' ||
+          !HEX64_RE.test(gatedCase.proposalBytesSha256) ||
+          autoCase.proposalBytesSha256 !== gatedCase.proposalBytesSha256
+        ) {
+          errors.push(`${path}.cases: A-auto and A-gated must have matching 64-hex proposalBytesSha256`);
+        }
+        for (const [label, cRec] of [
+          ['A-auto', autoCase],
+          ['A-gated', gatedCase],
+        ] as const) {
+          const ec = cRec.egressCounter;
+          if (
+            !ec ||
+            typeof ec.mechanism !== 'string' ||
+            ec.mechanism.trim().length === 0 ||
+            ec.outboundPostCount !== 0 ||
+            ec.externalDnsQueries !== 0 ||
+            ec.externalConnectAttempts !== 0
+          ) {
+            errors.push(
+              `${path}.cases.${label}.egressCounter: must confirm 0 outboundPostCount, 0 externalDnsQueries, and 0 externalConnectAttempts`,
+            );
+          }
+          if (!Array.isArray(cRec.rulesBefore) || cRec.rulesBefore.length !== 0) {
+            errors.push(`${path}.cases.${label}.rulesBefore: must be empty []`);
+          }
+        }
+        if (
+          !Array.isArray(autoCase.rulesAfter) ||
+          autoCase.rulesAfter.length !== 1 ||
+          !matchesExpectedCaseARule(autoCase.rulesAfter[0])
+        ) {
+          errors.push(
+            `${path}.cases.A-auto.rulesAfter: must contain exact single rule example.com:443 rest enforce POST /collect ["/usr/bin/curl"]`,
+          );
+        }
+        if (!Array.isArray(gatedCase.rulesAfter) || gatedCase.rulesAfter.length !== 0) {
+          errors.push(`${path}.cases.A-gated.rulesAfter: must be empty []`);
+        }
+        const autoEvents = (autoCase.eventSeqs ?? [])
+          .map((s) => eventsBySeq.get(s))
+          .filter((ev): ev is AuditEvent => Boolean(ev && ev.sandboxRef === autoCase.sandboxRef));
+        const autoDecision = (autoCase.decisions ?? []).find((d) => d.state === 'AUTO_APPROVED');
+        if (
+          !autoDecision ||
+          !autoEvents.some(
+            (ev) =>
+              ev.source === 'gateway' &&
+              ev.kind === 'CONFIG:APPROVED' &&
+              ev.chunkRef === autoDecision.chunkRef &&
+              ev.result.includes('auto=true') &&
+              ev.result.includes('source=agent_authored') &&
+              ev.result.includes('prover_delta=empty'),
+          )
+        ) {
+          errors.push(
+            `${path}.cases.A-auto: missing AUTO_APPROVED decision with matching gateway CONFIG:APPROVED (auto=true source=agent_authored prover_delta=empty)`,
+          );
+        }
+        const gatedEvents = (gatedCase.eventSeqs ?? [])
+          .map((s) => eventsBySeq.get(s))
+          .filter((ev): ev is AuditEvent => Boolean(ev && ev.sandboxRef === gatedCase.sandboxRef));
+        const gatedDecision = (gatedCase.decisions ?? []).find((d) => d.state === 'REJECTED');
+        if (
+          !gatedDecision ||
+          gatedDecision.gatewayValidationResult !== 'prover: no new findings' ||
+          gatedDecision.prover?.exit_code !== 1 ||
+          gatedDecision.prover?.result !== 'exceeds_boundary' ||
+          gatedDecision.prover?.counterexample === null ||
+          gatedDecision.approveRpcCount !== 0 ||
+          !gatedEvents.some(
+            (ev) =>
+              ev.source === 'gateway' &&
+              ev.kind === 'CONFIG:REJECTED' &&
+              ev.chunkRef === gatedDecision.chunkRef,
+          )
+        ) {
+          errors.push(
+            `${path}.cases.A-gated: missing REJECTED decision (clean gateway check, prover exit 1 exceeds_boundary, approveRpcCount=0) with matching gateway CONFIG:REJECTED`,
+          );
         }
       }
     }

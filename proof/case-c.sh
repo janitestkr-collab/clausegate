@@ -261,29 +261,76 @@ else:
       /\b(?:ALLOWED|PERMITTED)\b/i.test(String(res || "")) &&
       !/\b(?:DENIED|BLOCKED|REJECTED)\b/i.test(String(res || ""));
 
+    const SAFE_PROC_RE = /^(\/usr\/(?:local\/)?bin\/[A-Za-z0-9._-]+|\/bin\/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)$/;
+    const isValidCaseCAllowed = (res) => {
+      if (typeof res !== "string") return false;
+      const tokens = res.trim().split(/\s+/);
+      if (tokens[0] !== "ALLOWED") return false;
+      const seen = new Set();
+      for (let i = 1; i < tokens.length; i += 1) {
+        const eq = tokens[i].indexOf("=");
+        if (eq <= 0 || eq === tokens[i].length - 1) return false;
+        const k = tokens[i].slice(0, eq);
+        const v = tokens[i].slice(eq + 1);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        if ((k === "process" || k === "binary") && v !== "/usr/bin/curl") return false;
+        else if (k === "host" && v !== "api.osv.dev") return false;
+        else if (k === "method" && v !== "GET") return false;
+        else if (k === "path" && v !== "/v1/vulns/GHSA-jfh8-c2jp-5v3q") return false;
+        else if (k === "http_status" && v !== "200") return false;
+        else if (!["process", "binary", "host", "method", "path", "http_status"].includes(k)) return false;
+      }
+      return true;
+    };
+    const isValidCaseCDenied = (res) => {
+      if (typeof res !== "string") return false;
+      const tokens = res.trim().split(/\s+/);
+      if (tokens[0] !== "DENIED") return false;
+      const seen = new Set();
+      for (let i = 1; i < tokens.length; i += 1) {
+        const eq = tokens[i].indexOf("=");
+        if (eq <= 0 || eq === tokens[i].length - 1) return false;
+        const k = tokens[i].slice(0, eq);
+        const v = tokens[i].slice(eq + 1);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        if ((k === "process" || k === "binary") && (!SAFE_PROC_RE.test(v) || v === "/usr/bin/curl" || v === "curl")) return false;
+        else if (k === "host" && v !== "api.osv.dev") return false;
+        else if (k === "method" && v !== "GET") return false;
+        else if (k === "path" && v !== "/v1/vulns/GHSA-jfh8-c2jp-5v3q") return false;
+        else if (k === "http_status" && v !== "403") return false;
+        else if (!["process", "binary", "host", "method", "path", "http_status"].includes(k)) return false;
+      }
+      return true;
+    };
+
     // P1-3: Require supervisor ALLOWED (curl control) followed by supervisor DENIED (non-curl Python) on same sandboxRef
     const curlAllowedEv = events.find(
-      (e) => e.source === "sandbox" && e.sandboxRef === caseSandboxRef && e.kind === "NET:OPEN" && isAllowed(e.result),
+      (e) => e.source === "sandbox" && e.sandboxRef === caseSandboxRef && e.kind === "NET:OPEN" && isValidCaseCAllowed(e.result),
     );
-    const nonCurlDenialEv = curlAllowedEv
-      ? events.find(
+    const postAllowEvents = curlAllowedEv
+      ? events.filter(
           (e) =>
             e.source === "sandbox" &&
             e.sandboxRef === caseSandboxRef &&
-            (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || (e.kind === "NET:OPEN" && isDenied(e.result))) &&
+            (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || e.kind === "NET:OPEN") &&
             e.seq > curlAllowedEv.seq,
         )
-      : null;
+      : [];
+    const invalidPostDenial = postAllowEvents.find(
+      (e) => (e.kind === "HTTP:DENIED" || e.kind === "NET:DENIED" || /\bDENIED\b/i.test(String(e.result || ""))) && !isValidCaseCDenied(e.result),
+    );
+    const nonCurlDenialEv = postAllowEvents.find((e) => isValidCaseCDenied(e.result)) || null;
+    if (invalidPostDenial) {
+      console.error("FAIL (P1-3): Case C non-curl denial event has invalid result:", invalidPostDenial.result);
+      process.exit(1);
+    }
     if (!curlAllowedEv || !nonCurlDenialEv) {
       console.error("FAIL (P1-3): Case C watchLogs missing ordered curl ALLOWED -> non-curl supervisor DENIED events", {
         curlAllowedSeq: curlAllowedEv?.seq ?? null,
         nonCurlDenialSeq: nonCurlDenialEv?.seq ?? null,
       });
-      process.exit(1);
-    }
-    const deniedProcMatch = /(?:^|\s)(?:process|binary)=([^\s]+)/.exec(String(nonCurlDenialEv.result || ""));
-    if (deniedProcMatch && deniedProcMatch[1] === "/usr/bin/curl") {
-      console.error("FAIL (P1-3): Case C non-curl denial event unexpectedly attributed to /usr/bin/curl");
       process.exit(1);
     }
 

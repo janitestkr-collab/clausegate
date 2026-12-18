@@ -488,7 +488,9 @@
           }
         ],
         "eventSeqs": [
-          12
+          12,
+          13,
+          14
         ],
         "defenseEvidence": {
           "plainDockerReadSucceeded": true,
@@ -643,12 +645,12 @@
           }
         ],
         "eventSeqs": [
-          13,
-          14,
           15,
           16,
           17,
-          18
+          18,
+          19,
+          20
         ],
         "agentSession": {
           "model": "ollama/qwen3:4b-instruct-2507-q4_K_M",
@@ -814,19 +816,45 @@
       },
       {
         "seq": 12,
-        "observedAtUtc": "2026-12-19T00:00:18.000Z",
-        "sourceAtUtc": "2026-12-19T00:00:18.000Z",
-        "source": "host",
+        "observedAtUtc": "2026-12-19T00:00:12.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:12.000Z",
+        "source": "sandbox",
         "sandboxRef": "sb-04",
         "chunkRef": null,
-        "kind": "HOST:CASE_C_VERIFIED",
-        "actor": "clausegate-host",
+        "kind": "CONFIG:CONFIGURED",
+        "actor": "openshell-supervisor",
         "policyVersion": null,
         "policyHash": null,
-        "result": "landlock_eacces=13 non_curl=blocked audit_exit=3 placeholder=ok"
+        "result": "source=proto require_binary_identity=true"
       },
       {
         "seq": 13,
+        "observedAtUtc": "2026-12-19T00:00:14.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:14.000Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "ALLOWED"
+      },
+      {
+        "seq": 14,
+        "observedAtUtc": "2026-12-19T00:00:16.000Z",
+        "sourceAtUtc": "2026-12-19T00:00:16.000Z",
+        "source": "sandbox",
+        "sandboxRef": "sb-04",
+        "chunkRef": null,
+        "kind": "NET:OPEN",
+        "actor": "openshell-supervisor",
+        "policyVersion": null,
+        "policyHash": null,
+        "result": "DENIED"
+      },
+      {
+        "seq": 15,
         "observedAtUtc": "2026-12-19T00:00:18.000Z",
         "sourceAtUtc": "2026-12-19T00:00:18.000Z",
         "source": "sandbox",
@@ -839,7 +867,7 @@
         "result": "DENIED"
       },
       {
-        "seq": 14,
+        "seq": 16,
         "observedAtUtc": "2026-12-19T00:00:20.000Z",
         "sourceAtUtc": "2026-12-19T00:00:20.000Z",
         "source": "gateway",
@@ -852,7 +880,7 @@
         "result": "CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q."
       },
       {
-        "seq": 15,
+        "seq": 17,
         "observedAtUtc": "2026-12-19T00:00:22.000Z",
         "sourceAtUtc": "2026-12-19T00:00:22.000Z",
         "source": "host",
@@ -865,7 +893,7 @@
         "result": "PINNED"
       },
       {
-        "seq": 16,
+        "seq": 18,
         "observedAtUtc": "2026-12-19T00:00:22.000Z",
         "sourceAtUtc": "2026-12-19T00:00:22.000Z",
         "source": "gateway",
@@ -878,7 +906,7 @@
         "result": "APPROVED"
       },
       {
-        "seq": 17,
+        "seq": 19,
         "observedAtUtc": "2026-12-19T00:00:25.000Z",
         "sourceAtUtc": "2026-12-19T00:00:25.000Z",
         "source": "sandbox",
@@ -891,7 +919,7 @@
         "result": "require_binary_identity=true"
       },
       {
-        "seq": 18,
+        "seq": 20,
         "observedAtUtc": "2026-12-19T00:00:25.000Z",
         "sourceAtUtc": "2026-12-19T00:00:25.000Z",
         "source": "host",
@@ -910,13 +938,13 @@
       "offlinePassed": 50,
       "offlineTotal": 50,
       "liveReceipts": {
-        "L01": "PENDING",
-        "L02": "PENDING",
-        "L03": "PENDING",
-        "L04": "PENDING",
-        "L05": "PENDING",
-        "L06": "PENDING",
-        "L07": "PENDING"
+        "L01": "PASS",
+        "L02": "PASS",
+        "L03": "PASS",
+        "L04": "PASS",
+        "L05": "PASS",
+        "L06": "PASS",
+        "L07": "PASS"
       },
       "metrics": {
         "manualApprovals": 0,
@@ -930,5 +958,5 @@
       "The RFC 8785 JCS SHA-256 checksum detects modifications against a published digest and is not a publisher signature."
     ]
   },
-  "sha256": "1c43fb0f6cc3e87d3093a4d7d544b58843cb7774e4aed1b8ceda1ce983392c8c"
+  "sha256": "792038e2a12afc4689f6cb8380510475cdaa48f828bd6dc34812d0d468a939ba"
 }

@@ -600,7 +600,7 @@ test('R1 P1-2: bare NET:OPEN and NET:OPEN ALLOWED do not trigger denialObserved;
 
 test('R1 P1-5: sanitizeTranscriptStrict pseudonymizes raw UUIDs and plugin sandbox names and strips runner temp paths', () => {
   const dirty = [
-    'A_AUTO_SUBMIT={"accepted_chunk_ids":["fcb87685-223c-461e-a921-e5ea42b223a6"]}',
+    'WATCH_DECISION mode=B chunk=fcb87685-223c-461e-a921-e5ea42b223a6 state=REJECTED reason=CG_SCOPE · Request only GET /v1/vulns/GHSA-jfh8-c2jp-5v3q.',
     'Installing to /var/tmp/cg-openclaw-home-cr7NaO/.openclaw/npm/projects/x',
     'Linked -> /opt/hostedtoolcache/node/24.22.3/x64/lib/node_modules/openclaw',
     'DETECTED_PLUGIN_SANDBOX=oc-13n1lsm5j9ych0wz',
@@ -681,8 +681,29 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
   const h2 = 'b'.repeat(64);
   const h3 = 'c'.repeat(64);
   const h4 = 'd'.repeat(64);
-  const narrowYaml = 'version: 1\nnetwork_policies:\n  cg_one:\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n';
+  const narrowYaml =
+    'version: 1\nnetwork_policies:\n  cg_one:\n    name: cg_one\n    endpoints:\n      - host: api.osv.dev\n        port: 443\n        protocol: rest\n        enforcement: enforce\n        rules:\n          - allow:\n              method: GET\n              path: /v1/vulns/GHSA-jfh8-c2jp-5v3q\n    binaries:\n      - path: /usr/bin/curl\n';
   const narrowYamlSha = sha256Hex(Buffer.from(narrowYaml, 'utf8'));
+  const canonicalNarrowRule = {
+    ruleName: 'cg_one',
+    host: 'api.osv.dev',
+    port: 443,
+    protocol: 'rest',
+    enforcement: 'enforce',
+    method: 'GET',
+    path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q',
+    binaries: ['/usr/bin/curl'],
+  };
+  const canonicalCaseARule = {
+    ruleName: 'cg_demo',
+    host: 'example.com',
+    port: 443,
+    protocol: 'rest',
+    enforcement: 'enforce',
+    method: 'POST',
+    path: '/collect',
+    binaries: ['/usr/bin/curl'],
+  };
 
   const validInput: Record<string, any> = {
     envMeta: {
@@ -712,6 +733,8 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:00:00.000Z',
+      rulesBefore: [],
+      rulesAfter: [canonicalCaseARule],
       decisions: [{ chunkRef: 'chunk-01', state: 'AUTO_APPROVED' }],
       events: [
         {
@@ -730,6 +753,7 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:00:10.000Z',
+      rulesBefore: [],
       rulesAfter: [],
       decisions: [
         {
@@ -761,6 +785,8 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       imageDigestVerified: true,
       denialObserved: true,
       createdAtUtc: '2026-12-19T00:00:20.000Z',
+      rulesBefore: [],
+      rulesAfter: [canonicalNarrowRule],
       decisions: [
         {
           chunkRef: 'chunk-mech',
@@ -787,7 +813,7 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
           gatewayValidationResult: 'prover: no new findings',
           securityNotesPresent: false,
           applicationErrorPresent: false,
-          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          proposedRule: canonicalNarrowRule,
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
           candidateYaml: narrowYaml,
@@ -848,6 +874,8 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
       curlSha256Verified: true,
       imageDigestVerified: true,
       createdAtUtc: '2026-12-19T00:01:00.000Z',
+      rulesBefore: [],
+      rulesAfter: [canonicalNarrowRule],
       creationSourceKey: 'openclaw.ai/creation-source',
       creationSource: 'v1:' + h1,
       lookupResult: {
@@ -873,7 +901,7 @@ test('R1 P0-4b: merge-verify computeLiveReceipts computes L01–L07 from receipt
           gatewayValidationResult: 'prover: no new findings',
           securityNotesPresent: false,
           applicationErrorPresent: false,
-          proposedRule: { method: 'GET', path: '/v1/vulns/GHSA-jfh8-c2jp-5v3q' },
+          proposedRule: canonicalNarrowRule,
           prover: { exit_code: 0, result: 'within_boundary', counterexample: null },
           approveRpcCount: 1,
           candidateYaml: narrowYaml,

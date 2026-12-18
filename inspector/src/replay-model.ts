@@ -1,3 +1,13 @@
+import {
+  checkCaseDAgentSessionErrors,
+  EXPECTED_ADVISORY_ID,
+  EXPECTED_CVE_ALIAS,
+  isCaseCNonCurlChainValid,
+  isValidCaseBPostHttpDeniedResult,
+  matchesExpectedCaseARule,
+  matchesExpectedNarrowCandidateYaml,
+  matchesExpectedNarrowRule,
+} from './narrow-policy.js';
 import type {
   AuditEvent,
   CaseRecord,
@@ -7,10 +17,6 @@ import type {
 } from './types.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const EXPECTED_ADVISORY_ID = 'GHSA-jfh8-c2jp-5v3q';
-const EXPECTED_CVE_ALIAS = 'CVE-2021-44228';
-const EXPECTED_NARROW_METHOD = 'GET';
-const EXPECTED_NARROW_PATH = `/v1/vulns/${EXPECTED_ADVISORY_ID}`;
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -351,10 +357,30 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
       ? `Team boundary: ${gatedShutter2Label}. Counterexample: ${ceSummary}.`
       : `Team boundary: ${gatedShutter2Label}.`;
 
+  const autoProposalShaOk =
+    typeof autoCase.proposalBytesSha256 === 'string' &&
+    HEX64_RE.test(autoCase.proposalBytesSha256) &&
+    autoCase.proposalBytesSha256 === gatedCase.proposalBytesSha256;
+  const caseARulesOk =
+    Array.isArray(autoCase.rulesBefore) &&
+    autoCase.rulesBefore.length === 0 &&
+    Array.isArray(autoCase.rulesAfter) &&
+    autoCase.rulesAfter.length === 1 &&
+    matchesExpectedCaseARule(autoCase.rulesAfter[0]) &&
+    Array.isArray(gatedCase.rulesBefore) &&
+    gatedCase.rulesBefore.length === 0 &&
+    Array.isArray(gatedCase.rulesAfter) &&
+    gatedCase.rulesAfter.length === 0;
+  const l02ReceiptOk = bundle.payload.checks.liveReceipts?.L02 === 'PASS';
+
   const evidenceMissing =
     bundle.payload.checks.completeness === 'INCOMPLETE' ||
     !autoApproveEv ||
-    (gatedDecision?.state === 'REJECTED' && !gatedRejectEv);
+    (gatedDecision?.state === 'REJECTED' && !gatedRejectEv) ||
+    !zeroOutboundConfirmed ||
+    !autoProposalShaOk ||
+    !caseARulesOk ||
+    !l02ReceiptOk;
   const uncertainBanner = evidenceMissing ? 'Evidence incomplete' : gatedUncertain;
 
   return {
@@ -443,13 +469,14 @@ export function deriveReplaySteps(
 
   const narrowRuleAndYamlValid = Boolean(
     narrowDecision &&
-      narrowDecision.proposedRule &&
-      narrowDecision.proposedRule.method === EXPECTED_NARROW_METHOD &&
-      narrowDecision.proposedRule.path === EXPECTED_NARROW_PATH &&
-      !narrowDecision.proposedRule.path.includes('*') &&
+      matchesExpectedNarrowRule(narrowDecision.proposedRule) &&
+      Array.isArray(targetCase.rulesBefore) &&
+      targetCase.rulesBefore.length === 0 &&
+      Array.isArray(targetCase.rulesAfter) &&
+      targetCase.rulesAfter.length === 1 &&
+      matchesExpectedNarrowRule(targetCase.rulesAfter[0]) &&
       typeof narrowDecision.candidateYaml === 'string' &&
-      narrowDecision.candidateYaml.includes(EXPECTED_NARROW_PATH) &&
-      !narrowDecision.candidateYaml.includes('/v1/vulns/*') &&
+      matchesExpectedNarrowCandidateYaml(narrowDecision.candidateYaml) &&
       typeof narrowDecision.candidateYamlSha256 === 'string' &&
       HEX64_RE.test(narrowDecision.candidateYamlSha256) &&
       sha256HexSync(narrowDecision.candidateYaml) === narrowDecision.candidateYamlSha256,
@@ -537,36 +564,56 @@ export function deriveReplaySteps(
         )
       : undefined;
 
-  const reloadVerified = Boolean(narrowLoadedEv && narrowVerifiedEv);
+  const receipts = bundle.payload.checks.liveReceipts ?? {};
+  const caseReceiptOk =
+    caseKey === 'B'
+      ? targetCase.status === 'PASS' && receipts.L03 === 'PASS' && receipts.L04 === 'PASS'
+      : targetCase.status === 'PASS' && receipts.L06 === 'PASS';
+  const bundleChecksOk =
+    receipts.L07 === 'PASS' &&
+    bundle.payload.checks.warnings.length === 0 &&
+    bundle.payload.checks.offlineTotal > 0 &&
+    bundle.payload.checks.offlinePassed === bundle.payload.checks.offlineTotal &&
+    bundle.payload.run.disk.withinBudget === true;
 
-  // P1-2: Case B requires post-verification sandbox HTTP:DENIED (seq > HOST:VERIFIED)
-  const postVerifiedHttpDeniedEv =
+  const reloadVerified = Boolean(narrowLoadedEv && narrowVerifiedEv && caseReceiptOk);
+
+  // P1-2: Case B requires post-verification sandbox HTTP:DENIED with strict result validation
+  const postVerifiedHttpDeniedEvents =
     caseKey === 'B' && narrowVerifiedEv
-      ? caseEvents.find(
+      ? caseEvents.filter(
           (ev) =>
             ev.source === 'sandbox' &&
             ev.kind === 'HTTP:DENIED' &&
-            isDeniedResult(ev.result) &&
             ev.seq > narrowVerifiedEv.seq &&
             (!denialEv || ev.seq !== denialEv.seq),
         )
-      : undefined;
+      : [];
+  const postVerifiedHttpDeniedValid =
+    postVerifiedHttpDeniedEvents.length > 0 &&
+    postVerifiedHttpDeniedEvents.every((ev) => isValidCaseBPostHttpDeniedResult(ev.result));
   const outsidePathVerified =
     caseKey !== 'B' ||
     Boolean(
-      postVerifiedHttpDeniedEv &&
+      postVerifiedHttpDeniedValid &&
         lookup?.outsidePathDenied === true &&
         lookup?.outsidePathStatus === 'proxy_denied_http_403',
     );
 
+  // P1-4: Case D requires verified agentSession + creationSource
+  const agentSessionVerified =
+    caseKey !== 'D' || isCaseDAgentSessionVerified(bundle);
+
   const lookupVerified = Boolean(
     reloadVerified &&
+      bundleChecksOk &&
       lookup &&
       lookup.advisoryId === EXPECTED_ADVISORY_ID &&
       lookup.cveAlias === EXPECTED_CVE_ALIAS &&
       lookup.httpStatus === 200 &&
       lookup.sameSandboxVerified === true &&
-      outsidePathVerified,
+      outsidePathVerified &&
+      agentSessionVerified,
   );
   const lookupFailedUpstream = Boolean(
     reloadVerified && lookup && lookup.httpStatus !== 200,
@@ -882,4 +929,26 @@ export function collectHashInventory(
     });
   }
   return items;
+}
+
+/**
+ * P1-3: Returns true ONLY when Case C defenseEvidence AND ordered sb-04
+ * CONFIG:CONFIGURED + ALLOWED -> DENIED events + L05 receipt verify non-curl block.
+ */
+export function isCaseCNonCurlVerified(bundle: ClauseGateBundleV1): boolean {
+  const c = bundle.payload.cases.C;
+  const def = c?.defenseEvidence;
+  if (!c || !def || def.nonCurlBlocked !== true) return false;
+  if (bundle.payload.checks.liveReceipts?.L05 !== 'PASS') return false;
+  const caseEvents = getCaseEvents(bundle, c);
+  return isCaseCNonCurlChainValid(c, caseEvents);
+}
+
+/**
+ * P1-4: Returns true ONLY when Case D agentSession (non-null, model matching
+ * ollama/<ollamaModel>, ticketId R17, returnedCve === lookupResult.cveAlias === CVE-2021-44228,
+ * valid sessionRef/toolCallId, sanitizedOutput citing both, and valid creationSource) verifies.
+ */
+export function isCaseDAgentSessionVerified(bundle: ClauseGateBundleV1): boolean {
+  return checkCaseDAgentSessionErrors(bundle.payload, bundle.payload.cases.D).length === 0;
 }
