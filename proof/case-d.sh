@@ -30,7 +30,11 @@ cleanup_d() {
   local rc=$?
   if [[ ${rc} -ne 0 && -n "${TRANSCRIPT_RAW:-}" && -f "${TRANSCRIPT_RAW}" ]]; then
     echo "--- Case D failure transcript (sanitized tail) ---" >&3
-    cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 100 "${TRANSCRIPT_RAW}" >&3
+    local tr_tail
+    tr_tail="$(mktemp)"
+    tr '\r' '\n' < "${TRANSCRIPT_RAW}" | tail -n 120 > "${tr_tail}"
+    cg_sanitize_transcript "${tr_tail}" /dev/fd/3 2>/dev/null || cat "${tr_tail}" >&3
+    rm -f "${tr_tail}"
     if [[ -f /tmp/openclaw-gateway.log ]]; then
       echo "--- OpenClaw gateway log (sanitized tail) ---" >&3
       local gw_tail
@@ -39,6 +43,22 @@ cleanup_d() {
       cg_sanitize_transcript "${gw_tail}" /dev/fd/3 2>/dev/null || cat "${gw_tail}" >&3
       rm -f "${gw_tail}"
     fi
+    if [[ -f "${OUT_DIR}/agent-raw-result.json" ]]; then
+      echo "--- Agent raw result summary ---" >&3
+      node --input-type=module -e '
+        import fs from "node:fs";
+        const s = fs.readFileSync(process.argv[1], "utf8").trim();
+        try {
+          const j = JSON.parse(s);
+          console.log(JSON.stringify({ keys: Object.keys(j), status: j.status, error: j.error, ok: j.ok, hasReply: Boolean(j.reply || j.text || j.payloads) }));
+        } catch {
+          console.log("non-json len=" + s.length + " head=" + s.slice(0, 300));
+        }
+      ' "${OUT_DIR}/agent-raw-result.json" >&3 2>/dev/null || true
+    fi
+  fi
+  if [[ -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
+    openshell sandbox delete "$(cat "${OUT_DIR}/detected-sandbox-name.txt")" 2>/dev/null || true
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
   [[ -n "${WATCHER_PID}" ]] && kill "${WATCHER_PID}" 2>/dev/null || true
@@ -67,16 +87,20 @@ TRANSCRIPT_RAW="$(mktemp)"
   cg_disk_checkpoint "${OUT_DIR}/disk-checkpoints.jsonl" "post_openclaw_install"
 
   echo "=== Case D.2: Install Ollama and pull ${OLLAMA_MODEL} ==="
-  curl -fsSL https://ollama.com/install.sh | sh
+  curl -fsSL https://ollama.com/install.sh | sh > /tmp/ollama-install.log 2>&1 || { tail -n 40 /tmp/ollama-install.log; exit 1; }
+  echo "OLLAMA_INSTALL=OK"
 
-  OLLAMA_HOST="127.0.0.1:11434" OLLAMA_NUM_PARALLEL=1 nohup ollama serve > /tmp/ollama.log 2>&1 &
-  OLLAMA_PID=$!
-  for _ in $(seq 1 30); do
-    if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-      break
-    fi
-    sleep 1
-  done
+  if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    OLLAMA_HOST="127.0.0.1:11434" OLLAMA_NUM_PARALLEL=1 nohup ollama serve > /tmp/ollama.log 2>&1 &
+    OLLAMA_PID=$!
+    for _ in $(seq 1 30); do
+      if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+  fi
+  curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
 
   # Verify Ollama manifest SHA-256 live against registry before/after pull
   MANIFEST_SHA="$(curl -fsSL -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
@@ -86,7 +110,8 @@ TRANSCRIPT_RAW="$(mktemp)"
     echo "WARNING: Ollama manifest SHA changed (${MANIFEST_SHA} != ${EXPECTED_OLLAMA_MANIFEST_SHA256})"
   fi
 
-  ollama pull "${OLLAMA_MODEL}"
+  ollama pull "${OLLAMA_MODEL}" > /tmp/ollama-pull.log 2>&1 || { tr '\r' '\n' < /tmp/ollama-pull.log | tail -n 30; exit 1; }
+  echo "OLLAMA_PULL=OK"
   cg_disk_checkpoint "${OUT_DIR}/disk-checkpoints.jsonl" "post_ollama_pull"
 
   echo "=== Case D.3: Configure isolated OpenClaw Gateway (loopback, native /api/chat, exec-only) ==="
