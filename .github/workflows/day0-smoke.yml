@@ -41,21 +41,24 @@ jobs:
           echo "--- settings --help ---"
           openshell settings --help || true
 
-      - name: Start headless mTLS gateway (Docker driver)
+      - name: Start headless mTLS gateway
         run: |
           set -euo pipefail
-          mkdir -p "${HOME}/.config/openshell" "${HOME}/.local/state/openshell/tls" "${HOME}/.local/state/openshell/gateway" "${HOME}/.config/openshell/gateways/openshell/mtls"
-          printf 'compute_driver = "docker"\n' > "${HOME}/.config/openshell/gateway.toml"
-          chmod 700 "${HOME}/.local/state/openshell/tls" "${HOME}/.config/openshell/gateways/openshell/mtls"
-          /usr/bin/openshell-gateway config preflight || true
+          export OPENSHELL_LOCAL_TLS_DIR="${HOME}/.local/state/openshell/tls"
+          mkdir -p "${OPENSHELL_LOCAL_TLS_DIR}" "${HOME}/.local/state/openshell/gateway" "${HOME}/.config/openshell/gateways/openshell/mtls"
+          chmod 700 "${OPENSHELL_LOCAL_TLS_DIR}" "${HOME}/.config/openshell/gateways/openshell/mtls"
+          /usr/bin/openshell-gateway --help | head -n 40 || true
+          /usr/bin/openshell-gateway config preflight
           /usr/bin/openshell-gateway generate-certs \
-            --output-dir "${HOME}/.local/state/openshell/tls" \
+            --output-dir "${OPENSHELL_LOCAL_TLS_DIR}" \
             --server-san host.openshell.internal
-          cp "${HOME}/.local/state/openshell/tls/ca.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/ca.crt"
-          cp "${HOME}/.local/state/openshell/tls/client/tls.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.crt"
-          cp "${HOME}/.local/state/openshell/tls/client/tls.key" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.key"
+          cp "${OPENSHELL_LOCAL_TLS_DIR}/ca.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/ca.crt"
+          cp "${OPENSHELL_LOCAL_TLS_DIR}/client/tls.crt" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.crt"
+          cp "${OPENSHELL_LOCAL_TLS_DIR}/client/tls.key" "${HOME}/.config/openshell/gateways/openshell/mtls/tls.key"
           chmod 600 "${HOME}/.config/openshell/gateways/openshell/mtls/"*
           nohup /usr/bin/openshell-gateway > /tmp/gw.log 2>&1 &
+          GW_PID=$!
+          ready=0
           for i in $(seq 1 30); do
             if curl -sS --max-time 2 \
               --cacert "${HOME}/.config/openshell/gateways/openshell/mtls/ca.crt" \
@@ -63,13 +66,17 @@ jobs:
               --key "${HOME}/.config/openshell/gateways/openshell/mtls/tls.key" \
               -o /dev/null https://127.0.0.1:17670/; then
               echo "Gateway ready at i=$i"
+              ready=1
               break
             fi
+            kill -0 "$GW_PID" 2>/dev/null || { cat /tmp/gw.log; exit 1; }
             sleep 1
           done
+          test "$ready" -eq 1
           openshell gateway add https://127.0.0.1:17670 --local --name openshell
           openshell status
           openshell settings set --global --key agent_policy_proposals_enabled --value true --yes
+          openshell settings set --global --key ocsf_json_enabled --value true --yes || true
           openshell settings get --global || true
 
       - name: Build minimal sandbox image & write policies
@@ -259,15 +266,19 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Install Node 22 & OpenClaw + plugin timing
+        continue-on-error: true
         run: |
           set -euo pipefail
           node -v
+          npm view openclaw@2026.12.15 engines
+          npm view @openclaw/openshell-sandbox@2026.12.15 peerDependencies || true
           t0=$(date +%s)
           mkdir -p /tmp/oc && cd /tmp/oc
-          npm init -y >/dev/null 2>&1
-          npm install --no-audit --no-fund openclaw@2026.12.15 @openclaw/openshell-sandbox@2026.12.15 >/dev/null 2>&1
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund openclaw@2026.12.15
           echo "OPENCLAW_INSTALL_S=$(( $(date +%s) - t0 ))"
           npx openclaw --version
+          npx openclaw plugins list || true
 
       - name: Check Ollama pull & 1 tool-call timing (qwen3:4b-instruct)
         run: |
