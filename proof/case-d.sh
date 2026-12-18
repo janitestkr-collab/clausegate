@@ -93,60 +93,71 @@ TRANSCRIPT_RAW="$(mktemp)"
   openshell settings set --global --key proposal_approval_mode --value manual --yes
   GW_TOKEN="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   mkdir -p "${OPENCLAW_HOME_DIR}/.openclaw"
-  cat > "${OPENCLAW_HOME_DIR}/.openclaw/openclaw.json" <<EOF
-{
-  "gateway": {
-    "mode": "local",
-    "bind": "loopback",
-    "auth": {
-      "mode": "token",
-      "token": "${GW_TOKEN}"
-    }
-  },
-  "models": {
-    "providers": {
-      "ollama": {
-        "baseUrl": "http://127.0.0.1:11434",
-        "api": "ollama",
-        "apiKey": "ollama-local"
-      }
-    }
-  },
-  "tools": {
-    "allow": ["exec"],
-    "exec": {
-      "host": "sandbox",
-      "elevated": { "enabled": false }
-    }
-  },
-  "agents": {
-    "defaults": {
-      "workspace": "${AGENT_WORK_DIR}",
-      "sandbox": {
-        "mode": "all",
-        "backend": "openshell",
-        "scope": "session",
-        "workspaceAccess": "rw"
-      }
-    }
-  },
-  "plugins": {
-    "entries": {
-      "openshell": {
-        "enabled": true,
-        "config": {
-          "mode": "remote",
-          "workspace": "default",
-          "from": "${CG_IMAGE_TAG}",
-          "policy": "${POLICY_DIR}/base.yaml",
-          "providers": [],
-          "autoProviders": false
-        }
-      }
-    }
-  }
-}
-EOF
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const cfgPath = process.argv[1];
+    const [gwToken, agentWs, imageTag, policyPath, modelId] = process.argv.slice(2);
+    const existing = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {};
+    const merged = {
+      ...existing,
+      gateway: {
+        ...(existing.gateway || {}),
+        mode: "local",
+        bind: "loopback",
+        auth: { mode: "token", token: gwToken },
+      },
+      models: {
+        ...(existing.models || {}),
+        providers: {
+          ...((existing.models && existing.models.providers) || {}),
+          ollama: {
+            baseUrl: "http://127.0.0.1:11434",
+            api: "ollama",
+            apiKey: "ollama-local",
+            timeoutSeconds: 600,
+            models: [{ id: modelId, name: modelId, params: { keep_alive: "10m" } }],
+          },
+        },
+      },
+      tools: {
+        ...(existing.tools || {}),
+        allow: ["exec"],
+        exec: { host: "sandbox", elevated: { enabled: false } },
+      },
+      agents: {
+        ...(existing.agents || {}),
+        defaults: {
+          ...((existing.agents && existing.agents.defaults) || {}),
+          workspace: agentWs,
+          sandbox: {
+            mode: "all",
+            backend: "openshell",
+            scope: "session",
+            workspaceAccess: "rw",
+          },
+        },
+      },
+      plugins: {
+        ...(existing.plugins || {}),
+        entries: {
+          ...((existing.plugins && existing.plugins.entries) || {}),
+          openshell: {
+            enabled: true,
+            config: {
+              mode: "remote",
+              gateway: "openshell",
+              workspace: "default",
+              from: imageTag,
+              policy: policyPath,
+              providers: [],
+              autoProviders: false,
+            },
+          },
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+  ' "${OPENCLAW_HOME_DIR}/.openclaw/openclaw.json" "${GW_TOKEN}" "${AGENT_WORK_DIR}" "${CG_IMAGE_TAG}" "${POLICY_DIR}/base.yaml" "${OLLAMA_MODEL}"
   chmod 600 "${OPENCLAW_HOME_DIR}/.openclaw/openclaw.json"
 
   openclaw config validate
@@ -229,7 +240,7 @@ EOF
   # Clean up plugin sandbox immediately after completion
   if [[ -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
     SANDBOX_D_NAME="$(cat "${OUT_DIR}/detected-sandbox-name.txt")"
-    openshell sandbox delete "${SANDBOX_D_NAME}" --yes || true
+    openshell sandbox delete "${SANDBOX_D_NAME}" || true
   fi
 
   # Extract sanitized agent session record (strip prompt/body/tokens, keep model, pseudonymized session, toolCallId, R17 + CVE)

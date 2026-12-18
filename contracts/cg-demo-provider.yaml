@@ -5,7 +5,7 @@
 id: cg-demo
 display_name: ClauseGate Demo Provider
 description: Synthetic bearer credential placeholder proof profile for ClauseGate Case C
-category: custom
+category: other
 credentials:
   - name: demo_token
     description: Synthetic ephemeral bearer token for placeholder verification

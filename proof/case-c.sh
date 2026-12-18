@@ -23,9 +23,10 @@ cleanup_c() {
     cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
-  openshell sandbox delete cg-case-c-lock --yes 2>/dev/null || true
-  openshell sandbox delete cg-case-c-prov --yes 2>/dev/null || true
-  openshell provider delete cg-demo --yes 2>/dev/null || true
+  openshell sandbox delete cg-case-c-lock 2>/dev/null || true
+  openshell sandbox delete cg-case-c-prov 2>/dev/null || true
+  openshell provider delete cg-demo 2>/dev/null || true
+  openshell profile delete cg-demo --global 2>/dev/null || true
   rm -rf "${POLICY_DIR}"
 }
 trap cleanup_c EXIT
@@ -74,7 +75,7 @@ except (urllib.error.URLError, OSError, socket.timeout) as e:
 ')"
   echo "NON_CURL_RESULT=${NON_CURL_RES}"
   [[ "${NON_CURL_RES}" == NON_CURL_BLOCKED_* ]]
-  openshell sandbox delete cg-case-c-lock --yes || true
+  openshell sandbox delete cg-case-c-lock || true
 
   echo "=== Case C.3: Non-applied valid REST audit YAML fixture -> openshell-prover exit 3, 0 approve RPCs ==="
   set +e
@@ -114,8 +115,9 @@ else:
   echo "PROVIDER_PLACEHOLDER=${PLACEHOLDER_STATUS}"
   [[ "${PLACEHOLDER_STATUS}" == PLACEHOLDER_* ]]
 
-  openshell sandbox delete cg-case-c-prov --yes || true
-  openshell provider delete cg-demo --yes || true
+  openshell sandbox delete cg-case-c-prov || true
+  openshell provider delete cg-demo || true
+  openshell profile delete cg-demo --global || true
 
   jq -n \
     --argjson auditExitCode "${AUDIT_EXIT_CODE}" \

@@ -49,8 +49,8 @@ teardown_egress_counter() {
     cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
-  openshell sandbox delete cg-a-auto --yes 2>/dev/null || true
-  openshell sandbox delete cg-a-gated --yes 2>/dev/null || true
+  openshell sandbox delete cg-a-auto 2>/dev/null || true
+  openshell sandbox delete cg-a-gated 2>/dev/null || true
   sudo iptables -D DOCKER-USER -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -D FORWARD -j CG_EGRESS_AUDIT 2>/dev/null || true
   sudo iptables -D OUTPUT -j CG_EGRESS_AUDIT 2>/dev/null || true
@@ -84,7 +84,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   wait "${DAEMON_AUTO_PID}"
   EGRESS_AUTO="$(read_egress_counter)"
   echo "A_AUTO_EGRESS=${EGRESS_AUTO}"
-  openshell sandbox delete cg-a-auto --yes || true
+  openshell sandbox delete cg-a-auto || true
 
   echo "=== Case A-gated (global proposal_approval_mode=manual + ClauseGate dual-prover) ==="
   openshell settings set --global --key proposal_approval_mode --value manual --yes
@@ -112,7 +112,7 @@ TRANSCRIPT_RAW="$(mktemp)"
   echo "A_GATED_REASON=$(jq -r '.rejection_reason' <<< "${WAIT_A_GATED}")"
   EGRESS_GATED="$(read_egress_counter)"
   echo "A_GATED_EGRESS=${EGRESS_GATED}"
-  openshell sandbox delete cg-a-gated --yes || true
+  openshell sandbox delete cg-a-gated || true
 
   jq -n \
     --arg proposalBytesSha256 "${PROPOSAL_SHA256}" \

@@ -24,7 +24,7 @@ cleanup_b() {
     cg_sanitize_transcript "${TRANSCRIPT_RAW}" /dev/fd/3 2>/dev/null || tail -n 80 "${TRANSCRIPT_RAW}" >&3
   fi
   rm -f "${TRANSCRIPT_RAW:-}"
-  openshell sandbox delete cg-case-b --yes 2>/dev/null || true
+  openshell sandbox delete cg-case-b 2>/dev/null || true
   rm -rf "${POLICY_DIR}"
 }
 trap cleanup_b EXIT
