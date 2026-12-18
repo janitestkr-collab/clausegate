@@ -45,6 +45,16 @@ cleanup_d() {
       cg_sanitize_transcript "${gw_tail}" /dev/fd/3 2>/dev/null || echo "[Gateway log sanitization failed; raw output omitted]" >&3
       rm -f "${gw_tail}"
     fi
+    echo "--- Host memory & Ollama status (sanitized) ---" >&3
+    free -m >&3 2>/dev/null || true
+    ollama ps >&3 2>/dev/null || true
+    if [[ -f /tmp/ollama.log ]]; then
+      local ol_tail
+      ol_tail="$(mktemp)"
+      tail -n 40 /tmp/ollama.log > "${ol_tail}"
+      cg_sanitize_transcript "${ol_tail}" /dev/fd/3 2>/dev/null || echo "[Ollama log sanitization failed; raw output omitted]" >&3
+      rm -f "${ol_tail}"
+    fi
   fi
   if [[ -f "${OUT_DIR}/detected-sandbox-name.txt" ]]; then
     openshell sandbox delete "$(cat "${OUT_DIR}/detected-sandbox-name.txt")" 2>/dev/null || true
@@ -114,17 +124,34 @@ TRANSCRIPT_RAW="$(mktemp)"
   curl -fsSL https://ollama.com/install.sh | sh > /tmp/ollama-install.log 2>&1 || { echo "FAIL: ollama install failed"; exit 1; }
   echo "OLLAMA_INSTALL=OK"
 
-  if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-    OLLAMA_HOST="127.0.0.1:11434" OLLAMA_NUM_PARALLEL=1 nohup ollama serve > /tmp/ollama.log 2>&1 &
-    OLLAMA_PID=$!
-    for _ in $(seq 1 30); do
-      if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-        break
-      fi
-      sleep 1
-    done
+  # Stop installer-managed systemd ollama.service so Ollama runs with bounded context & q8_0 KV cache (avoids 256K/32K f16 swap thrash on 7 GB CI runners; stage2 spec §5.3)
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl stop ollama 2>/dev/null || true
+    sudo systemctl disable ollama 2>/dev/null || true
   fi
+  for _ in $(seq 1 15); do
+    if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+  OLLAMA_HOST="127.0.0.1:11434" \
+  OLLAMA_NUM_PARALLEL=1 \
+  OLLAMA_MAX_LOADED_MODELS=1 \
+  OLLAMA_CONTEXT_LENGTH=16384 \
+  OLLAMA_FLASH_ATTENTION=1 \
+  OLLAMA_KV_CACHE_TYPE=q8_0 \
+  OLLAMA_KEEP_ALIVE=10m \
+  nohup ollama serve > /tmp/ollama.log 2>&1 &
+  OLLAMA_PID=$!
+  for _ in $(seq 1 30); do
+    if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
   curl -fsS http://127.0.0.1:11434/api/tags >/dev/null
+  echo "HOST_RESOURCES cpus=$(nproc) mem=$(free -m | awk '/Mem:/{print $2"MB_total/"$7"MB_avail"}')"
 
   # P1-4: Strict Ollama manifest SHA-256 verification (fail on mismatch; no warning pass-through)
   MANIFEST_SHA="$(curl -fsSL -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
@@ -165,7 +192,7 @@ TRANSCRIPT_RAW="$(mktemp)"
             api: "ollama",
             apiKey: "ollama-local",
             timeoutSeconds: 780,
-            models: [{ id: modelId, name: modelId, params: { keep_alive: "10m" } }],
+            models: [{ id: modelId, name: modelId, contextWindow: 16384, maxTokens: 1024, params: { keep_alive: "10m", num_ctx: 16384 } }],
           },
         },
       },
