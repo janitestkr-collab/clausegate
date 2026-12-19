@@ -385,6 +385,14 @@ async function run() {
       networkRequestLog.push(p.request.url);
     });
 
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: "window.__studioCsp=[]; document.addEventListener('securitypolicyviolation', e=>window.__studioCsp.push(e.violatedDirective))",
+    });
+    await cdp.send('Log.enable');
+    cdp.on('Log.entryAdded', ({entry}) => {
+      if (entry.level === 'error') consoleErrors.push(entry.text);
+    });
+
     // === PART 1: Unstaged / Missing Default Bundle (T56) ===
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1440,
@@ -513,6 +521,58 @@ async function run() {
           Buffer.from(shot.data, 'base64'),
         );
       }
+      networkRequestLog = [];
+      await cdp.evalJs(`document.querySelector('[data-action="studio-toggle"]').click()`);
+      await waitForSelector(cdp, '.studio');
+      if (!SKIP_SCREENSHOTS) {
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(path.join(SHOTS_DIR, vp.name + '-studio.png'), Buffer.from(shot.data, 'base64'));
+      }
+      const checks = await cdp.evalJs(`(async () => {
+        const get = selector => document.querySelector(selector);
+        const set = (input, value) => { input.value = value; input.dispatchEvent(new Event('input')); };
+        const state = () => get('.studio-verdict').dataset.state;
+        const preset = get('.studio-heading select');
+        const initial = state();
+        set(preset, 'Multi-Service Incident Ops');
+        const ops = get('.studio-verdict code').textContent;
+        set(preset, 'Package Release Audit');
+        const yaml = get('.studio pre').textContent;
+        const toggle = get('.studio-rule input');
+        toggle.click();
+        const disabled = state();
+        toggle.click();
+        get('[data-action=add-rule]').click();
+        const review = state();
+        const conflict = get('.studio-issues').textContent;
+        set(get('.studio-rule:last-child select'), 'deny');
+        const blocked = state();
+        const overflow = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          ...Array.from(document.querySelectorAll('.studio input, .studio select, .studio button'),
+            el => el.getBoundingClientRect().right - innerWidth));
+        get('.studio-rule:last-child [data-action=remove-rule]').click();
+        set(get('.studio-fields input'), 'viewer');
+        const role = state();
+        set(get('.studio-fields input'), 'auditor');
+        let copy = '';
+        Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => { copy = text; }}});
+        get('[data-action=copy-policy]').click();
+        await Promise.resolve();
+        return { initial, ops, disabled, review, blocked, role, overflow,
+          conflict: conflict.includes('shadows'), copied: copy === yaml && yaml.includes('registry.npmjs.org'),
+          csp: window.__studioCsp };
+      })()`);
+      assert.deepEqual(checks, { initial: 'allow', ops: 'incident_status', disabled: 'deny', review: 'escalate',
+        blocked: 'deny', role: 'deny', overflow: 0, conflict: true, copied: true, csp: [] }, vp.name + JSON.stringify(checks));
+      assert.equal(networkRequestLog.length, 0, 'Studio must stay offline');
+      if (vp.width === 1440) {
+        await cdp.send('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: tmpWork});
+        await cdp.evalJs(`document.querySelector('[data-action=save-policy]').click()`);
+        const file = path.join(tmpWork, 'policy.yaml');
+        for (let i = 0; i < 40 && !fs.existsSync(file); i++) await sleep(50);
+        assert.equal(fs.readFileSync(file, 'utf8'), await cdp.evalJs("document.querySelector('.studio pre').textContent"));
+      }
+      console.log(vp.name, 'Studio PASS, overflow', checks.overflow);
     }
 
     // === PART 3: Full Interactive Workflow (1440x900) ===

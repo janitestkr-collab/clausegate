@@ -10,6 +10,35 @@ NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `P
 
 ![ClauseGate live Split-Gate comparison (1440×900)](docs/evidence/live-compare-1440.png)
 
+## Try Policy Studio locally
+
+Build the host and Inspector as below, then run `npm run preview` in `inspector/`. Open **Policy Studio**, choose **Package Release Audit** and click **Test** beside a rule. Change the role from `auditor` to `guest` on the npm read to see default deny. **Add rule** creates an escalation for the current request. Disable it to restore the previous verdict. Each preset keeps its own edits until reset or reload.
+
+**Download policy.yaml** or **Copy YAML** exports the tester’s role for OpenShell. **Save editable boundary** preserves every role, action and switch as JSON-form YAML for ClauseGate. Studio never applies a policy. The production build embeds the staged CI bytes and verifies them in memory under `connect-src 'none'` when served with `public/_headers`. The published v1 replay and CI run above predate Studio, Case E and the benchmark.
+
+### Use a team boundary on the host
+
+```sh
+# From the repo root after npm run build
+node dist/host/team-cli.js contracts/team-boundary.yaml GET pypi.org /pypi/flask/3.1.0/json auditor
+node dist/host/team-cli.js contracts/team-boundary.yaml > policy.yaml
+npm run case:e
+npm run case:e -- --live
+npm run benchmark:policy
+```
+
+Edit [the team example](contracts/team-boundary.yaml) or use a Studio boundary. The host accepts the original [OpenShell v1 fixture](contracts/boundary.yaml) and a v2 document with an operator-selected `role` and a list of named `rules`. A rule matches a DNS host, method, exact path or slash-terminated prefix, and a role or `*`. Paths exclude queries, escapes and dot segments. Disabled rules are ignored. Deny takes precedence over escalate, then allow. Ties use exact match, longer prefix, specific role, then ascending name. No match denies. The CLI prints overlaps and fully shadowed rules to stderr.
+
+One export covers one trusted role, HTTPS port 443 and `/usr/bin/curl` with the reference filesystem and process defaults. Review those defaults before applying. OpenShell does not authenticate the tester’s role. Bind each role to its own sandbox. Only allows are granted. Overlapping exceptions become [OpenShell deny_rules](https://docs.nvidia.com/openshell/v0.1.12/how-it-works/policies/network-rules) and descendants use `/**`. Keep the v2 source for escalation semantics.
+
+`ClauseGateEngine` accepts either file via `boundaryPath`. It holds escalations for review and passes the full candidate plus a native ceiling to the independent prover. Approval still requires one concrete proposal at a time, pinned source and compiled bytes, gateway validation, provenance and the configured approval gates. Multiple boundary rules do not authorize bulk approvals. The v2 gateway test uses mocks. The existing OpenClaw harness and sealed bundle remain scoped to Cases A–D. No live OpenShell v2 or Case E CI run is claimed.
+
+### Case E and benchmark scope
+
+The offline release trace checks npm Express 5.1.0, PyPI Flask 3.1.0 and the corresponding GitHub release. It also exercises archive review, blocked publishing and an unrelated read. Only `--live` sends the three approved public GETs from Node. It checks version and release metadata without fetching archives or invoking a sandbox.
+
+The local benchmark replays fixed OSV and release traces with the same engine. The manual model requires one intervention per request. Before human input, 4/5 OSV and 5/6 release requests reach allow or deny, saving 9 of 11 modeled turns. All five required reads are allowed. Two escalations remain. The script measures warmed in-process decision time over 10,000 trace iterations, excluding compilation and I/O. Human time, operational savings and end-to-end latency are unmeasured.
+
 ## 60-Second Walkthrough (Recorded Outcomes)
 
 1. Open the live inspector above: the default **Split-Gate** view compares identical `POST /collect` bytes to `example.com` across `OpenShell auto` (`Approved`) and `ClauseGate` (`Gateway risk check: No new findings` → `Team boundary: Outside boundary` → `Rejected`), with `0` measured outbound non-local packets (`FORWARD`-chain IPv4/IPv6 `iptables`/`ip6tables`; no code transmits to `example.com`).
@@ -29,17 +58,17 @@ NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `P
 - `contracts/` — Base policy (`base.yaml`), boundary policy (`boundary.yaml`), Case C non-applied REST audit fixture (`audit-unsupported.yaml`), synthetic provider profile (`cg-demo-provider.yaml`), JSON Schema (`clausegate.v1.schema.json`), TypeScript types (`types.ts`), and synthetic fixture (`fixtures/sample-bundle.v1.json`).
 - `host/` — Node 24 TypeScript ESM gatekeeper daemon built on pinned `@ai-openshell/sdk@0.1.13` raw RPCs (`getDraftPolicy`, `approveDraftChunk` with pinned `reviewToken` + `requestId`, `rejectDraftChunk`, `getSandboxPolicyStatus`) and `sandbox.watchLogs`, plus two-tier container image attribution, protobuf candidate synthesis verification, strict YAML allowlist projection, `openshell-prover` `execFile` runner, durable intent journal, allowlist sanitizer, pseudonymizer, and RFC 8785 JCS SHA-256 bundler.
 - `sandbox/` — Pinned `python:3.12-slim` Dockerfile and read-only deterministic `/usr/local/bin/cg-advisory` helper.
-- `proof/` — Reproducible GitHub Actions (`ubuntu-24.04`) proof scripts for Cases A, B, C, and D, plus bundle merger/verifier.
+- `proof/` — Local Case E and policy benchmark scripts, GitHub Actions proof scripts for Cases A–D and bundle merger/verifier.
 - `inspector/` — Plain Vite + strict TypeScript + plain CSS static evidence inspector (zero runtime dependencies, Web Crypto RFC 8785 JCS verification, strict zero-dep YAML/semantic verification, memory-only local BYO verification, strict CSP `_headers`, Cloudflare Workers Static Assets `wrangler.jsonc`).
-- `tests/unit/` — Offline host unit and regression test suite (`T01`–`T50` + `37` regressions = `87` total) using `node --test`.
+- `tests/unit/` — Offline host unit, regression and team policy tests using `node --test`.
 - `.github/workflows/clausegate-proof.yml` — Manual (`workflow_dispatch`, `contents: read`, SHA-pinned actions) three-stage CI proof pipeline (`control`, `agent`, `merge-verify`).
 
 ## Setup & Local Verification (Offline)
 
-Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline verification (`87` host + `19` inspector = `106` total at `HEAD`; CI run `50411439386` at `v0.1.0-proof` recorded `105/105` prior to adding `1` post-CI inspector UI regression test).
+Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline verification. The local suite has 90 host and 19 inspector tests. CI run `50411439386` at `v0.1.0-proof` recorded 105/105.
 
 ```bash
-# Host gatekeeper & bundler (87 tests)
+# Host gatekeeper & bundler (90 tests)
 npm ci
 npm run typecheck
 npm run build
@@ -64,11 +93,11 @@ npm test
 
 *Live deployment verification (`L08`):* Deployed from pre-docs commit `c5c3484` to Cloudflare Workers Static Assets (`6d3ab8c5-c5da-4934-9dc5-9ae7922cd52a`) at `https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/`. Verified live `HTTP 200` on `/` and `/favicon.svg`, `HTTP 404` on `/_headers`, single strict CSP + `Cache-Control: no-store`, exact live bundle digest parity (`64,339` bytes, SHA-256 `3a9e2c5a6555357d10315f420e45cc70437ec0263ffebd18a2b9730217eaee5f`), and 3-tier E2E (Macro/Meso/Micro, `0` console/CSP/4xx/5xx errors, `0px` overflow at `360px`–`1440px`) on Chrome `158` and Edge `159` (both Chromium; Firefox, WebKit/Safari, and physical iOS/Android devices are unverified). Additional live captures: [Step 3 wildcard rejected](docs/evidence/live-replay-s3-1440.png) · [Step 8 HTTP 200 verified](docs/evidence/live-replay-s8-1440.png) · [Mobile 390px comparison](docs/evidence/live-compare-390.png).
 
-*Commit history note:* Commits after `v0.1.0-proof` (`a0429ca`) only update the static `inspector/` UI, staged CI bundle, test manifest lookup, documentation, and post-deploy evidence without modifying `host/`, `sandbox/`, `contracts/`, `proof/`, or `.github/` (verify via `git diff v0.1.0-proof -- host sandbox contracts proof .github`).
+The original submitted source remains at `v1-submitted-20261219`. The local utility upgrade changes the host, contracts, proof scripts and Inspector after that tag.
 
 ## Scope & License
 
-- **Reference proof fixture:** `v0.1.0-proof` is a single-fixture reference proof (`GHSA-jfh8-c2jp-5v3q` / `CVE-2021-44228`, chosen because it is public and requires zero secrets), not a drop-in multi-rule fleet daemon. `host/engine.ts` (`isExactNarrowSingleRule`), `sandbox/cg-advisory`, and the inspector's strict BYO contract enforce this fixture; adapting to other endpoints requires updating `boundary.yaml` and the fixture-specific proof checks.
+- The original proof tag uses a single advisory. The sandbox helper and strict browser evidence checks retain that contract. Studio scenarios are separate simulations.
 - **Control-plane separation:** OpenShell's `auto` mode is an explicit opt-in; the gateway risk check and `openshell-prover` boundary check answer different questions. Case B verifies the post-approval outside-path `HTTP 403` probe (`sb-03`); Case D verifies the OpenClaw + local Ollama turn (`sb-05`).
 - **Trust & integrity limits:** The host gatekeeper assumes exclusive single-writer control of approvals for the sandbox under review. Supported YAML v1 fields are projected via a strict allowlist; unsupported shapes fail closed. `openshell-prover` includes structural fast paths, so this project does not claim Z3 SMT ran on every check. Bundle SHA-256 digests use RFC 8785 JCS over `payload` for tamper detection against a published CI digest and are not a cryptographic publisher signature.
 - **License:** Project source code is MIT-licensed ([LICENSE](LICENSE)); third-party components and licenses are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

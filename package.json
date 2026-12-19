@@ -11,6 +11,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/tests/unit/*.test.js",
+    "benchmark:policy": "npm run build && node proof/benchmark-policy.mjs",
+    "case:e": "npm run build && node proof/case-e.mjs",
     "verify-fixture": "npm run build && node dist/host/cli.js verify-bundle contracts/fixtures/sample-bundle.v1.json"
   },
   "dependencies": {

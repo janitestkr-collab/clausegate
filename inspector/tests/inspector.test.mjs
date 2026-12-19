@@ -348,7 +348,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       .filter((l) => l.trim().toLowerCase().startsWith('content-security-policy:'));
     assert.equal(cspLines.length, 1, 'Must emit exactly one CSP header');
     assert.ok(cspLines[0].includes("default-src 'none'"));
-    assert.ok(cspLines[0].includes("connect-src 'self'"));
+    assert.ok(cspLines[0].includes("connect-src 'none'"));
     assert.equal(cspLines[0].includes('unsafe-inline'), false);
     assert.ok(headersRaw.includes('Cache-Control: no-store'));
     assert.ok(headersRaw.includes('Referrer-Policy: no-referrer'));

@@ -1,0 +1,8 @@
+version: 2
+role: auditor
+rules:
+  - { name: npm_metadata, enabled: true, role: auditor, action: allow, host: registry.npmjs.org, method: GET, match: exact, path: /express/5.1.0 }
+  - { name: pypi_metadata, enabled: true, role: auditor, action: allow, host: pypi.org, method: GET, match: exact, path: /pypi/flask/3.1.0/json }
+  - { name: github_releases, enabled: true, role: auditor, action: allow, host: api.github.com, method: GET, match: prefix, path: /repos/pallets/flask/releases/tags/ }
+  - { name: review_archive, enabled: true, role: '*', action: escalate, host: registry.npmjs.org, method: GET, match: prefix, path: /express/-/ }
+  - { name: block_publish, enabled: true, role: '*', action: deny, host: registry.npmjs.org, method: PUT, match: exact, path: /express }

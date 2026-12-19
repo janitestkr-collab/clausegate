@@ -1,3 +1,4 @@
+import { readBoundary, proveBoundary } from './team-boundary.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { SandboxConfig, SandboxRef } from '@ai-openshell/sdk';
@@ -15,7 +16,6 @@ import type { LogStreamCollector } from './logs.js';
 import {
   compareSandboxPolicies,
   extractSanitizedRules,
-  parseYamlPolicyToPolicyLike,
   projectPolicyToYaml,
   verifyServerCandidateSynthesis,
   type PolicyLike,
@@ -27,10 +27,10 @@ import type { Pseudonymizer } from './sanitizer.js';
 export const EXACT_CLEAN_VALIDATION = 'prover: no new findings';
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 
-function isExactNarrowSingleRule(
+function narrowProposal(
   chunk: PolicyChunkLike,
-  boundaryPolicy: PolicyLike,
-): { ok: true } | { ok: false; reason: string } {
+  boundary: ReturnType<typeof readBoundary>,
+): { ok: true } | { ok: false; reason: string; review?: boolean } {
   const rule = chunk.proposedRule;
   if (!rule || !chunk.ruleName) {
     return { ok: false, reason: 'Missing ruleName or proposedRule' };
@@ -65,34 +65,21 @@ function isExactNarrowSingleRule(
     return { ok: false, reason: 'Wildcards are forbidden in auto-approved narrow rules' };
   }
 
-  // Match against the team boundary's single allowed rule shape
-  const boundaryRules = Object.values(boundaryPolicy.networkPolicies ?? {});
-  if (boundaryRules.length !== 1) {
-    return { ok: false, reason: `Expected single boundary rule, got ${boundaryRules.length}` };
-  }
-  const bRule = boundaryRules[0];
-  const bEp = bRule.endpoints?.[0];
-  const bAllow = bEp?.rules?.[0]?.allow;
-  const bBinaries = (bRule.binaries ?? []).map((b) => b.path);
-  const resolvedPort = ep.port && ep.port > 0 ? ep.port : (ep.ports?.[0] ?? 0);
-  const bPort = bEp?.port && bEp.port > 0 ? bEp.port : (bEp?.ports?.[0] ?? 0);
-
-  if (
-    !bEp ||
-    !bAllow ||
-    ep.host !== bEp.host ||
-    resolvedPort !== bPort ||
-    allow.method.toUpperCase() !== (bAllow.method ?? '').toUpperCase() ||
-    allow.path !== bAllow.path ||
-    bBinaries.length !== 1 ||
-    binaries[0].path !== bBinaries[0]
-  ) {
-    return {
-      ok: false,
-      reason: 'Proposed rule does not match the narrow single-rule team boundary shape',
+  const port = ep.port || ep.ports?.[0];
+  if (port !== 443 || ep.ports?.some(p => p !== port) || binaries[0].path !== '/usr/bin/curl')
+    return { ok: false, reason: 'Outside the curl/443 boundary' };
+  try {
+    const decision = boundary.decide({
+      role: boundary.role, host: ep.host, method: allow.method.toUpperCase(), path: allow.path,
+    });
+    if (decision.action !== 'allow') return {
+      ok: false, review: decision.action === 'escalate',
+      reason: [decision.action, decision.clause, decision.reason].filter(Boolean).join(' · '),
     };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
   }
-  return { ok: true };
 }
 
 export interface EngineOptions {
@@ -976,7 +963,22 @@ export class ClauseGateEngine {
     const candidateYamlSha256 = sha256Hex(Buffer.from(candidateYaml, 'utf8'));
 
     // §2.2 Step 3 & 4: Boundary prover execution (T26-T35)
-    const proverEval = await this.opts.prover.checkBoundary(candidateYaml, this.opts.boundaryPath);
+    let boundary, source, proverEval;
+    try {
+      source = await fs.readFile(this.opts.boundaryPath);
+      boundary = readBoundary(source.toString('utf8'));
+      if (boundary.native) {
+        const proposal = narrowProposal(chunk, boundary);
+        if (!proposal.ok && proposal.review) {
+          return this.buildResult({ sandbox, chunk, provenance, state: 'HOLD',
+            reason: proposal.reason, candidateYaml, candidateYamlSha256 });
+        }
+      }
+      proverEval = await proveBoundary(this.opts.prover, candidateYaml, this.opts.boundaryPath, boundary.native);
+    } catch (err) {
+      return this.buildResult({ sandbox, chunk, provenance, state: 'HOLD',
+        reason: 'Boundary unavailable: ' + (err as Error).message });
+    }
 
     if (proverEval.status === 'EXCEEDS_BOUNDARY') {
       // T27: Retain counterexample & reject with exact reason
@@ -1106,7 +1108,8 @@ export class ClauseGateEngine {
     // 3. Re-verify boundary YAML bytes & narrow single-rule shape against boundary
     const boundaryRecheckBytes = await fs.readFile(this.opts.boundaryPath);
     const boundaryRecheckSha = sha256Hex(boundaryRecheckBytes);
-    if (boundaryRecheckSha !== proverEval.boundarySha256) {
+    if (boundaryRecheckSha !== sha256Hex(source) ||
+        sha256Hex(boundary.native ? Buffer.from(boundary.native) : source) !== proverEval.boundarySha256) {
       return this.buildResult({
         sandbox,
         chunk,
@@ -1118,8 +1121,7 @@ export class ClauseGateEngine {
         candidateYamlSha256,
       });
     }
-    const boundaryPolicy = parseYamlPolicyToPolicyLike(boundaryRecheckBytes.toString('utf8'));
-    const shapeCheck = isExactNarrowSingleRule(chunk, boundaryPolicy);
+    const shapeCheck = narrowProposal(chunk, boundary);
     if (!shapeCheck.ok) {
       return this.buildResult({
         sandbox,
@@ -1279,7 +1281,7 @@ export class ClauseGateEngine {
         candidateYamlSha256,
       });
     }
-    const liveShapeCheck = isExactNarrowSingleRule(liveChunk, boundaryPolicy);
+    const liveShapeCheck = narrowProposal(liveChunk, boundary);
     if (!liveShapeCheck.ok) {
       return this.buildResult({
         sandbox,

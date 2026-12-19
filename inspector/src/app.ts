@@ -1,3 +1,4 @@
+import { createStudio } from './studio.js';
 import { PUBLISHED_BUNDLE, type PublishedBundleManifest } from './bundle-manifest.js';
 import {
   formatShortHash,
@@ -37,7 +38,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-type ViewMode = 'compare' | 'replay';
+type ViewMode = 'compare' | 'replay' | 'studio';
 type DiffTab = 'case-a' | 'case-b-narrow' | 'case-d-narrow' | 'case-b-boundary';
 
 interface ReplayMilestone {
@@ -57,13 +58,14 @@ const REPLAY_MILESTONES: readonly ReplayMilestone[] = [
 
 export interface InspectorOptions {
   manifest?: PublishedBundleManifest;
-  fetchFn?: typeof fetch;
+  evidence?: string;
 }
 
 export class ClauseGateInspector {
   private readonly root: HTMLElement;
   private readonly manifest: PublishedBundleManifest;
-  private readonly fetchFn: typeof fetch;
+  private readonly evidence: string;
+  private studio?: HTMLElement;
 
   private ciBundle: VerifiedBundleState | null = null;
   private activeBundle: VerifiedBundleState | null = null;
@@ -89,7 +91,7 @@ export class ClauseGateInspector {
   constructor(root: HTMLElement, options: InspectorOptions = {}) {
     this.root = root;
     this.manifest = options.manifest ?? PUBLISHED_BUNDLE;
-    this.fetchFn = options.fetchFn ?? window.fetch.bind(window);
+    this.evidence = options.evidence ?? __CI_EVIDENCE__;
 
     this.fileInput = el('input', 'sr-only');
     this.fileInput.type = 'file';
@@ -127,6 +129,7 @@ export class ClauseGateInspector {
 
   private bindKeyboardShortcuts(): void {
     window.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (this.mode === 'studio') return;
       if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
       const target = ev.target as HTMLElement | null;
       if (
@@ -225,16 +228,7 @@ export class ClauseGateInspector {
     }
 
     try {
-      const response = await this.fetchFn(this.manifest.url, {
-        method: 'GET',
-        cache: 'no-store',
-        credentials: 'same-origin',
-        referrerPolicy: 'no-referrer',
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const buf = await response.arrayBuffer();
+      const buf = new TextEncoder().encode(this.evidence).buffer;
       const verified = await verifyEvidenceBundle(buf, {
         origin: 'ci',
         expectedPublishedSha256: this.manifest.expectedSha256,
@@ -464,7 +458,20 @@ export class ClauseGateInspector {
     inner.appendChild(brand);
 
     const right = el('div', 'masthead-meta');
-    if (this.loading) {
+    if (!this.loading && this.activeBundle) {
+      const toggle = el('button', 'quiet-link studio-link', this.mode === 'studio' ? 'Compare' : 'Policy Studio');
+      toggle.type = 'button';
+      toggle.dataset.action = 'studio-toggle';
+      toggle.addEventListener('click', () => {
+        this.mode = this.mode === 'studio' ? 'compare' : 'studio';
+        this.render();
+        this.root.querySelector<HTMLElement>('#main-content')?.focus();
+      });
+      right.appendChild(toggle);
+    }
+    if (this.mode === 'studio') {
+      right.appendChild(el('span', 'masthead-source desktop-only', 'Local simulation'));
+    } else if (this.loading) {
       right.appendChild(el('span', 'masthead-source', 'Checking evidence…'));
     } else if (this.activeBundle) {
       right.appendChild(
@@ -1423,13 +1430,15 @@ export class ClauseGateInspector {
       main.id = 'main-content';
       main.tabIndex = -1;
 
-      if (this.mode === 'compare') {
+      if (this.mode === 'studio') {
+        main.appendChild(this.studio ??= createStudio());
+      } else if (this.mode === 'compare') {
         main.appendChild(this.buildCompareStage(this.activeBundle));
       } else {
         main.appendChild(this.buildReplayStage(this.activeBundle));
         this.mountedReplayBundle = this.activeBundle;
       }
-      main.appendChild(this.buildEvidenceDrawer(this.activeBundle));
+      if (this.mode !== 'studio') main.appendChild(this.buildEvidenceDrawer(this.activeBundle));
       this.root.appendChild(main);
     }
 
