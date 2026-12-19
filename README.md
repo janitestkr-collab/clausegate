@@ -12,6 +12,8 @@ NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `P
 
 ## Try Policy Studio locally
 
+![Package Release Audit in the live Policy Studio. Disabling npm_metadata drops required lookups from 3/3 to 2/3, flags Express 5.1.0 and leaves two allowed rules for the auditor.](docs/evidence/live-studio-1440.png)
+
 Build the host and Inspector as below, then run `npm run preview` in `inspector/`. Open **Policy Studio** and choose **Package Release Audit**. Set the role to `guest`, then click **Test** beside `npm_metadata`. Test changes only the method, host and path. The request stays denied until you enter `auditor`. Disable `npm_metadata` to see required lookups fall from **3/3 → 2/3** with Express 5.1.0 missing. The local simulation evaluates the same six requests for the selected role under the original and edited rules. Each preset keeps its edits until reset or reload.
 
 **Download policy.yaml** and **Copy YAML** show the selected role and the number of exported allow rules. Zero grants produce a deny-all network map (`network_policies: {}`). **Save editable boundary** preserves every role, action and switch as JSON-form YAML for ClauseGate. Studio never applies a policy. Local tests parse the generated YAML and check decisions in ClauseGate. OpenShell loading, prover acceptance and runtime enforcement of Studio exports remain unverified. The production build embeds the staged CI bytes and verifies them in memory under `connect-src 'none'` when served with `public/_headers`.
