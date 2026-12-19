@@ -513,12 +513,11 @@ summary:focus-visible,
 }
 
 .cta-accent-square {
-  width: 0;
-  height: 0;
-  border-top: 4.5px solid transparent;
-  border-bottom: 4.5px solid transparent;
-  border-left: 7px solid var(--accent-cta);
-  flex: 0 0 auto;
+  width: 8px;
+  height: 9px;
+  background-color: var(--accent-cta);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+  flex: 0 0 8px;
 }
 
 .replay-bridge {
