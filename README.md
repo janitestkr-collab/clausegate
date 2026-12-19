@@ -5,6 +5,7 @@
 NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `POST /collect` request to `example.com` while reporting `prover: no new findings`—because the gateway's incremental check asks whether a rule introduces a new risk relative to the current policy, not whether it stays inside your team's allowed scope. ClauseGate intercepts proposals on the host, pairs the gateway risk check with an independent `openshell-prover --boundary` check against an operator-owned ceiling policy, and rejects overbroad rules while allowing bounded requests to narrow and reload in the same sandbox.
 
 - **Live Evidence Inspector:** https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/ *(read-only static CI replay; never approves requests)*
+- **Demo Video (80s, 1080p60):** https://youtu.be/eI3XQoTc3r0
 - **Recorded CI proof for Cases A–D only:** `50411439386` (attempt `1`, proof tag `v0.1.0-proof`, commit `a0429ca239bde4630a7a50f319aba422e3ec637f`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50411439386
 - **Published Bundle RFC 8785 JCS SHA-256:** `197276cc214537f171d6a4a1f8d4cc9ee13538a6efba5088f23ef599c42d163e` (`inspector/public/bundles/clausegate-197276cc214537f1.v1.json`)
 
