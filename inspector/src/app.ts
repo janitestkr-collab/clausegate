@@ -883,6 +883,7 @@ export class ClauseGateInspector {
 
     const inspectBtn = section.querySelector<HTMLButtonElement>('[data-action="toggle-evidence"]');
     if (inspectBtn) {
+      inspectBtn.textContent = this.evidenceOpen ? 'Hide evidence' : 'Inspect evidence';
       inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
     }
 

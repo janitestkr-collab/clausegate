@@ -404,7 +404,7 @@ export function buildDesktopSplitGateSvg(
 ): SVGSVGElement {
   const svg = svgEl('svg', {
     class: 'airlock-svg airlock-svg-desktop',
-    viewBox: '0 0 1120 352',
+    viewBox: '0 -12 1120 364',
     role: 'img',
     'aria-label': `Split-Gate Airlock diagram: ${model.requestAction} to ${model.requestHost} forks into OpenShell auto (${model.autoOutcome}) and ClauseGate (Gateway risk check: ${model.gatedShutter1Label}, then Team boundary: ${model.gatedShutter2Label}, ${model.gatedOutcome}).`,
   });
@@ -455,7 +455,7 @@ export function buildDesktopSplitGateSvg(
 
   // Lane titles
   svg.appendChild(
-    svgEl('text', { x: 376, y: 34, class: 'cg-lane-title' }, 'OpenShell auto'),
+    svgEl('text', { x: 376, y: 36, class: 'cg-lane-title' }, 'OpenShell auto'),
   );
   svg.appendChild(
     svgEl('text', { x: 402, y: 204, class: 'cg-lane-title' }, 'ClauseGate'),
@@ -475,17 +475,17 @@ export function buildDesktopSplitGateSvg(
   );
   autoGroup.appendChild(
     svgEl('rect', {
-      x: 516,
-      y: 26,
-      width: 396,
-      height: 114,
+      x: 472,
+      y: 2,
+      width: 440,
+      height: 138,
       class: 'cg-hit-area',
     }),
   );
   autoGroup.appendChild(
     svgEl(
       'text',
-      { x: 548, y: 34, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      { x: 548, y: 20, 'text-anchor': 'middle', class: 'cg-shutter-name' },
       'Gateway risk check',
     ),
   );
