@@ -790,7 +790,7 @@ export function deriveReplaySteps(
 
   const step1Detail =
     caseKey === 'D' && agent
-      ? `OpenClaw invokes the sandboxed advisory lookup for ticket ${agent.ticketId} with no network access yet.`
+      ? `OpenClaw invokes the sandboxed advisory lookup for ticket ${agent.ticketId} with no network access yet; the first call fails closed before proposing a wildcard.`
       : `Scripted control starts the sandbox with no network access; team boundary allows only ${narrowAction} on ${targetHost}.`;
 
   const steps: ReplayStep[] = [

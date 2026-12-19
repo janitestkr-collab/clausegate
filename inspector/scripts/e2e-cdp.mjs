@@ -8,7 +8,7 @@
  *  - Staged bundle across 1440x900, 1366x768, 390x844, 360x800:
  *      0px horizontal overflow, 0 console/page/CSP errors, exact copy & layout
  *  - Interactive Split-Gate shutter selection (<500ms cause readout)
- *  - Replay the fix stepper (Previous/Next/Pause/Resume/Start over/Return to CI replay)
+ *  - Replay wildcard narrowing stepper (Previous/Next/Start over/Back to comparison)
  *  - Collapsible Inspect evidence (Compare policies, prover output, Case C/D, hashes, download)
  *  - BYO single-file picker (valid self-resealed -> Local file · Source unverified + 0 network calls;
  *    1-byte tampered -> Checksum mismatch; Return to CI replay -> restores original)
@@ -413,9 +413,9 @@ async function run() {
       'T56: Missing default bundle must NOT fall back to embedded sample',
     );
     assert.equal(
-      unavailableText.includes('Replay the fix'),
+      unavailableText.includes('Replay wildcard narrowing'),
       false,
-      'T56: Missing default bundle must NOT show Replay the fix',
+      'T56: Missing default bundle must NOT show Replay wildcard narrowing',
     );
 
     // === PART 2: Staged CI Bundle Across All 4 Viewports ===

@@ -593,7 +593,6 @@ summary:focus-visible,
 }
 
 .milestone-rail {
-  counter-reset: cg-ms;
   list-style: none;
   margin: 0 0 12px;
   padding: 0;
@@ -619,13 +618,6 @@ summary:focus-visible,
   min-height: 44px;
   cursor: pointer;
   text-align: center;
-}
-
-.milestone-btn::before {
-  counter-increment: cg-ms;
-  content: counter(cg-ms) ' · ';
-  opacity: 0.72;
-  font-variant-numeric: tabular-nums;
 }
 
 .milestone-btn:hover {
@@ -1098,8 +1090,24 @@ summary:focus-visible,
   }
 
   .milestone-rail {
-  counter-reset: cg-ms;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-bottom: 8px;
+    gap: 8px;
+  }
+
+  .replay-head {
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .replay-bridge {
+    font-size: 13px;
+    margin: 4px 0;
+  }
+
+  .replay-detail-bar {
+    padding: 8px 12px;
+    margin-bottom: 8px;
   }
 
   .replay-case-toggle {

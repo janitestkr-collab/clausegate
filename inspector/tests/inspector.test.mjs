@@ -402,7 +402,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       'Approved',
       'ClauseGate',
       'Rejected',
-      'Replay the fix',
+      'Replay wildcard narrowing',
       'Gateway risk check',
       'No new findings',
       'Team boundary',

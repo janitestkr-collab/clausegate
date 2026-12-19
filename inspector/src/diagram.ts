@@ -691,7 +691,7 @@ export function buildMobileSplitGateSvg(
   );
   autoGroup.appendChild(buildVerticalShutter(176, 16, 158, model.autoPassed));
   autoGroup.appendChild(
-    buildEngravedTile(26, 216, 122, 42, model.requestAction, null, true),
+    buildEngravedTile(26, 214, 122, 48, model.requestAction, model.requestHost, true),
   );
   autoGroup.appendChild(
     buildOutcomeMark(38, 370, model.autoPassed ? 'pass' : 'stop', model.autoOutcome),
@@ -738,7 +738,7 @@ export function buildMobileSplitGateSvg(
     svgEl('rect', { x: 186, y: 214, width: 142, height: 176, class: 'cg-hit-area' }),
   );
   boundaryGroup.appendChild(
-    buildEngravedTile(196, 216, 122, 42, model.requestAction, null, true),
+    buildEngravedTile(196, 214, 122, 48, model.requestAction, model.requestHost, true),
   );
   boundaryGroup.appendChild(
     svgEl(
@@ -942,13 +942,20 @@ export function updateReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): vo
 
   const outcomeSlot = svg.querySelector<SVGGElement>('[data-replay-outcome="true"]');
   if (outcomeSlot) {
-    // Strictly right of Gate 2 (616) on ALL steps; right of exited tile (916) on Steps 5-8
-    const outcomeX = passedBoth ? 932 : 656;
-    const markKind = resolveReplayMarkKind(step);
-
-    outcomeSlot.replaceChildren(
-      buildOutcomeMark(outcomeX, 102, markKind, step.outcomeText),
-    );
+    if (step.outcomeKind === 'pending') {
+      // Do not place a downstream badge past closed gates before a check outcome occurs
+      outcomeSlot.replaceChildren();
+    } else {
+      const outcomeX = passedBoth
+        ? 932
+        : step.outcomeKind === 'rejected'
+          ? 656
+          : 368;
+      const markKind = resolveReplayMarkKind(step);
+      outcomeSlot.replaceChildren(
+        buildOutcomeMark(outcomeX, 102, markKind, step.outcomeText),
+      );
+    }
   }
 }
 
@@ -1081,9 +1088,15 @@ export function updateMobileReplayChannelSvg(svg: SVGSVGElement, step: ReplaySte
 
   const outcomeSlot = svg.querySelector<SVGGElement>('[data-replay-outcome="true"]');
   if (outcomeSlot) {
-    const markKind = resolveReplayMarkKind(step);
-    outcomeSlot.replaceChildren(
-      buildOutcomeMark(32, 248, markKind, step.outcomeText),
-    );
+    if (step.outcomeKind === 'pending') {
+      outcomeSlot.replaceChildren();
+    } else {
+      const markKind = resolveReplayMarkKind(step);
+      const outcomeY =
+        passedBoth || step.outcomeKind === 'rejected' ? 248 : 122;
+      outcomeSlot.replaceChildren(
+        buildOutcomeMark(32, outcomeY, markKind, step.outcomeText),
+      );
+    }
   }
 }

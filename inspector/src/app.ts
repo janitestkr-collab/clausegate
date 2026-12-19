@@ -578,12 +578,12 @@ export class ClauseGateInspector {
     const accent = el('span', 'cta-accent-square');
     accent.setAttribute('aria-hidden', 'true');
     replayBtn.appendChild(accent);
-    replayBtn.appendChild(el('span', 'cta-label', 'Replay the fix'));
+    replayBtn.appendChild(el('span', 'cta-label', 'Replay wildcard narrowing'));
     replayBtn.addEventListener('click', () => {
       this.mode = 'replay';
       this.replayStepIndex = 0;
       this.selectedGate = null;
-      this.announce('Opened Replay the fix sequence.');
+      this.announce('Opened Replay wildcard narrowing sequence.');
       this.render();
     });
     ctaRow.appendChild(replayBtn);
@@ -625,12 +625,12 @@ export class ClauseGateInspector {
 
     const topBar = el('div', 'replay-head');
     const titleGroup = el('div', 'replay-title-group');
-    titleGroup.appendChild(el('h1', 'display-headline', 'Replay the fix'));
+    titleGroup.appendChild(el('h1', 'display-headline', 'Replay wildcard narrowing'));
     titleGroup.appendChild(
       el(
         'p',
         'replay-bridge',
-        'Same boundary gate on an allowed task: narrowing a wildcard OSV lookup to one advisory (ticket R17).',
+        'Same boundary gate on a separate allowed task: narrowing a wildcard OSV lookup to one advisory (ticket R17).',
       ),
     );
     const summaryP = el(
@@ -649,7 +649,7 @@ export class ClauseGateInspector {
     const btnD = el(
       'button',
       this.replayCase === 'D' ? 'segment-btn is-active' : 'segment-btn',
-      'Case D · OpenClaw turn',
+      'OpenClaw turn (Case D)',
     );
     btnD.type = 'button';
     btnD.setAttribute('data-action', 'replay-case-D');
@@ -663,7 +663,7 @@ export class ClauseGateInspector {
     const btnB = el(
       'button',
       this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn',
-      'Case B · Scripted control',
+      'Scripted control (Case B)',
     );
     btnB.type = 'button';
     btnB.setAttribute('data-action', 'replay-case-B');
@@ -697,7 +697,11 @@ export class ClauseGateInspector {
         : isComplete
           ? 'milestone-btn is-complete'
           : 'milestone-btn';
-      const btn = el('button', cls, m.label);
+      const stepRange =
+        m.minIndex === m.maxIndex
+          ? `${m.minIndex + 1}`
+          : `${m.minIndex + 1}–${m.maxIndex + 1}`;
+      const btn = el('button', cls, `${m.label} (${stepRange})`);
       btn.type = 'button';
       btn.setAttribute('data-action', `replay-milestone-${m.id}`);
       btn.setAttribute('data-milestone-id', String(m.id));
@@ -991,7 +995,7 @@ export class ClauseGateInspector {
     );
     addKv(
       'Metrics',
-      `Manual approvals: ${checks.metrics.manualApprovals}, denial to response: ${checks.metrics.denialToResponseMs !== null ? `${checks.metrics.denialToResponseMs} ms` : '—'}, sandbox replacements: ${checks.metrics.sandboxReplacements}`,
+      `Manual approvals: ${checks.metrics.manualApprovals}, policy loop: ${checks.metrics.denialToResponseMs !== null ? `${(checks.metrics.denialToResponseMs / 1000).toFixed(1)}s (${checks.metrics.denialToResponseMs.toLocaleString('en-US')} ms, Case B denial-to-response)` : '—'}, sandbox replacements: ${checks.metrics.sandboxReplacements}`,
     );
     trustBar.appendChild(summaryGrid);
 
