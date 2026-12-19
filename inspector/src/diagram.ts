@@ -482,6 +482,13 @@ export function buildDesktopSplitGateSvg(
       class: 'cg-hit-area',
     }),
   );
+  autoGroup.appendChild(
+    svgEl(
+      'text',
+      { x: 548, y: 34, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      'Gateway risk check',
+    ),
+  );
   autoGroup.appendChild(buildHorizontalShutter(548, 52, 120, model.autoPassed));
   autoGroup.appendChild(
     buildEngravedTile(590, 62, 158, 48, model.requestAction, model.requestHost),
@@ -674,6 +681,13 @@ export function buildMobileSplitGateSvg(
   );
   autoGroup.appendChild(
     svgEl('rect', { x: 16, y: 142, width: 142, height: 248, class: 'cg-hit-area' }),
+  );
+  autoGroup.appendChild(
+    svgEl(
+      'text',
+      { x: 87, y: 164, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      'Gateway risk check',
+    ),
   );
   autoGroup.appendChild(buildVerticalShutter(176, 16, 158, model.autoPassed));
   autoGroup.appendChild(
@@ -945,7 +959,7 @@ export function updateReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): vo
 export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
   const svg = svgEl('svg', {
     class: 'airlock-svg airlock-svg-replay-mobile airlock-svg-mobile',
-    viewBox: '0 0 344 316',
+    viewBox: '0 0 344 268',
     role: 'img',
   });
 
@@ -953,30 +967,30 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
   svg.appendChild(
     svgEl('rect', {
       x: 16,
-      y: 8,
+      y: 6,
       width: 312,
-      height: 300,
+      height: 256,
       class: 'cg-channel-fill',
     }),
   );
   // Left & right double-wall rails
   svg.appendChild(
-    svgEl('rect', { x: 10, y: 8, width: 6, height: 300, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 10, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
   );
   svg.appendChild(
-    svgEl('rect', { x: 328, y: 8, width: 6, height: 300, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 328, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
   );
 
   // Gate 1 header & live status
   svg.appendChild(
-    svgEl('text', { x: 28, y: 84, class: 'cg-shutter-name' }, 'Gateway risk check'),
+    svgEl('text', { x: 28, y: 74, class: 'cg-shutter-name' }, 'Gateway risk check'),
   );
   svg.appendChild(
     svgEl(
       'text',
       {
         x: 316,
-        y: 84,
+        y: 74,
         'text-anchor': 'end',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '1',
@@ -984,18 +998,18 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
       step.shutter1Status,
     ),
   );
-  svg.appendChild(buildVerticalShutter(100, 16, 328, step.shutter1Open, '1'));
+  svg.appendChild(buildVerticalShutter(86, 16, 328, step.shutter1Open, '1'));
 
   // Gate 2 header & live status
   svg.appendChild(
-    svgEl('text', { x: 28, y: 184, class: 'cg-shutter-name' }, 'Team boundary'),
+    svgEl('text', { x: 28, y: 158, class: 'cg-shutter-name' }, 'Team boundary'),
   );
   svg.appendChild(
     svgEl(
       'text',
       {
         x: 316,
-        y: 184,
+        y: 158,
         'text-anchor': 'end',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '2',
@@ -1003,7 +1017,7 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
       step.shutter2Status,
     ),
   );
-  svg.appendChild(buildVerticalShutter(200, 16, 328, step.shutter2Open, '2'));
+  svg.appendChild(buildVerticalShutter(170, 16, 328, step.shutter2Open, '2'));
 
   // Persistent slots for tile & outcome
   svg.appendChild(svgEl('g', { 'data-replay-tile': 'true' }));
@@ -1050,7 +1064,7 @@ export function updateMobileReplayChannelSvg(svg: SVGSVGElement, step: ReplaySte
 
   const tileSlot = svg.querySelector<SVGGElement>('[data-replay-tile="true"]');
   if (tileSlot) {
-    const tileY = passedBoth ? 214 : step.outcomeKind === 'rejected' ? 116 : 18;
+    const tileY = passedBoth ? 178 : step.outcomeKind === 'rejected' ? 94 : 10;
     tileSlot.replaceChildren(
       buildEngravedTile(
         29,
@@ -1069,7 +1083,7 @@ export function updateMobileReplayChannelSvg(svg: SVGSVGElement, step: ReplaySte
   if (outcomeSlot) {
     const markKind = resolveReplayMarkKind(step);
     outcomeSlot.replaceChildren(
-      buildOutcomeMark(32, 286, markKind, step.outcomeText),
+      buildOutcomeMark(32, 248, markKind, step.outcomeText),
     );
   }
 }

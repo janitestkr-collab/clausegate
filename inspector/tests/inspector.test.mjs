@@ -467,7 +467,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.equal(split.gatedOutcome, 'Rejected');
     assert.equal(
       split.egressStatement,
-      'No request left the sandbox (0 measured outbound packets).',
+      'No request sent (0 measured TCP/443, SYN, or DNS/53 packets).',
     );
     assert.equal(
       split.egressBreakdown,
@@ -777,7 +777,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
 
     // 5. P1-1: Split-Gate egress breakdown uses exact measured packet units and never labels TCP/443 packets "HTTP POSTs"
     const split = replayMod.deriveSplitGateModel(fixtureObj);
-    assert.equal(split.egressStatement, 'No request left the sandbox (0 measured outbound packets).');
+    assert.equal(split.egressStatement, 'No request sent (0 measured TCP/443, SYN, or DNS/53 packets).');
     assert.match(split.egressBreakdown, /TCP\/443: 0 pkts/);
     assert.equal(/HTTP POSTs/i.test(split.egressStatement), false);
     assert.equal(/HTTP POSTs/i.test(split.egressBreakdown), false);
@@ -935,7 +935,10 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
   });
 
   it('R5 P0-4 & P1-1..P1-9: inspector verifier and replay models enforce ruleName/non-network YAML parity, 5 coverage domains, Case A parity, 3 decisions on B/D, dup chunks & LOADED version, settings/lifecycle, Case C Python allowlist, Case D token boundaries, and disk/run invariants', async () => {
-    const ciPath = path.join(inspectorDir, 'public', 'bundles', 'clausegate-85be8bf01b33998a.v1.json');
+    const manifestSrc = fs.readFileSync(path.join(inspectorDir, 'src', 'bundle-manifest.ts'), 'utf8');
+    const urlMatch = manifestSrc.match(/url:\s*"([^"]+)"/);
+    assert.ok(urlMatch, 'bundle-manifest.ts must declare staged bundle url');
+    const ciPath = path.join(inspectorDir, 'public', ...urlMatch[1].replace(/^\/+/, '').split('/'));
     const ciRaw = fs.readFileSync(ciPath, 'utf8');
     const ciObj = JSON.parse(ciRaw);
     assert.equal(
@@ -1024,7 +1027,7 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
 
   it('S5 Pruning v2 regressions: clean hero caption + drawer egress breakdown, Case D default, 4-milestone rail, live shutter states, mobile replay SVG, <details> & a11y guards, and clean e2e tmpdir', () => {
     const split = replayMod.deriveSplitGateModel(fixtureObj);
-    assert.equal(split.egressStatement, 'No request left the sandbox (0 measured outbound packets).');
+    assert.equal(split.egressStatement, 'No request sent (0 measured TCP/443, SYN, or DNS/53 packets).');
     assert.match(split.egressBreakdown, /TCP\/443: 0 pkts/);
     assert.equal(split.egressStatement.includes('iptables'), false);
 

@@ -475,7 +475,7 @@ async function run() {
             svgText.includes('Team boundary') &&
             svgText.includes('Outside boundary'),
           hasRecordedInCi: bodyText.includes('Recorded in CI'),
-          hasCleanZeroEgress: bodyText.includes('No request left the sandbox (0 measured outbound packets).'),
+          hasCleanZeroEgress: bodyText.includes('No request sent (0 measured TCP/443, SYN, or DNS/53 packets).'),
           hasScopeLine: bodyText.includes('The browser replays recorded checks. It cannot grant access.'),
         };
       })()`);
@@ -800,7 +800,7 @@ async function run() {
   } finally {
     if (cdp) {
       try {
-        await cdp.send('Browser.close');
+        await Promise.race([cdp.send('Browser.close'), sleep(1000)]);
       } catch {
         // ignore if already closing
       }
@@ -812,10 +812,19 @@ async function run() {
         else chromeProc.once('exit', () => resolve());
       });
       chromeProc.kill();
-      await Promise.race([exited, sleep(2000)]);
+      await Promise.race([exited, sleep(1500)]);
+      if (chromeProc.exitCode === null) {
+        try { chromeProc.kill('SIGKILL'); } catch { /* ignore */ }
+      }
     }
-    if (serverUnstaged) serverUnstaged.close();
-    if (serverStaged) serverStaged.close();
+    if (serverUnstaged) {
+      serverUnstaged.closeAllConnections?.();
+      serverUnstaged.close();
+    }
+    if (serverStaged) {
+      serverStaged.closeAllConnections?.();
+      serverStaged.close();
+    }
     try {
       fs.rmSync(tmpWork, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
     } catch {
@@ -824,7 +833,9 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error('CDP E2E FAILED:', err);
-  process.exit(1);
-});
+run()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('CDP E2E FAILED:', err);
+    process.exit(1);
+  });

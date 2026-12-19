@@ -27,7 +27,7 @@ import { jcsSha256Hex, sha256Hex } from '../../host/jcs.js';
 import { parseAndValidateProverOutput } from '../../host/prover.js';
 import { sanitizeTranscriptStrict } from '../../host/sanitizer.js';
 
-const CI_BUNDLE_REL = 'inspector/public/bundles/clausegate-85be8bf01b33998a.v1.json';
+const BUNDLE_MANIFEST_REL = 'inspector/src/bundle-manifest.ts';
 const VALID_SHA_A = 'a'.repeat(64);
 const VALID_SHA_B = 'b'.repeat(64);
 const VALID_SHA_C = 'c'.repeat(64);
@@ -63,7 +63,10 @@ function updateYamlAndHash(
 }
 
 async function loadCiBundlePayload(): Promise<{ raw: string; payload: ClauseGatePayload; sha256: string }> {
-  const fullPath = path.resolve(process.cwd(), CI_BUNDLE_REL);
+  const manifestSrc = await fs.readFile(path.resolve(process.cwd(), BUNDLE_MANIFEST_REL), 'utf8');
+  const urlMatch = manifestSrc.match(/url:\s*"([^"]+)"/);
+  assert.ok(urlMatch, 'bundle-manifest.ts must declare staged bundle url');
+  const fullPath = path.resolve(process.cwd(), 'inspector', 'public', ...urlMatch[1].replace(/^\/+/, '').split('/'));
   const raw = await fs.readFile(fullPath, 'utf8');
   const parsed = JSON.parse(raw) as { payload: ClauseGatePayload; sha256: string };
   return { raw, payload: parsed.payload, sha256: parsed.sha256 };

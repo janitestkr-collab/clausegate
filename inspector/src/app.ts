@@ -565,9 +565,7 @@ export class ClauseGateInspector {
             : model.gatedBoundaryCause;
       causeSlot.appendChild(cause);
     } else {
-      causeSlot.appendChild(
-        el('p', 'gate-cause-hint', 'Select a gate above to inspect its check result.'),
-      );
+      causeSlot.appendChild(el('p', 'gate-cause-hint', ''));
     }
     section.appendChild(causeSlot);
 
@@ -592,7 +590,7 @@ export class ClauseGateInspector {
     section.appendChild(ctaRow);
 
     const secondaryRow = el('div', 'secondary-links-row');
-    const inspectBtn = el('button', 'quiet-link', 'Inspect evidence');
+    const inspectBtn = el('button', 'quiet-link', this.evidenceOpen ? 'Hide evidence' : 'Inspect evidence');
     inspectBtn.type = 'button';
     inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
     inspectBtn.setAttribute('aria-controls', 'evidence-drawer');
@@ -628,6 +626,13 @@ export class ClauseGateInspector {
     const topBar = el('div', 'replay-head');
     const titleGroup = el('div', 'replay-title-group');
     titleGroup.appendChild(el('h1', 'display-headline', 'Replay the fix'));
+    titleGroup.appendChild(
+      el(
+        'p',
+        'replay-bridge',
+        'Same boundary gate on an allowed task: narrowing a wildcard OSV lookup to one advisory (ticket R17).',
+      ),
+    );
     const summaryP = el(
       'p',
       'replay-step-summary',
@@ -779,7 +784,7 @@ export class ClauseGateInspector {
     section.appendChild(controls);
 
     const secondaryRow = el('div', 'secondary-links-row');
-    const inspectBtn = el('button', 'quiet-link', 'Inspect evidence');
+    const inspectBtn = el('button', 'quiet-link', this.evidenceOpen ? 'Hide evidence' : 'Inspect evidence');
     inspectBtn.type = 'button';
     inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
     inspectBtn.setAttribute('aria-controls', 'evidence-drawer');

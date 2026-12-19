@@ -436,7 +436,7 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
         : `${autoCase.egressCounter.mechanism} / ${gatedCase.egressCounter.mechanism}`
       : 'unmeasured';
   const egressStatement = zeroOutboundConfirmed
-    ? 'No request left the sandbox (0 measured outbound packets).'
+    ? 'No request sent (0 measured TCP/443, SYN, or DNS/53 packets).'
     : autoCase.egressCounter && gatedCase.egressCounter
       ? 'Observed outbound egress packets from sandbox (inspect evidence for breakdown).'
       : 'Egress counter evidence incomplete.';
@@ -790,8 +790,8 @@ export function deriveReplaySteps(
 
   const step1Detail =
     caseKey === 'D' && agent
-      ? `Ticket ${agent.ticketId} invokes sandbox tool via ${agent.model} (${agent.sessionRef}) against empty base network policy.`
-      : `Sandbox ${sandboxRef} starts with empty network_policies; team boundary allows only ${narrowAction} on ${targetHost}.`;
+      ? `OpenClaw invokes the sandboxed advisory lookup for ticket ${agent.ticketId} with no network access yet.`
+      : `Scripted control starts the sandbox with no network access; team boundary allows only ${narrowAction} on ${targetHost}.`;
 
   const steps: ReplayStep[] = [
     {

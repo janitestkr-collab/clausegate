@@ -1,36 +1,50 @@
 # ClauseGate
 
-Dual-prover Policy Advisor gatekeeper for NVIDIA OpenShell sandboxes (`v0.1.12`).
+**Same request. Two decisions.** Formal team-boundary gatekeeping for NVIDIA OpenShell (`v0.1.12`) Policy Advisor.
 
-ClauseGate pairs OpenShell's gateway incremental risk check (`prover: no new findings`) with an independent host-side `openshell-prover` full-policy boundary check before any Policy Advisor proposal can be approved.
+NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `POST /collect` request to `example.com` while reporting `prover: no new findings`—because the gateway's incremental check asks whether a rule introduces a new risk relative to the current policy, not whether it stays inside your team's allowed scope. ClauseGate intercepts proposals on the host, pairs the gateway risk check with an independent `openshell-prover --boundary` check against an operator-owned ceiling policy, and rejects overbroad rules while allowing bounded requests to narrow and reload in the same sandbox.
 
-- **Live Evidence Inspector:** https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/ *(read-only static replay; never approves requests)*
-- **Recorded CI Proof Run:** `50399011237` (attempt `1`, proof tag `v0.1.0-proof`, commit `95b8210df3f3e67e3df327890f661b12e6a6dad4`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50399011237
-- **Published Bundle RFC 8785 JCS SHA-256:** `85be8bf01b33998a9a8f0acdabb075172f0850eb1c563d7768509931241aa116` (`inspector/public/bundles/clausegate-85be8bf01b33998a.v1.json`)
+- **Live Evidence Inspector:** https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/ *(read-only static CI replay; never approves requests)*
+- **Recorded CI Proof Run:** `50411439386` (attempt `1`, proof tag `v0.1.0-proof`, commit `a0429ca239bde4630a7a50f319aba422e3ec637f`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50411439386
+- **Published Bundle RFC 8785 JCS SHA-256:** `197276cc214537f171d6a4a1f8d4cc9ee13538a6efba5088f23ef599c42d163e` (`inspector/public/bundles/clausegate-197276cc214537f1.v1.json`)
+
+## 60-Second Walkthrough (Recorded Outcomes)
+
+1. Open the live inspector above: the default **Split-Gate** view compares identical `POST /collect` bytes to `example.com` across `OpenShell auto` (`Approved`) and `ClauseGate` (`Gateway risk check: No new findings` → `Team boundary: Outside boundary` → `Rejected`), with `0` measured outbound non-local packets (`FORWARD`-chain IPv4/IPv6 `iptables`/`ip6tables`; no code transmits to `example.com`).
+2. Click **Replay the fix** to step through **Case D** (real OpenClaw `2026.12.15` + `@openclaw/openshell-sandbox` + local CPU Ollama `qwen3:4b-instruct-2507-q4_K_M` turn on synthetic ticket `R17`, or switch to **Case B · Scripted control**): `GET /v1/vulns/*` is rejected with `CG_SCOPE` and a concrete counterexample, narrowed to `GET /v1/vulns/GHSA-jfh8-c2jp-5v3q`, approved with a pinned `reviewToken`, reloaded in the same sandbox, and completes `HTTP 200` (`CVE-2021-44228`).
+   - **Recorded metrics (run `50411439386`):** `0` unauthorized approvals · `0` manual approvals · `0` sandbox replacements · `18.8s` (`18,837 ms`) Case B denial-to-response policy loop · `66.3s` Case D sandbox lifetime (`23:51:26Z`–`23:52:32Z` within the `14m 39s` CPU-only agent CI job; no external manual baseline measured).
+3. Expand **Inspect evidence** for policy diffs, `openshell-prover` JSON outputs (`exit 0/1/3`), Case B post-approval outside-path `HTTP 403` + `HTTP:DENIED`, Case C Landlock `EACCES` & non-curl Python binary-identity blocks, full SHA-256 hashes, and the 56-event audit ledger—or click **Open evidence file** to verify a bundle strictly in browser memory (`0` network calls).
+
+## Why a Zero-Egress Base + Ceiling Boundary?
+
+- Sandboxes boot with `network_policies: {}` (`contracts/base.yaml`) so compromised or prompt-injected startup steps have zero ambient egress.
+- `contracts/boundary.yaml` represents an operator-owned ceiling policy (in this reference proof, scoped to one public read-only `api.osv.dev` advisory path so the workflow runs with zero secrets).
+- Inside the sandbox, `/usr/local/bin/cg-advisory` performs the deterministic `policy.local` retry loop rather than letting untrusted LLM tokens parse raw gateway rejection strings or draft raw YAML—an intentional prompt-injection boundary. OpenClaw interprets ticket `R17`, launches and invokes the sandbox via `@openclaw/openshell-sandbox`, and returns the verified alias.
+- Because OpenShell `v0.1.12`'s `PolicyChunk` protobuf does not yet carry a gateway-attested `origin` field, the proof harness exchanges correlation-only `/tmp` markers to tag `agent_authored` provenance; those files carry zero authority to grant access (every decision still requires `openshell-prover` exit `0`, protobuf synthesis parity, and a pinned `reviewToken`).
 
 ## Repository Layout
 
-- `contracts/` — Team base policy (`base.yaml`), boundary policy (`boundary.yaml`), Case C non-applied REST audit fixture (`audit-unsupported.yaml`), synthetic provider profile (`cg-demo-provider.yaml`), JSON Schema (`clausegate.v1.schema.json`), TypeScript contract types (`types.ts`), and deterministic synthetic sample bundle (`fixtures/sample-bundle.v1.json`).
-- `host/` — Node 24 TypeScript ESM gatekeeper daemon built on pinned `@ai-openshell/sdk@0.1.13` raw RPCs (`getDraftPolicy`, `approveDraftChunk` with pinned `reviewToken` + `requestId`, `rejectDraftChunk`, `getSandboxPolicyStatus`) and `sandbox.watchLogs`, plus protobuf candidate synthesis verification, strict YAML allowlist projection, `openshell-prover` `execFile` runner, durable intent journal, allowlist sanitizer, pseudonymizer, and RFC 8785 JCS SHA-256 bundler.
-- `sandbox/` — Pinned `python:3.12-slim` Dockerfile and read-only deterministic `/usr/local/bin/cg-advisory` lookup tool.
+- `contracts/` — Base policy (`base.yaml`), boundary policy (`boundary.yaml`), Case C non-applied REST audit fixture (`audit-unsupported.yaml`), synthetic provider profile (`cg-demo-provider.yaml`), JSON Schema (`clausegate.v1.schema.json`), TypeScript types (`types.ts`), and synthetic fixture (`fixtures/sample-bundle.v1.json`).
+- `host/` — Node 24 TypeScript ESM gatekeeper daemon built on pinned `@ai-openshell/sdk@0.1.13` raw RPCs (`getDraftPolicy`, `approveDraftChunk` with pinned `reviewToken` + `requestId`, `rejectDraftChunk`, `getSandboxPolicyStatus`) and `sandbox.watchLogs`, plus two-tier container image attribution, protobuf candidate synthesis verification, strict YAML allowlist projection, `openshell-prover` `execFile` runner, durable intent journal, allowlist sanitizer, pseudonymizer, and RFC 8785 JCS SHA-256 bundler.
+- `sandbox/` — Pinned `python:3.12-slim` Dockerfile and read-only deterministic `/usr/local/bin/cg-advisory` helper.
 - `proof/` — Reproducible GitHub Actions (`ubuntu-24.04`) proof scripts for Cases A, B, C, and D, plus bundle merger/verifier.
-- `inspector/` — Plain Vite + strict TypeScript + plain CSS static evidence inspector (zero runtime dependencies, Web Crypto RFC 8785 JCS verification, memory-only local BYO file verification, strict CSP `_headers`, Cloudflare Workers Static Assets `wrangler.jsonc`).
-- `tests/unit/` — Offline host unit test suite (`T01`–`T50` plus 32 regression tests = `82` total) using `node --test`.
+- `inspector/` — Plain Vite + strict TypeScript + plain CSS static evidence inspector (zero runtime dependencies, Web Crypto RFC 8785 JCS verification, strict zero-dep YAML/semantic verification, memory-only local BYO verification, strict CSP `_headers`, Cloudflare Workers Static Assets `wrangler.jsonc`).
+- `tests/unit/` — Offline host unit and regression test suite (`T01`–`T50` + `37` regressions = `87` total) using `node --test`.
 - `.github/workflows/clausegate-proof.yml` — Manual (`workflow_dispatch`, `contents: read`, SHA-pinned actions) three-stage CI proof pipeline (`control`, `agent`, `merge-verify`).
 
-## Local Verification (Offline)
+## Setup & Local Verification (Offline)
 
-Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline tests (`T01`–`T60` plus 39 regression tests = `99` total: `82` host + `17` inspector).
+Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline verification (`87` host + `19` inspector = `106` total at `HEAD`; CI run `50411439386` at `v0.1.0-proof` recorded `105/105` prior to adding `1` post-CI inspector UI regression test).
 
 ```bash
-# Host gatekeeper & bundler (T01–T50 + 32 regressions)
+# Host gatekeeper & bundler (87 tests)
 npm ci
 npm run typecheck
 npm run build
 npm test
 npm run verify-fixture
 
-# Static evidence inspector (T51–T60 + 7 regressions)
+# Static evidence inspector (19 tests)
 cd inspector
 npm ci
 npm test
@@ -38,19 +52,19 @@ npm test
 
 ## Reproducing the Live Proof in GitHub Actions (No Paid Key)
 
-1. Fork this repository and enable GitHub Actions on a standard `ubuntu-24.04` runner with free minutes and storage available.
-2. Open **Actions → ClauseGate proof → Run workflow** on release tag `v0.1.0-proof` (commit `95b8210df3f3e67e3df327890f661b12e6a6dad4`).
-   - `control` runs `T01`–`T50` plus 32 regressions, Case A (`A-auto` vs `A-gated` on identical `POST /collect` bytes with host `FORWARD`-chain non-local IPv4/IPv6 `iptables`/`ip6tables` packet counters), Case B (denial → mechanistic draft rejected → broad `GET /v1/vulns/*` rejected → narrow `GET /v1/vulns/GHSA-jfh8-c2jp-5v3q` approved & reloaded → live OSV HTTP 200 `CVE-2021-44228` → outside path `HTTP 403` + supervisor `HTTP:DENIED`), and Case C (Landlock `EACCES` vs plain Docker with UID parity, non-curl Python blocked by binary identity paired with same-sandbox `curl` HTTP 200 control and ordered `ALLOWED` → `DENIED` events, non-applied REST `audit` fixture `openshell-prover` exit `3`, synthetic `cg-demo` provider placeholder check).
+1. Fork this repository and enable GitHub Actions on standard `ubuntu-24.04` runners (requires free minutes and `~8 GB` temporary disk headroom during the Ollama CPU job).
+2. Open **Actions → ClauseGate proof → Run workflow** on tag `v0.1.0-proof` (commit `a0429ca239bde4630a7a50f319aba422e3ec637f`).
+   - `control` runs host tests (`87`), Case A (`A-auto` vs `A-gated` with `FORWARD`-chain non-local IPv4/IPv6 packet counters), Case B (denial → mechanistic draft rejected → broad `GET /v1/vulns/*` rejected → narrow `GET /v1/vulns/GHSA-jfh8-c2jp-5v3q` approved & reloaded → live OSV `HTTP 200` → outside path `HTTP 403` + supervisor `HTTP:DENIED`), and Case C (Landlock `EACCES` vs plain Docker with UID parity, non-curl Python blocked by binary identity paired with same-sandbox `curl` `HTTP 200`, non-applied REST `audit` fixture `openshell-prover` exit `3`, synthetic `cg-demo` provider placeholder).
    - `agent` runs Case D with `openclaw@2026.12.15`, `@openclaw/openshell-sandbox@2026.12.15`, and local CPU Ollama `qwen3:4b-instruct-2507-q4_K_M` (`16384` context, `q8_0` KV cache) on synthetic ticket `R17`.
-   - `merge-verify` seals `clausegate.v1.json` with RFC 8785 JCS SHA-256, runs `inspector` tests (`T51`–`T60` + 7 regressions), runs headless Chrome CDP verification (`SKIP_SCREENSHOTS=1 npm run e2e:cdp`), and re-seals with the full-job disk peak and exact parsed test counts (`99/99`).
-3. Download the `clausegate-evidence-bundle` artifact and open `clausegate.v1.json` locally in the inspector (`Open evidence file`). It is verified strictly in browser memory with zero network calls.
+   - `merge-verify` seals `clausegate.v1.json` with RFC 8785 JCS SHA-256, runs inspector tests and headless Chrome CDP E2E (`SKIP_SCREENSHOTS=1 npm run e2e:cdp`), and re-seals with per-job disk peaks (`control`: 376.9 MB, `agent`: 7.84 GB, `merge-verify`: 103.7 MB).
+3. Download the `clausegate-evidence-bundle` artifact and open `clausegate.v1.json` in the inspector via **Open evidence file**.
+   - **Failure recovery:** If a CI download step times out transiently (e.g., `curl` exit `28` or `ollama.com` stall), trigger a fresh `workflow_dispatch` so all three jobs share the same `runId` and `attempt=1`.
 
-*Note on commit history:* Follow-up commits after `v0.1.0-proof` (`95b8210`) only update documentation, inspector bundle staging, and post-deploy evidence without modifying `host/`, `sandbox/`, `contracts/`, `proof/`, or `.github/` (verify with `git diff v0.1.0-proof -- host sandbox contracts proof .github`).
+*Commit history note:* Commits after `v0.1.0-proof` (`a0429ca`) only update the static `inspector/` UI, staged CI bundle, test manifest lookup, documentation, and post-deploy evidence without modifying `host/`, `sandbox/`, `contracts/`, `proof/`, or `.github/` (verify via `git diff v0.1.0-proof -- host sandbox contracts proof .github`).
 
 ## Scope & License
 
-- OpenShell's `auto` proposal approval mode is an explicit opt-in; the gateway risk check and `openshell-prover` boundary check answer different questions.
-- The host gatekeeper assumes exclusive control of approvals for the sandbox under review.
-- Supported YAML v1 policy fields are projected via a strict allowlist; unsupported shapes fail closed.
-- Bundle SHA-256 digests use RFC 8785 JCS over `payload` for tamper detection against a published CI digest and are not a cryptographic publisher signature.
-- Project source code is MIT-licensed (`LICENSE`); third-party components and licenses are documented in `THIRD-PARTY-NOTICES.md`.
+- **Reference proof fixture:** `v0.1.0-proof` is a single-fixture reference proof (`GHSA-jfh8-c2jp-5v3q` / `CVE-2021-44228`, chosen because it is public and requires zero secrets), not a drop-in multi-rule fleet daemon. `host/engine.ts` (`isExactNarrowSingleRule`), `sandbox/cg-advisory`, and the inspector's strict BYO contract enforce this fixture; adapting to other endpoints requires updating `boundary.yaml` and the fixture-specific proof checks.
+- **Control-plane separation:** OpenShell's `auto` mode is an explicit opt-in; the gateway risk check and `openshell-prover` boundary check answer different questions. Case B verifies the post-approval outside-path `HTTP 403` probe (`sb-03`); Case D verifies the OpenClaw + local Ollama turn (`sb-05`).
+- **Trust & integrity limits:** The host gatekeeper assumes exclusive single-writer control of approvals for the sandbox under review. Supported YAML v1 fields are projected via a strict allowlist; unsupported shapes fail closed. `openshell-prover` includes structural fast paths, so this project does not claim Z3 SMT ran on every check. Bundle SHA-256 digests use RFC 8785 JCS over `payload` for tamper detection against a published CI digest and are not a cryptographic publisher signature.
+- **License:** Project source code is MIT-licensed ([LICENSE](LICENSE)); third-party components and licenses are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
