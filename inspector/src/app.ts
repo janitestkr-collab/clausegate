@@ -459,18 +459,30 @@ export class ClauseGateInspector {
 
     const right = el('div', 'masthead-meta');
     if (!this.loading && this.activeBundle) {
-      const toggle = el('button', 'quiet-link studio-link', this.mode === 'studio' ? 'Compare' : 'Policy Studio');
-      toggle.type = 'button';
-      toggle.dataset.action = 'studio-toggle';
-      toggle.addEventListener('click', () => {
-        this.mode = this.mode === 'studio' ? 'compare' : 'studio';
-        this.render();
-        this.root.querySelector<HTMLElement>('#main-content')?.focus();
-      });
-      right.appendChild(toggle);
+      const views = el('nav', 'view-switch');
+      views.setAttribute('aria-label', 'Workspace');
+      for (const [mode, label] of [['compare', 'Compare'], ['replay', 'Replay'], ['studio', 'Policy Studio']] as const) {
+        const tab = el('button', 'view-button', label);
+        tab.type = 'button';
+        const alternate = this.mode === 'studio' ? 'compare' : 'studio';
+        tab.dataset.action = mode === alternate ? 'studio-toggle' : 'view-' + mode;
+        if (this.mode === mode) tab.setAttribute('aria-current', 'page');
+        tab.addEventListener('click', () => {
+          if (this.mode !== mode) {
+            this.mode = mode;
+            this.selectedGate = null;
+            if (mode === 'replay') this.replayStepIndex = 0;
+            this.render();
+          }
+          this.root.querySelector<HTMLElement>('#main-content')?.focus({ preventScroll: true });
+          window.scrollTo(0, 0);
+        });
+        views.appendChild(tab);
+      }
+      inner.appendChild(views);
     }
     if (this.mode === 'studio') {
-      right.appendChild(el('span', 'masthead-source desktop-only', 'Local simulation'));
+      right.appendChild(el('span', 'masthead-source', 'Local simulation'));
     } else if (this.loading) {
       right.appendChild(el('span', 'masthead-source', 'Checking evidence…'));
     } else if (this.activeBundle) {
@@ -572,7 +584,7 @@ export class ClauseGateInspector {
             : model.gatedBoundaryCause;
       causeSlot.appendChild(cause);
     } else {
-      causeSlot.appendChild(el('p', 'gate-cause-hint', ''));
+      causeSlot.appendChild(el('p', 'gate-cause-hint', 'Select a gate to see why it opened or closed.'));
     }
     section.appendChild(causeSlot);
 

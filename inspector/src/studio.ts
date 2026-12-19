@@ -18,7 +18,7 @@ function button(text: string, action: string, click: () => void) {
 }
 
 function field(label: string, value: string, change: (next: string) => void, options?: readonly string[]) {
-  const wrapper = node('label', '', label);
+  const wrapper = node('label', options ? 'select-field' : '', label);
   const control = options ? node('select') : node('input');
   if (options) for (const item of options) control.append(new Option(item, item));
   control.value = value;
@@ -108,7 +108,7 @@ export function createStudio() {
 
   function refresh() {
     const enabled = draft.rules.filter(r => r.enabled).length;
-    count.textContent = 'Rules · ' + enabled + ' active';
+    count.replaceChildren('Rules ', node('span', 'active-count', enabled + ' active'));
     status.textContent = '';
     problems.replaceChildren();
     preview.textContent = '';
@@ -134,24 +134,30 @@ export function createStudio() {
         ' The editable boundary keeps all roles.';
       if (presets[drafts.indexOf(draft)] === releasePreset) {
         const { before, after } = releaseImpact(policy, request.role);
-        impact.append(node('p', '', 'Local simulation · ' + releaseTrace.length + ' requests · ' + request.role),
-          node('h2', '', 'Required lookups ' + before.lookups + ' → ' + after.lookups),
-          node('p', '', 'Preset → edited rules'));
+        const title = node('div', 'impact-title');
+        title.append(node('h2', '', 'Local simulation'),
+          node('span', '', releaseTrace.length + ' requests · ' + request.role));
+        const lookups = node('div', 'impact-lookups');
+        lookups.append('Required lookups ', node('span', '', before.lookups + ' → '),
+          node('strong', after.missing.length ? 'missing' : '', after.lookups));
+        impact.append(title, lookups, node('p', '', 'Preset → edited rules'));
         const totals = node('div', 'studio-totals');
         for (const action of ['allow', 'escalate', 'deny'] as const) {
-          totals.append(node('span', '', action + ' ' + before[action] + ' → ' + after[action]));
+          const total = node('span', 'decision', action + ' ' + before[action] + ' → ' + after[action]);
+          total.dataset.state = action;
+          totals.append(total);
         }
         impact.append(totals);
-        if (after.missing.length) impact.append(node('strong', '', 'Missing · ' + after.missing.join(', ')));
+        if (after.missing.length) impact.append(node('strong', 'missing', 'Missing · ' + after.missing.join(', ')));
       }
       verdict.dataset.state = result.action;
-      verdict.replaceChildren(node('strong', '', result.action), node('code', '', result.clause ?? 'Default'),
+      verdict.replaceChildren(node('strong', 'decision', result.action), node('code', '', result.clause ?? 'Default'),
         node('p', '', result.reason));
       list.children[draft.rules.findIndex(r => r.name === result.clause)]?.classList.add('is-match');
     } catch (error) {
       const message = (error as Error).message;
       verdict.dataset.state = 'invalid';
-      verdict.replaceChildren(node('strong', '', 'Check input'), node('p', '', message));
+      verdict.replaceChildren(node('strong', 'decision', 'Check input'), node('p', '', message));
       problems.append(node('div', '', message));
     }
   }
