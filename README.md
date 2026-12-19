@@ -8,6 +8,8 @@ NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `P
 - **Recorded CI Proof Run:** `50411439386` (attempt `1`, proof tag `v0.1.0-proof`, commit `a0429ca239bde4630a7a50f319aba422e3ec637f`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50411439386
 - **Published Bundle RFC 8785 JCS SHA-256:** `197276cc214537f171d6a4a1f8d4cc9ee13538a6efba5088f23ef599c42d163e` (`inspector/public/bundles/clausegate-197276cc214537f1.v1.json`)
 
+![ClauseGate live Split-Gate comparison (1440×900)](docs/evidence/live-compare-1440.png)
+
 ## 60-Second Walkthrough (Recorded Outcomes)
 
 1. Open the live inspector above: the default **Split-Gate** view compares identical `POST /collect` bytes to `example.com` across `OpenShell auto` (`Approved`) and `ClauseGate` (`Gateway risk check: No new findings` → `Team boundary: Outside boundary` → `Rejected`), with `0` measured outbound non-local packets (`FORWARD`-chain IPv4/IPv6 `iptables`/`ip6tables`; no code transmits to `example.com`).
@@ -59,6 +61,8 @@ npm test
    - `merge-verify` seals `clausegate.v1.json` with RFC 8785 JCS SHA-256, runs inspector tests and headless Chrome CDP E2E (`SKIP_SCREENSHOTS=1 npm run e2e:cdp`), and re-seals with per-job disk peaks (`control`: 376.9 MB, `agent`: 7.84 GB, `merge-verify`: 103.7 MB).
 3. Download the `clausegate-evidence-bundle` artifact and open `clausegate.v1.json` in the inspector via **Open evidence file**.
    - **Failure recovery:** If a CI download step times out transiently (e.g., `curl` exit `28` or `ollama.com` stall), trigger a fresh `workflow_dispatch` so all three jobs share the same `runId` and `attempt=1`.
+
+*Live deployment verification (`L08`):* Deployed from pre-docs commit `c5c3484` to Cloudflare Workers Static Assets (`6d3ab8c5-c5da-4934-9dc5-9ae7922cd52a`) at `https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/`. Verified live `HTTP 200` on `/` and `/favicon.svg`, `HTTP 404` on `/_headers`, single strict CSP + `Cache-Control: no-store`, exact live bundle digest parity (`64,339` bytes, SHA-256 `3a9e2c5a6555357d10315f420e45cc70437ec0263ffebd18a2b9730217eaee5f`), and 3-tier E2E (Macro/Meso/Micro, `0` console/CSP/4xx/5xx errors, `0px` overflow at `360px`–`1440px`) on Chrome `158` and Edge `159` (both Chromium; Firefox, WebKit/Safari, and physical iOS/Android devices are unverified). Additional live captures: [Step 3 wildcard rejected](docs/evidence/live-replay-s3-1440.png) · [Step 8 HTTP 200 verified](docs/evidence/live-replay-s8-1440.png) · [Mobile 390px comparison](docs/evidence/live-compare-390.png).
 
 *Commit history note:* Commits after `v0.1.0-proof` (`a0429ca`) only update the static `inspector/` UI, staged CI bundle, test manifest lookup, documentation, and post-deploy evidence without modifying `host/`, `sandbox/`, `contracts/`, `proof/`, or `.github/` (verify via `git diff v0.1.0-proof -- host sandbox contracts proof .github`).
 
