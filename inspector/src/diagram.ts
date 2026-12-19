@@ -973,31 +973,31 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
   // Recessed single vertical channel
   svg.appendChild(
     svgEl('rect', {
-      x: 16,
+      x: 12,
       y: 6,
-      width: 312,
+      width: 320,
       height: 256,
       class: 'cg-channel-fill',
     }),
   );
   // Left & right double-wall rails
   svg.appendChild(
-    svgEl('rect', { x: 10, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 6, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
   );
   svg.appendChild(
-    svgEl('rect', { x: 328, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 332, y: 6, width: 6, height: 256, class: 'cg-wall-band' }),
   );
 
   // Gate 1 header & live status
   svg.appendChild(
-    svgEl('text', { x: 28, y: 74, class: 'cg-shutter-name' }, 'Gateway risk check'),
+    svgEl('text', { x: 24, y: 72, class: 'cg-shutter-name' }, 'Gateway risk check'),
   );
   svg.appendChild(
     svgEl(
       'text',
       {
-        x: 316,
-        y: 74,
+        x: 320,
+        y: 72,
         'text-anchor': 'end',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '1',
@@ -1005,18 +1005,18 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
       step.shutter1Status,
     ),
   );
-  svg.appendChild(buildVerticalShutter(86, 16, 328, step.shutter1Open, '1'));
+  svg.appendChild(buildVerticalShutter(88, 12, 332, step.shutter1Open, '1'));
 
   // Gate 2 header & live status
   svg.appendChild(
-    svgEl('text', { x: 28, y: 158, class: 'cg-shutter-name' }, 'Team boundary'),
+    svgEl('text', { x: 24, y: 156, class: 'cg-shutter-name' }, 'Team boundary'),
   );
   svg.appendChild(
     svgEl(
       'text',
       {
-        x: 316,
-        y: 158,
+        x: 320,
+        y: 156,
         'text-anchor': 'end',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '2',
@@ -1024,7 +1024,7 @@ export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
       step.shutter2Status,
     ),
   );
-  svg.appendChild(buildVerticalShutter(170, 16, 328, step.shutter2Open, '2'));
+  svg.appendChild(buildVerticalShutter(172, 12, 332, step.shutter2Open, '2'));
 
   // Persistent slots for tile & outcome
   svg.appendChild(svgEl('g', { 'data-replay-tile': 'true' }));
@@ -1071,7 +1071,7 @@ export function updateMobileReplayChannelSvg(svg: SVGSVGElement, step: ReplaySte
 
   const tileSlot = svg.querySelector<SVGGElement>('[data-replay-tile="true"]');
   if (tileSlot) {
-    const tileY = passedBoth ? 178 : step.outcomeKind === 'rejected' ? 94 : 10;
+    const tileY = passedBoth ? 182 : step.outcomeKind === 'rejected' ? 98 : 10;
     tileSlot.replaceChildren(
       buildEngravedTile(
         29,

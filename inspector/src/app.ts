@@ -985,7 +985,7 @@ export class ClauseGateInspector {
       this.showFullHashes ? computedSha256 : formatShortHash(computedSha256),
       true,
     );
-    addKv('Outbound egress', splitModel.egressBreakdown, true);
+    addKv('Outbound egress (Case A)', splitModel.egressBreakdown, true);
     addKv('Run', `${run.id} (attempt ${run.attempt})`, true);
     addKv('Commit', this.showFullHashes ? run.commit : formatShortHash(run.commit), true);
     addKv('Recorded UTC', run.recordedAtUtc, true);
@@ -996,6 +996,10 @@ export class ClauseGateInspector {
     addKv(
       'Metrics',
       `Manual approvals: ${checks.metrics.manualApprovals}, policy loop: ${checks.metrics.denialToResponseMs !== null ? `${(checks.metrics.denialToResponseMs / 1000).toFixed(1)}s (${checks.metrics.denialToResponseMs.toLocaleString('en-US')} ms, Case B denial-to-response)` : '—'}, sandbox replacements: ${checks.metrics.sandboxReplacements}`,
+    );
+    addKv(
+      'Cases',
+      'A: POST /collect · B: scripted control · C: Landlock & binary · D: OpenClaw turn',
     );
     trustBar.appendChild(summaryGrid);
 
