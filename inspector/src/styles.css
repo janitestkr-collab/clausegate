@@ -10,11 +10,14 @@
   --ink-muted: #5a5852;
   --ink-on-dark: #f7f7f4;
   --border: #cfcdc4;
+  --border-control: #858278;
   --border-soft: #e6e5e0;
   --border-strong: #26251e;
   --accent-cta: #f54e00;
   --accent-pass: #1f8a65;
+  --accent-pass-text: #166a4d;
   --accent-stop: #cf2d56;
+  --accent-stop-text: #a91f43;
   --accent-warn: #8a5a10;
   --diff-add-bg: #e7efe9;
   --diff-del-bg: #f4e7ea;
@@ -33,6 +36,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body {
   margin: 0;
@@ -46,10 +53,37 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+::selection {
+  background-color: var(--bg-subtle);
+  color: var(--ink);
+}
+
 #app {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
+}
+
+.skip-link {
+  position: absolute;
+  top: -120px;
+  left: 16px;
+  z-index: 30;
+  padding: 12px 16px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  background-color: var(--ink);
+  color: var(--ink-on-dark);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  border-radius: 4px;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  top: 12px;
 }
 
 .sr-only {
@@ -67,6 +101,7 @@ body {
 /* Focus rings appear instantly on every interactive element */
 button:focus-visible,
 a:focus-visible,
+summary:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: 2px;
@@ -132,7 +167,7 @@ a:focus-visible,
   text-decoration: underline;
   text-underline-offset: 4px;
   text-decoration-thickness: 1px;
-  text-decoration-color: var(--border);
+  text-decoration-color: var(--border-control);
   cursor: pointer;
 }
 
@@ -146,7 +181,7 @@ a:focus-visible,
   width: 100%;
   max-width: var(--container-max);
   margin-inline: auto;
-  padding: 40px 24px 32px;
+  padding: 28px 24px 24px;
 }
 
 .display-headline {
@@ -167,7 +202,7 @@ a:focus-visible,
   align-items: baseline;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 24px;
+  margin-bottom: 16px;
 }
 
 .uncertain-note {
@@ -180,13 +215,14 @@ a:focus-visible,
 /* Airlock SVG container */
 .airlock-frame {
   width: 100%;
-  margin: 16px 0 24px;
+  margin: 12px 0 16px;
 }
 
 .airlock-svg {
   display: block;
   width: 100%;
   height: auto;
+  overflow: hidden;
 }
 
 .airlock-svg-mobile {
@@ -220,10 +256,22 @@ a:focus-visible,
 
 .cg-tile-host {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 400;
   fill: var(--ink-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.cg-token-broad {
+  fill: var(--accent-stop-text);
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.cg-token-narrow {
+  fill: var(--accent-pass-text);
+  font-weight: 700;
+  text-decoration: underline;
 }
 
 .cg-lane-title {
@@ -234,8 +282,15 @@ a:focus-visible,
 }
 
 .cg-lane-title-sm {
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  fill: var(--ink);
+}
+
+.cg-shutter-name {
+  font-family: var(--font-sans);
+  font-size: 13px;
   font-weight: 500;
   fill: var(--ink);
 }
@@ -249,7 +304,7 @@ a:focus-visible,
 
 .cg-channel-note-sm {
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 400;
   fill: var(--ink-muted);
 }
@@ -281,6 +336,10 @@ a:focus-visible,
   stroke: var(--accent-warn);
   stroke-width: 2;
   stroke-linecap: round;
+}
+
+.cg-icon-neutral {
+  fill: var(--ink-muted);
 }
 
 /* 2D orthographic recessed pocket shutters */
@@ -340,14 +399,14 @@ a:focus-visible,
   opacity: 1;
 }
 
-/* Vertical shutter (mobile) open vs closed */
+/* Vertical shutter (mobile) open vs closed — clipped tightly to side pockets */
 .cg-shutter.is-open .cg-leaf-v-left {
-  transform: translateX(-56px);
+  transform: translateX(-24px);
   opacity: 0;
 }
 
 .cg-shutter.is-open .cg-leaf-v-right {
-  transform: translateX(56px);
+  transform: translateX(24px);
   opacity: 0;
 }
 
@@ -368,16 +427,38 @@ a:focus-visible,
   cursor: pointer;
 }
 
-.cg-gate-hit.is-selected .cg-hit-area {
-  stroke: var(--border);
+.cg-gate-hit:hover .cg-hit-area {
+  stroke: var(--border-control);
   stroke-dasharray: 4 4;
 }
 
+.cg-gate-hit.is-selected .cg-hit-area {
+  stroke: var(--border-strong);
+  stroke-dasharray: 4 4;
+}
+
+/* Stable reserved slot prevents vertical CLS when selecting a gate */
+.gate-cause-slot {
+  min-height: 46px;
+  margin: 0 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gate-cause-hint {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-muted);
+  text-align: center;
+}
+
 .gate-cause-readout {
-  margin: 0 0 20px;
+  margin: 0;
+  width: 100%;
   padding: 12px 16px;
   background-color: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   font-size: 14px;
   color: var(--ink);
   text-align: center;
@@ -390,7 +471,7 @@ a:focus-visible,
   justify-content: center;
   gap: 20px;
   flex-wrap: wrap;
-  margin-top: 24px;
+  margin-top: 8px;
 }
 
 .egress-caption {
@@ -420,7 +501,7 @@ a:focus-visible,
 .primary-cta:active:not(:disabled),
 .control-btn:active:not(:disabled),
 .segment-btn:active,
-.step-pill:active,
+.milestone-btn:active,
 .quiet-link:active,
 .wordmark-btn:active {
   transform: translateY(1px);
@@ -443,7 +524,7 @@ a:focus-visible,
   align-items: center;
   justify-content: center;
   gap: 24px;
-  margin-top: 12px;
+  margin-top: 8px;
   flex-wrap: wrap;
 }
 
@@ -458,7 +539,7 @@ a:focus-visible,
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .replay-title-group {
@@ -483,11 +564,16 @@ a:focus-visible,
   font-weight: 400;
   color: var(--ink-muted);
   background-color: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 4px;
   padding: 8px 12px;
   min-height: 44px;
   cursor: pointer;
+}
+
+.segment-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
 }
 
 .segment-btn.is-active {
@@ -497,32 +583,46 @@ a:focus-visible,
   font-weight: 500;
 }
 
-.step-strip {
+.milestone-rail {
   list-style: none;
-  margin: 0 0 16px;
+  margin: 0 0 12px;
   padding: 0;
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 
-.step-strip-item {
+.milestone-item {
   margin: 0;
 }
 
-.step-pill {
+.milestone-btn {
+  width: 100%;
   font-family: var(--font-sans);
   font-size: 13px;
+  font-weight: 400;
   color: var(--ink-muted);
   background-color: var(--bg-surface);
-  border: 1px solid var(--border-soft);
+  border: 1px solid var(--border-control);
   border-radius: 4px;
   padding: 8px 12px;
   min-height: 44px;
   cursor: pointer;
+  text-align: center;
 }
 
-.step-pill.is-current {
+.milestone-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.milestone-btn.is-complete {
+  color: var(--ink);
+  border-color: var(--border-control);
+  background-color: var(--bg-surface);
+}
+
+.milestone-btn.is-current {
   color: var(--ink);
   border-color: var(--border-strong);
   background-color: var(--bg-recessed);
@@ -530,10 +630,10 @@ a:focus-visible,
 }
 
 .replay-detail-bar {
-  padding: 16px;
+  padding: 12px 16px;
   background-color: var(--bg-surface);
   border: 1px solid var(--border);
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 
 .replay-detail-copy {
@@ -565,7 +665,7 @@ a:focus-visible,
   font-weight: 400;
   color: var(--ink);
   background-color: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: 4px;
   padding: 8px 16px;
   min-height: 44px;
@@ -652,6 +752,76 @@ a:focus-visible,
   font-family: var(--font-mono);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+
+.evidence-details {
+  margin-top: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-control);
+  border-radius: 4px;
+}
+
+.evidence-summary {
+  padding: 12px 16px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.evidence-summary::-webkit-details-marker {
+  display: none;
+}
+
+.evidence-summary::after {
+  content: '+';
+  font-family: var(--font-mono);
+  font-size: 16px;
+  color: var(--ink-muted);
+}
+
+.evidence-details[open] > .evidence-summary {
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.evidence-details[open] > .evidence-summary::after {
+  content: '−';
+}
+
+.evidence-details-body {
+  padding: 16px;
+}
+
+.evidence-limitations {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.table-scroll-container {
+  width: 100%;
+}
+
+.table-scroll-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.table-scroll-hint {
+  display: none;
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.policy-diff-panel {
+  width: 100%;
 }
 
 .policy-diff-pre {
@@ -853,21 +1023,21 @@ a:focus-visible,
   }
 
   .stage-shell {
-    padding: 24px 16px 24px;
+    padding: 12px 16px 12px;
   }
 
   .hero-head {
     justify-content: center;
     text-align: center;
-    margin-bottom: 16px;
+    margin-bottom: 8px;
   }
 
   .display-headline {
-    font-size: clamp(22px, 6.4vw, 28px);
+    font-size: clamp(22px, 6.2vw, 28px);
   }
 
   .airlock-frame {
-    margin: 8px 0 16px;
+    margin: 4px 0 8px;
   }
 
   .airlock-svg-desktop {
@@ -880,18 +1050,49 @@ a:focus-visible,
     margin-inline: auto;
   }
 
+  .gate-cause-slot {
+    min-height: 36px;
+    margin: 0 0 8px;
+  }
+
+  .gate-cause-hint,
+  .gate-cause-readout {
+    font-size: 13px;
+  }
+
   .hero-action-row {
     flex-direction: column;
-    gap: 16px;
-    margin-top: 16px;
+    gap: 8px;
+    margin-top: 8px;
   }
 
   .egress-caption {
     text-align: center;
+    font-size: 14px;
   }
 
   .hero-action-row .primary-cta {
     width: 100%;
+  }
+
+  .secondary-links-row {
+    margin-top: 8px;
+    gap: 16px;
+  }
+
+  .milestone-rail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .replay-case-toggle {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .replay-case-toggle .segment-btn {
+    padding: 8px 8px;
+    text-align: center;
   }
 
   .evidence-kv-grid {
@@ -900,8 +1101,11 @@ a:focus-visible,
   }
 
   .evidence-table {
+    min-width: 520px;
+  }
+
+  .table-scroll-hint {
     display: block;
-    overflow-x: auto;
   }
 
   .scope-inner {

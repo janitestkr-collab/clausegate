@@ -441,11 +441,11 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       'Try again',
       'Previous',
       'Next',
-      'Pause',
-      'Resume',
       'Start over',
+      'Back to comparison',
       'Return to CI replay',
       'View run',
+      'Skip to main content',
     ];
 
     for (const phrase of requiredStrings) {
@@ -467,6 +467,10 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.equal(split.gatedOutcome, 'Rejected');
     assert.equal(
       split.egressStatement,
+      'No request left the sandbox (0 measured outbound packets).',
+    );
+    assert.equal(
+      split.egressBreakdown,
       '0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts · iptables-CG_EGRESS_AUDIT).',
     );
 
@@ -604,9 +608,14 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
       sha256: fixtureObj.sha256,
     });
     assert.equal(
-      split.egressStatement.includes('0 measured egress packets'),
+      split.egressStatement.includes('0 measured outbound packets'),
       false,
       'Must not claim zero measured packets when DNS counter > 0',
+    );
+    assert.equal(
+      split.egressBreakdown.includes('0 measured egress packets'),
+      false,
+      'Breakdown must not claim zero measured packets when DNS counter > 0',
     );
 
     const appSource = fs.readFileSync(path.join(inspectorDir, 'src', 'app.ts'), 'utf8');
@@ -766,10 +775,12 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.equal(noPostBSteps[7].outcomeKind, 'uncertain');
     assert.notEqual(noPostBSteps[7].label, 'HTTP 200');
 
-    // 5. P1-1: Split-Gate egress statement uses exact measured packet units and never labels TCP/443 packets "HTTP POSTs"
+    // 5. P1-1: Split-Gate egress breakdown uses exact measured packet units and never labels TCP/443 packets "HTTP POSTs"
     const split = replayMod.deriveSplitGateModel(fixtureObj);
-    assert.match(split.egressStatement, /TCP\/443: 0 pkts/);
+    assert.equal(split.egressStatement, 'No request left the sandbox (0 measured outbound packets).');
+    assert.match(split.egressBreakdown, /TCP\/443: 0 pkts/);
     assert.equal(/HTTP POSTs/i.test(split.egressStatement), false);
+    assert.equal(/HTTP POSTs/i.test(split.egressBreakdown), false);
 
     // 6. P1-5: syntheticExtra rejected in checks.liveReceipts and run.disk.jobs
     const extraReceipt = structuredClone(fixtureObj.payload);
@@ -1009,5 +1020,54 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     const pBadWf = structuredClone(ciObj.payload);
     pBadWf.run.workflowUrl = 'https://github.com/janitestkr-collab/clausegate/actions/runs/99999999999';
     assert.equal((await verifierMod.verifyEvidenceBundle(JSON.stringify(await resealBundle(pBadWf)), { origin: 'local' })).ok, false);
+  });
+
+  it('S5 Pruning v2 regressions: clean hero caption + drawer egress breakdown, Case D default, 4-milestone rail, live shutter states, mobile replay SVG, <details> & a11y guards, and clean e2e tmpdir', () => {
+    const split = replayMod.deriveSplitGateModel(fixtureObj);
+    assert.equal(split.egressStatement, 'No request left the sandbox (0 measured outbound packets).');
+    assert.match(split.egressBreakdown, /TCP\/443: 0 pkts/);
+    assert.equal(split.egressStatement.includes('iptables'), false);
+
+    // Replay shutter statuses must not duplicate gate titles on Steps 1, 2, 4
+    const stepsD = replayMod.deriveReplaySteps(fixtureObj, 'D');
+    for (const idx of [0, 1, 3]) {
+      assert.notEqual(stepsD[idx].shutter1Status, 'Gateway risk check');
+      assert.notEqual(stepsD[idx].shutter2Status, 'Team boundary');
+    }
+    assert.equal(stepsD[2].highlightToken, '*');
+    assert.equal(stepsD[3].highlightToken, 'GHSA-jfh8-c2jp-5v3q');
+
+    const appSrc = fs.readFileSync(path.join(inspectorDir, 'src', 'app.ts'), 'utf8');
+    const diagramSrc = fs.readFileSync(path.join(inspectorDir, 'src', 'diagram.ts'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(inspectorDir, 'src', 'styles.css'), 'utf8');
+    const htmlSrc = fs.readFileSync(path.join(inspectorDir, 'index.html'), 'utf8');
+    const e2eSrc = fs.readFileSync(path.join(inspectorDir, 'scripts', 'e2e-cdp.mjs'), 'utf8');
+
+    // Replay defaults to Case D, ablates Resume/execCommand, uses 4 milestones + tablist + <details> + formatCounterexample
+    assert.ok(appSrc.includes("private replayCase: 'B' | 'D' = 'D';"));
+    assert.equal(appSrc.includes("execCommand('copy')"), false, 'Deprecated execCommand must be removed');
+    assert.equal(appSrc.includes('replay-play-pause'), false, 'Resume control must be ablated');
+    assert.ok(appSrc.includes("label: 'Denied'") && appSrc.includes("label: 'Too broad'") && appSrc.includes("label: 'Narrowed'") && appSrc.includes("label: 'Verified'"));
+    assert.ok(appSrc.includes("role', 'tablist'") || appSrc.includes("setAttribute('role', 'tablist')"));
+    assert.ok(appSrc.includes("el('details', 'evidence-details')"));
+    assert.ok(appSrc.includes('formatCounterexample(dec.prover?.counterexample)'));
+    assert.ok(appSrc.includes('scrollIntoView'));
+    assert.ok(appSrc.includes("ev.key === 'ArrowRight'") && appSrc.includes("ev.key === 'ArrowLeft'") && appSrc.includes("ev.key === 'Escape'"));
+
+    // Desktop & Mobile Replay SVGs + neutral dot + token highlights
+    assert.ok(diagramSrc.includes('export function buildMobileReplayChannelSvg'));
+    assert.ok(diagramSrc.includes('cg-token-broad') && diagramSrc.includes('cg-token-narrow'));
+    assert.ok(diagramSrc.includes('cg-icon-neutral'));
+
+    // CSS baseline & a11y guards: scrollbar-gutter, >=3:1 control border, skip-link, no 11px SVG text
+    assert.ok(cssSrc.includes('scrollbar-gutter: stable'));
+    assert.ok(cssSrc.includes('--border-control:'));
+    assert.ok(cssSrc.includes('.skip-link'));
+    assert.ok(htmlSrc.includes('class="skip-link"'));
+    assert.equal(/font-size:\s*1[01]px/.test(cssSrc), false, 'No <12px font-size allowed in CSS');
+
+    // No internal _private-research default path in public e2e script
+    assert.equal(e2eSrc.includes('_private-research'), false, 'e2e-cdp.mjs must not reference _private-research');
+    assert.ok(e2eSrc.includes("path.join(os.tmpdir(), 'clausegate-ui-qa-shots')"));
   });
 });

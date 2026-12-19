@@ -37,7 +37,7 @@ const sampleFixturePath = path.join(
 const SKIP_SCREENSHOTS = process.env.SKIP_SCREENSHOTS === '1';
 const SHOTS_DIR =
   process.env.CG_QA_SHOTS_DIR ||
-  path.resolve(repoRoot, '..', '_private-research', 'openclaw-r2', 'ui-qa-shots');
+  path.join(os.tmpdir(), 'clausegate-ui-qa-shots');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -449,16 +449,33 @@ async function run() {
         const bodyText = document.body.innerText;
         const h1Style = h1 ? getComputedStyle(h1) : null;
         const ctaRect = cta ? cta.getBoundingClientRect() : null;
+        const activeSvg = document.querySelector(window.innerWidth <= 720 ? '.airlock-svg-mobile' : '.airlock-svg-desktop');
+        const svgText = activeSvg ? activeSvg.textContent || '' : '';
+        const svgScale = activeSvg ? activeSvg.getBoundingClientRect().width / (activeSvg.viewBox.baseVal.width || 1) : 1;
+        const sub12Svg = activeSvg
+          ? [...activeSvg.querySelectorAll('text')].filter((t) => {
+              const fs = parseFloat(getComputedStyle(t).fontSize || '0') * svgScale;
+              return fs < 12;
+            }).length
+          : 0;
         return {
           scrollWidth: doc.scrollWidth,
           clientWidth: doc.clientWidth,
+          scrollHeight: doc.scrollHeight,
+          innerHeight: window.innerHeight,
           innerWidth: window.innerWidth,
           h1Text: h1?.textContent || '',
           h1Weight: h1Style?.fontWeight || '',
           ctaHeight: ctaRect ? Math.round(ctaRect.height) : 0,
           ctaBottom: ctaRect ? Math.round(ctaRect.bottom) : 0,
+          sub12Svg,
+          hasBothShuttersLabeled:
+            svgText.includes('Gateway risk check') &&
+            svgText.includes('No new findings') &&
+            svgText.includes('Team boundary') &&
+            svgText.includes('Outside boundary'),
           hasRecordedInCi: bodyText.includes('Recorded in CI'),
-          hasMeasuredZeroEgress: bodyText.includes('0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts'),
+          hasCleanZeroEgress: bodyText.includes('No request left the sandbox (0 measured outbound packets).'),
           hasScopeLine: bodyText.includes('The browser replays recorded checks. It cannot grant access.'),
         };
       })()`);
@@ -475,8 +492,15 @@ async function run() {
         vpMetrics.ctaBottom <= vp.height + 8,
         `${vp.name}: Primary CTA bottom (${vpMetrics.ctaBottom}) exceeds fold (${vp.height})`,
       );
+      assert.equal(
+        vpMetrics.scrollHeight <= vp.height + 4,
+        true,
+        `${vp.name}: Compare hero height ${vpMetrics.scrollHeight}px exceeds 1.0x viewport ${vp.height}px`,
+      );
+      assert.equal(vpMetrics.sub12Svg, 0, `${vp.name}: found ${vpMetrics.sub12Svg} SVG <text> nodes < 12px`);
+      assert.equal(vpMetrics.hasBothShuttersLabeled, true, `${vp.name}: both shutters must be labeled on SVG`);
       assert.equal(vpMetrics.hasRecordedInCi, true);
-      assert.equal(vpMetrics.hasMeasuredZeroEgress, true);
+      assert.equal(vpMetrics.hasCleanZeroEgress, true);
       assert.equal(vpMetrics.hasScopeLine, true);
 
       if (!SKIP_SCREENSHOTS) {
@@ -510,51 +534,81 @@ async function run() {
       });
     })()`);
 
-    // 3a. Click boundary gate shutter -> cause readout < 500ms
+    // 3a. Click boundary gate shutter -> cause readout < 500ms with 0px vertical CLS
+    const ctaTopBefore = await cdp.evalJs(
+      `Math.round(document.querySelector('[data-action="replay-fix"]').getBoundingClientRect().top)`,
+    );
     const t0 = Date.now();
     await cdp.evalJs(
       `document.querySelector('.airlock-svg-desktop [data-gate="boundary"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`,
     );
     await waitForSelector(cdp, '.gate-cause-readout', 500);
     const readoutMs = Date.now() - t0;
+    const ctaTopAfter = await cdp.evalJs(
+      `Math.round(document.querySelector('[data-action="replay-fix"]').getBoundingClientRect().top)`,
+    );
     assert.ok(readoutMs < 500, `Gate cause readout took ${readoutMs}ms >= 500ms`);
+    assert.ok(Math.abs(ctaTopAfter - ctaTopBefore) <= 2, `Gate click caused vertical CLS: ${ctaTopBefore} -> ${ctaTopAfter}`);
     const causeText = await cdp.evalJs(
       `document.querySelector('.gate-cause-readout').textContent`,
     );
     assert.ok(causeText.includes('Outside boundary'));
     assert.ok(causeText.includes('Counterexample'));
 
-    // 3b. Open Inspect evidence -> verify diff, prover output, Case C/D, Show full hashes, Download JSON
+    // 3b. Open Inspect evidence -> verify open summary/egress/diff, collapsed <details>, formatted counterexample, focus retention
     await cdp.evalJs(`document.querySelector('[data-action="toggle-evidence"]').click()`);
     await waitForSelector(cdp, '#evidence-drawer:not([hidden])');
-    const drawerText = await cdp.evalJs(
+    const drawerInitial = await cdp.evalJs(`(() => {
+      const d = document.querySelector('#evidence-drawer');
+      const details = [...d.querySelectorAll('details')];
+      return {
+        text: d.innerText,
+        detailsCount: details.length,
+        openDetailsCount: details.filter((x) => x.open).length,
+        hasTablist: Boolean(d.querySelector('[role="tablist"]')),
+      };
+    })()`);
+    assert.ok(drawerInitial.text.includes('Matches the published digest'));
+    assert.ok(drawerInitial.text.includes('TCP/443: 0 pkts'));
+    assert.ok(drawerInitial.text.includes('Compare policies'));
+    assert.equal(drawerInitial.detailsCount, 3, 'Prover, Case C/D, and Ledger must be <details>');
+    assert.equal(drawerInitial.openDetailsCount, 0, 'Secondary drawer sections must be collapsed by default');
+    assert.equal(drawerInitial.hasTablist, true, 'Policy diff switcher must use role=tablist');
+
+    // Expand <details> sections to verify formatted counterexample, Case C/D, and 56-row ledger
+    await cdp.evalJs(`document.querySelectorAll('#evidence-drawer details summary').forEach((s) => s.click())`);
+    const expandedDrawerText = await cdp.evalJs(
       `document.querySelector('#evidence-drawer').innerText`,
     );
-    assert.ok(drawerText.includes('Matches the published digest'));
-    assert.ok(drawerText.includes('Compare policies'));
-    assert.ok(drawerText.includes('Unsupported policy'));
-    assert.ok(drawerText.includes('CVE-2021-44228'));
+    assert.ok(expandedDrawerText.includes('Unsupported policy'));
+    assert.ok(expandedDrawerText.includes('CVE-2021-44228'));
+    assert.ok(expandedDrawerText.includes('Counterexample: POST /collect'));
+    assert.equal(expandedDrawerText.includes('{"domain"'), false, 'Counterexample must use formatted summary, not raw JSON');
 
-    // Toggle Show full hashes
+    // Toggle Show full hashes -> verify focus stays on button (not BODY)
     await cdp.evalJs(`(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Show full hashes');
+      const btn = document.querySelector('[data-action="toggle-full-hashes"]');
+      btn.focus();
       btn.click();
     })()`);
     await waitForSelector(cdp, '.hash-inventory');
-    const fullHashShown = await cdp.evalJs(
-      `document.querySelector('.hash-inventory').innerText.includes(${JSON.stringify(ciBundle.sha256)})`,
-    );
-    assert.equal(fullHashShown, true, 'Full 64-char SHA-256 must appear when toggled');
+    const hashFocusCheck = await cdp.evalJs(`(() => ({
+      hasFullSha: document.querySelector('.hash-inventory').innerText.includes(${JSON.stringify(ciBundle.sha256)}),
+      activeAction: document.activeElement?.getAttribute?.('data-action') || '',
+      activeTag: document.activeElement?.tagName || '',
+    }))()`);
+    assert.equal(hashFocusCheck.hasFullSha, true, 'Full 64-char SHA-256 must appear when toggled');
+    assert.equal(hashFocusCheck.activeTag, 'BUTTON');
+    assert.equal(hashFocusCheck.activeAction, 'toggle-full-hashes');
 
     // Collapse evidence again
     await cdp.evalJs(`document.querySelector('[data-action="toggle-evidence"]').click()`);
 
-    // 3c. Replay the fix stepper (all 8 steps, real 220ms shutter transitionrun P2-2, keyboard focus preservation P2-1, Case D P0-5)
+    // 3c. Replay the fix stepper (Case D default, 4-milestone rail, 3 controls, 220ms transitions, focus retention, Arrow keys)
     await cdp.evalJs(`document.querySelector('[data-action="replay-fix"]').click()`);
     await waitForSelector(cdp, '.replay-stage');
 
-    // P2-2: Verify normal-mode shutter duration is 0.22s and attach transitionrun listener + record initial SVG element identity
-    const normalMotionSetup = await cdp.evalJs(`(() => {
+    const replayInit = await cdp.evalJs(`(() => {
       const svg = document.querySelector('.airlock-svg-replay');
       const leaf = svg?.querySelector('.cg-leaf');
       window.__cgReplaySvgRef = svg;
@@ -566,15 +620,21 @@ async function run() {
       });
       return {
         leafDur: leaf ? getComputedStyle(leaf).transitionDuration : '',
+        caseDActive: document.querySelector('[data-action="replay-case-D"]')?.getAttribute('aria-pressed') === 'true',
+        milestoneCount: document.querySelectorAll('[data-milestone-id]').length,
+        hasResume: Boolean(document.querySelector('[data-action="replay-play-pause"]')),
       };
     })()`);
-    const leafDurs = normalMotionSetup.leafDur.split(',').map((s) => s.trim()).filter(Boolean);
+    const leafDurs = replayInit.leafDur.split(',').map((s) => s.trim()).filter(Boolean);
     assert.ok(
       leafDurs.length > 0 && leafDurs.every((d) => d === '0.22s'),
-      `P2-2: normal-mode shutter transitionDuration must be 0.22s (220ms), got: ${normalMotionSetup.leafDur}`,
+      `P2-2: normal-mode shutter transitionDuration must be 0.22s (220ms), got: ${replayInit.leafDur}`,
     );
+    assert.equal(replayInit.caseDActive, true, 'Case D · OpenClaw turn must be the default Replay case');
+    assert.equal(replayInit.milestoneCount, 4, 'Replay must use 4-milestone rail');
+    assert.equal(replayInit.hasResume, false, 'Resume auto-play button must be ablated');
 
-    // P2-1: Focus Next button and trigger Enter via CDP Input.dispatchKeyEvent from step 1 -> step 2
+    // Focus Next button and trigger Enter via CDP Input.dispatchKeyEvent from step 1 -> step 2
     await cdp.evalJs(`document.querySelector('[data-action="replay-next"]').focus()`);
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
@@ -597,37 +657,67 @@ async function run() {
       await sleep(60);
     }
     await sleep(260);
-    const replayEndCheck = await cdp.evalJs(`(() => ({
-      text: document.querySelector('.replay-stage')?.innerText || '',
-      activeTag: document.activeElement?.tagName || '',
-      activeAction: document.activeElement?.getAttribute?.('data-action') || '',
-      transitionRuns: window.__cgTransitionRuns || 0,
-      sameSvg: document.querySelector('.airlock-svg-replay') === window.__cgReplaySvgRef,
-    }))()`);
+    const replayEndCheck = await cdp.evalJs(`(() => {
+      const svg = document.querySelector('.airlock-svg-replay');
+      const gate2 = svg?.querySelector('[data-shutter="2"]');
+      const outcome = svg?.querySelector('[data-replay-outcome="true"]');
+      const g2Rect = gate2?.getBoundingClientRect();
+      const outRect = outcome?.getBoundingClientRect();
+      return {
+        text: document.querySelector('.replay-stage')?.innerText || '',
+        nextLabel: document.querySelector('[data-replay-next-label]')?.textContent || '',
+        activeTag: document.activeElement?.tagName || '',
+        activeAction: document.activeElement?.getAttribute?.('data-action') || '',
+        transitionRuns: window.__cgTransitionRuns || 0,
+        sameSvg: svg === window.__cgReplaySvgRef,
+        outcomeRightOfGate2: Boolean(g2Rect && outRect && outRect.left > g2Rect.right),
+      };
+    })()`);
     assert.ok(replayEndCheck.text.includes('HTTP 200'));
     assert.ok(replayEndCheck.text.includes('CVE-2021-44228'));
-    assert.equal(replayEndCheck.activeTag, 'BUTTON', 'P2-1: focus must shift to valid enabled BUTTON when Next disables at step 8');
-    assert.equal(replayEndCheck.activeAction, 'replay-prev', 'P2-1: focus should shift to Previous when Next disables at step 8');
+    assert.equal(replayEndCheck.nextLabel, 'Start over', 'Next CTA must become Start over on Step 8');
+    assert.equal(replayEndCheck.activeTag, 'BUTTON');
+    assert.equal(replayEndCheck.activeAction, 'replay-next');
     assert.equal(replayEndCheck.sameSvg, true, 'P2-2: SVG node must remain mounted across all 8 replay steps');
+    assert.equal(replayEndCheck.outcomeRightOfGate2, true, 'F6: Step 8 outcome must render right of Gate 2');
     assert.ok(replayEndCheck.transitionRuns >= 1, `P2-2: expected real shutter transitionrun >= 1 in normal mode, got ${replayEndCheck.transitionRuns}`);
 
-    // P0-5: Switch to Case D and verify Step 3 uses sb-05 and GET /v1/vulns/* (not Case B sb-03 or * *)
-    await cdp.evalJs(`document.querySelector('[data-action="replay-case-D"]').click()`);
-    await sleep(40);
-    await cdp.evalJs(`document.querySelector('[data-action="replay-step-2"]').click()`);
+    // Verify Case D Step 3 via milestone jump (Too broad) uses sb-05 and GET /v1/vulns/*
+    await cdp.evalJs(`document.querySelector('[data-action="replay-milestone-1"]').click()`);
     await sleep(40);
     const caseDStep3 = await cdp.evalJs(`(() => ({
       meta: document.querySelector('[data-replay-meta]')?.textContent || '',
       svgText: document.querySelector('.airlock-svg-replay')?.textContent || '',
+      hasBroadToken: Boolean(document.querySelector('.airlock-svg-replay .cg-token-broad')),
     }))()`);
     assert.ok(caseDStep3.meta.includes('sb-05'), `P0-5: Case D Step 3 must show sb-05, got: ${caseDStep3.meta}`);
     assert.ok(caseDStep3.svgText.includes('GET /v1/vulns/*'), `P0-5: Case D Step 3 must show GET /v1/vulns/*, got: ${caseDStep3.svgText}`);
+    assert.equal(caseDStep3.hasBroadToken, true, 'Step 3 must visually highlight wildcard * token');
 
-    // Previous, Start over, Return to CI replay
+    // ArrowRight -> Step 4 must highlight narrowed advisory token; switch to Case B -> sb-03
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight' });
+    await sleep(40);
+    const step4Check = await cdp.evalJs(`(() => ({
+      summary: document.querySelector('[data-replay-summary]')?.textContent || '',
+      hasNarrowToken: Boolean(document.querySelector('.airlock-svg-replay .cg-token-narrow')),
+    }))()`);
+    assert.ok(step4Check.summary.includes('Step 4 of 8'));
+    assert.equal(step4Check.hasNarrowToken, true, 'Step 4 must visually highlight narrowed advisory token');
+
+    await cdp.evalJs(`document.querySelector('[data-action="replay-case-B"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.querySelector('[data-action="replay-milestone-1"]').click()`);
+    await sleep(40);
+    const caseBStep3Meta = await cdp.evalJs(`document.querySelector('[data-replay-meta]')?.textContent || ''`);
+    assert.ok(caseBStep3Meta.includes('sb-03'), `Case B Step 3 must show sb-03, got: ${caseBStep3Meta}`);
+
+    // Previous, Start over via Step 8, Back to comparison
     await cdp.evalJs(`(() => {
       document.querySelector('[data-action="replay-prev"]').click();
-      document.querySelector('[data-action="replay-start-over"]').click();
-      document.querySelector('[data-action="replay-return"]').click();
+      document.querySelector('[data-action="replay-milestone-3"]').click();
+      document.querySelector('[data-action="replay-next"]').click();
+      document.querySelector('[data-action="replay-back"]').click();
     })()`);
     await waitForSelector(cdp, '.hero-stage');
 

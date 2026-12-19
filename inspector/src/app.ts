@@ -6,8 +6,10 @@ import {
 } from './bundle-verifier.js';
 import {
   buildDesktopSplitGateSvg,
+  buildMobileReplayChannelSvg,
   buildMobileSplitGateSvg,
   buildReplayChannelSvg,
+  updateMobileReplayChannelSvg,
   updateReplayChannelSvg,
   type GateSelectionId,
 } from './diagram.js';
@@ -18,6 +20,7 @@ import {
   deriveSplitGateModel,
   findBroadScopeRejection,
   findNarrowApproval,
+  formatCounterexample,
   isCaseCNonCurlVerified,
   isCaseDAgentSessionVerified,
 } from './replay-model.js';
@@ -37,6 +40,21 @@ function el<K extends keyof HTMLElementTagNameMap>(
 type ViewMode = 'compare' | 'replay';
 type DiffTab = 'case-a' | 'case-b-narrow' | 'case-d-narrow' | 'case-b-boundary';
 
+interface ReplayMilestone {
+  id: number;
+  label: string;
+  jumpIndex: number;
+  minIndex: number;
+  maxIndex: number;
+}
+
+const REPLAY_MILESTONES: readonly ReplayMilestone[] = [
+  { id: 0, label: 'Denied', jumpIndex: 1, minIndex: 0, maxIndex: 1 },
+  { id: 1, label: 'Too broad', jumpIndex: 2, minIndex: 2, maxIndex: 2 },
+  { id: 2, label: 'Narrowed', jumpIndex: 3, minIndex: 3, maxIndex: 5 },
+  { id: 3, label: 'Verified', jumpIndex: 7, minIndex: 6, maxIndex: 7 },
+];
+
 export interface InspectorOptions {
   manifest?: PublishedBundleManifest;
   fetchFn?: typeof fetch;
@@ -54,15 +72,14 @@ export class ClauseGateInspector {
   private localError: { headline: string; detail: string } | null = null;
 
   private mode: ViewMode = 'compare';
-  private replayCase: 'B' | 'D' = 'B';
+  private replayCase: 'B' | 'D' = 'D';
   private replayStepIndex = 0;
-  private replayPlaying = false;
-  private replayTimer: number | null = null;
 
   private selectedGate: GateSelectionId | null = null;
   private evidenceOpen = false;
   private showFullHashes = false;
-  private activeDiffTab: DiffTab = 'case-b-narrow';
+  private activeDiffTab: DiffTab = 'case-d-narrow';
+  private openDetails = new Set<string>();
   private dragActive = false;
 
   private liveAnnouncement = '';
@@ -85,6 +102,7 @@ export class ClauseGateInspector {
     document.body.appendChild(this.fileInput);
 
     this.bindGlobalDropHandlers();
+    this.bindKeyboardShortcuts();
   }
 
   public async init(): Promise<void> {
@@ -107,45 +125,90 @@ export class ClauseGateInspector {
     }
   }
 
-  private stopReplayTimer(): void {
-    if (this.replayTimer !== null) {
-      window.clearInterval(this.replayTimer);
-      this.replayTimer = null;
-    }
-    this.replayPlaying = false;
-  }
-
-  private startReplayTimer(): void {
-    this.stopReplayTimer();
-    if (!this.activeBundle) return;
-    const steps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
-    if (this.replayStepIndex >= steps.length - 1) {
-      this.replayStepIndex = 0;
-    }
-    this.replayPlaying = true;
-    const delayMs = this.prefersReducedMotion() ? 2200 : 1800;
-    this.replayTimer = window.setInterval(() => {
-      if (!this.activeBundle) {
-        this.stopReplayTimer();
+  private bindKeyboardShortcuts(): void {
+    window.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
         return;
       }
-      const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
-      if (this.replayStepIndex < currentSteps.length - 1) {
-        this.replayStepIndex += 1;
-        this.announce(
-          `Step ${this.replayStepIndex + 1} of ${currentSteps.length}: ${currentSteps[this.replayStepIndex].label}`,
-        );
-        this.render();
-      } else {
-        this.stopReplayTimer();
-        this.render();
+
+      if (ev.key === 'Escape') {
+        if (this.localError) {
+          ev.preventDefault();
+          this.localError = null;
+          this.render();
+          return;
+        }
+        if (this.evidenceOpen) {
+          ev.preventDefault();
+          this.evidenceOpen = false;
+          this.announce('Evidence details collapsed.');
+          this.render();
+          this.root.querySelector<HTMLButtonElement>('[data-action="toggle-evidence"]')?.focus();
+          return;
+        }
+        if (this.selectedGate) {
+          ev.preventDefault();
+          this.selectedGate = null;
+          this.render();
+          return;
+        }
       }
-    }, delayMs);
+
+      if (
+        this.mode === 'replay' &&
+        this.activeBundle &&
+        (!target || !target.closest('[role="tablist"]'))
+      ) {
+        const steps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
+        if (ev.key === 'ArrowRight') {
+          if (this.replayStepIndex < steps.length - 1) {
+            ev.preventDefault();
+            this.replayStepIndex += 1;
+            this.announce(
+              `Step ${this.replayStepIndex + 1} of ${steps.length}: ${steps[this.replayStepIndex].label}`,
+            );
+            this.render();
+          }
+        } else if (ev.key === 'ArrowLeft') {
+          if (this.replayStepIndex > 0) {
+            ev.preventDefault();
+            this.replayStepIndex -= 1;
+            this.announce(
+              `Step ${this.replayStepIndex + 1} of ${steps.length}: ${steps[this.replayStepIndex].label}`,
+            );
+            this.render();
+          }
+        }
+      }
+    });
+  }
+
+  private toggleEvidenceDrawer(): void {
+    this.evidenceOpen = !this.evidenceOpen;
+    this.announce(
+      this.evidenceOpen ? 'Evidence details expanded.' : 'Evidence details collapsed.',
+    );
     this.render();
+    if (this.evidenceOpen) {
+      const drawer = this.root.querySelector<HTMLElement>('#evidence-drawer');
+      if (drawer && typeof drawer.scrollIntoView === 'function') {
+        drawer.scrollIntoView({
+          behavior: this.prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
+    }
   }
 
   public async loadDefaultBundle(): Promise<void> {
-    this.stopReplayTimer();
     this.loading = true;
     this.loadFailed = false;
     this.localError = null;
@@ -267,7 +330,6 @@ export class ClauseGateInspector {
 
     this.announce('Checking evidence…');
     this.localError = null;
-    this.stopReplayTimer();
 
     try {
       const buffer = await file.arrayBuffer();
@@ -310,7 +372,6 @@ export class ClauseGateInspector {
   }
 
   private returnToCiReplay(): void {
-    this.stopReplayTimer();
     this.localError = null;
     this.selectedGate = null;
     this.replayStepIndex = 0;
@@ -322,6 +383,13 @@ export class ClauseGateInspector {
       return;
     }
     void this.loadDefaultBundle();
+  }
+
+  private backToComparison(): void {
+    this.mode = 'compare';
+    this.selectedGate = null;
+    this.announce('Returned to comparison.');
+    this.render();
   }
 
   private downloadBundleJson(): void {
@@ -348,19 +416,35 @@ export class ClauseGateInspector {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(hash);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = hash;
-        ta.className = 'sr-only';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
+        this.announce('Copied SHA-256 hash to clipboard.');
+        return;
       }
-      this.announce('Copied SHA-256 hash to clipboard.');
+      if (!this.showFullHashes) {
+        this.showFullHashes = true;
+        this.render();
+      }
+      this.announce('Clipboard unavailable. Select the full SHA-256 hash below to copy.');
     } catch {
-      this.announce('Could not copy hash to clipboard.');
+      if (!this.showFullHashes) {
+        this.showFullHashes = true;
+        this.render();
+      }
+      this.announce('Could not copy hash automatically. Select the full hash below.');
     }
+  }
+
+  private wrapScrollTable(table: HTMLTableElement, label: string): HTMLElement {
+    const outer = el('div', 'table-scroll-container');
+    const wrap = el('div', 'table-scroll-wrap');
+    wrap.tabIndex = 0;
+    wrap.setAttribute('role', 'region');
+    wrap.setAttribute('aria-label', label);
+    wrap.appendChild(table);
+    outer.appendChild(wrap);
+    outer.appendChild(
+      el('p', 'table-scroll-hint', 'Scroll horizontally to inspect all columns →'),
+    );
+    return outer;
   }
 
   private buildMasthead(): HTMLElement {
@@ -369,9 +453,9 @@ export class ClauseGateInspector {
 
     const brand = el('button', 'wordmark-btn', 'ClauseGate');
     brand.type = 'button';
+    brand.setAttribute('data-action', 'brand-home');
     brand.addEventListener('click', () => {
       if (this.activeBundle) {
-        this.stopReplayTimer();
         this.mode = 'compare';
         this.selectedGate = null;
         this.render();
@@ -389,16 +473,19 @@ export class ClauseGateInspector {
       if (this.activeBundle.origin === 'local' && this.ciBundle) {
         const returnBtn = el('button', 'quiet-link desktop-only', 'Return to CI replay');
         returnBtn.type = 'button';
+        returnBtn.setAttribute('data-action', 'return-ci-replay');
         returnBtn.addEventListener('click', () => this.returnToCiReplay());
         right.appendChild(returnBtn);
       }
       const openBtn = el('button', 'quiet-link desktop-only', 'Open evidence file');
       openBtn.type = 'button';
+      openBtn.setAttribute('data-action', 'open-evidence-file');
       openBtn.addEventListener('click', () => this.openFilePicker());
       right.appendChild(openBtn);
     } else {
       const openBtn = el('button', 'quiet-link desktop-only', 'Open evidence file');
       openBtn.type = 'button';
+      openBtn.setAttribute('data-action', 'open-evidence-file');
       openBtn.addEventListener('click', () => this.openFilePicker());
       right.appendChild(openBtn);
     }
@@ -467,6 +554,7 @@ export class ClauseGateInspector {
     );
     section.appendChild(diagramFrame);
 
+    const causeSlot = el('div', 'gate-cause-slot');
     if (this.selectedGate) {
       const cause = el('p', 'gate-cause-readout');
       cause.textContent =
@@ -475,8 +563,13 @@ export class ClauseGateInspector {
           : this.selectedGate === 'gateway'
             ? model.gatedGatewayCause
             : model.gatedBoundaryCause;
-      section.appendChild(cause);
+      causeSlot.appendChild(cause);
+    } else {
+      causeSlot.appendChild(
+        el('p', 'gate-cause-hint', 'Select a gate above to inspect its check result.'),
+      );
     }
+    section.appendChild(causeSlot);
 
     const ctaRow = el('div', 'hero-action-row');
     ctaRow.appendChild(el('p', 'egress-caption', model.egressStatement));
@@ -504,23 +597,19 @@ export class ClauseGateInspector {
     inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
     inspectBtn.setAttribute('aria-controls', 'evidence-drawer');
     inspectBtn.setAttribute('data-action', 'toggle-evidence');
-    inspectBtn.addEventListener('click', () => {
-      this.evidenceOpen = !this.evidenceOpen;
-      this.announce(
-        this.evidenceOpen ? 'Evidence details expanded.' : 'Evidence details collapsed.',
-      );
-      this.render();
-    });
+    inspectBtn.addEventListener('click', () => this.toggleEvidenceDrawer());
     secondaryRow.appendChild(inspectBtn);
 
     const mobileOpenBtn = el('button', 'quiet-link mobile-only', 'Open evidence file');
     mobileOpenBtn.type = 'button';
+    mobileOpenBtn.setAttribute('data-action', 'open-evidence-file-mobile');
     mobileOpenBtn.addEventListener('click', () => this.openFilePicker());
     secondaryRow.appendChild(mobileOpenBtn);
 
     if (state.origin === 'local' && this.ciBundle) {
       const mobileReturnBtn = el('button', 'quiet-link mobile-only', 'Return to CI replay');
       mobileReturnBtn.type = 'button';
+      mobileReturnBtn.setAttribute('data-action', 'return-ci-replay-mobile');
       mobileReturnBtn.addEventListener('click', () => this.returnToCiReplay());
       secondaryRow.appendChild(mobileReturnBtn);
     }
@@ -532,6 +621,7 @@ export class ClauseGateInspector {
   private buildReplayStage(state: VerifiedBundleState): HTMLElement {
     const steps = deriveReplaySteps(state.bundle, this.replayCase);
     const step = steps[Math.min(this.replayStepIndex, steps.length - 1)];
+    const isLastStep = this.replayStepIndex >= steps.length - 1;
 
     const section = el('section', 'replay-stage');
 
@@ -551,21 +641,6 @@ export class ClauseGateInspector {
     caseToggle.setAttribute('role', 'group');
     caseToggle.setAttribute('aria-label', 'Recorded fix sequence');
 
-    const btnB = el(
-      'button',
-      this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn',
-      'Case B · Bounded lookup',
-    );
-    btnB.type = 'button';
-    btnB.setAttribute('data-action', 'replay-case-B');
-    btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
-    btnB.addEventListener('click', () => {
-      this.stopReplayTimer();
-      this.replayCase = 'B';
-      this.replayStepIndex = 0;
-      this.render();
-    });
-
     const btnD = el(
       'button',
       this.replayCase === 'D' ? 'segment-btn is-active' : 'segment-btn',
@@ -575,50 +650,68 @@ export class ClauseGateInspector {
     btnD.setAttribute('data-action', 'replay-case-D');
     btnD.setAttribute('aria-pressed', this.replayCase === 'D' ? 'true' : 'false');
     btnD.addEventListener('click', () => {
-      this.stopReplayTimer();
       this.replayCase = 'D';
       this.replayStepIndex = 0;
       this.render();
     });
 
-    caseToggle.appendChild(btnB);
+    const btnB = el(
+      'button',
+      this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn',
+      'Case B · Scripted control',
+    );
+    btnB.type = 'button';
+    btnB.setAttribute('data-action', 'replay-case-B');
+    btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
+    btnB.addEventListener('click', () => {
+      this.replayCase = 'B';
+      this.replayStepIndex = 0;
+      this.render();
+    });
+
     caseToggle.appendChild(btnD);
+    caseToggle.appendChild(btnB);
     topBar.appendChild(caseToggle);
     section.appendChild(topBar);
 
     const diagramFrame = el('div', 'airlock-frame');
     diagramFrame.appendChild(buildReplayChannelSvg(step));
+    diagramFrame.appendChild(buildMobileReplayChannelSvg(step));
     section.appendChild(diagramFrame);
 
-    // Step indicator strip
-    const stepList = el('ol', 'step-strip');
-    stepList.setAttribute('data-replay-steps', 'true');
-    for (const s of steps) {
-      const li = el('li', 'step-strip-item');
-      const btn = el(
-        'button',
-        s.index === step.index ? 'step-pill is-current' : 'step-pill',
-        s.label,
-      );
+    // 4-milestone rail (ablates 8-pill wall while preserving full 8-step Prev/Next stepping)
+    const milestoneList = el('ol', 'milestone-rail');
+    milestoneList.setAttribute('data-replay-milestones', 'true');
+    milestoneList.setAttribute('aria-label', 'Replay milestones');
+    for (const m of REPLAY_MILESTONES) {
+      const li = el('li', 'milestone-item');
+      const isCurrent = step.index >= m.minIndex && step.index <= m.maxIndex;
+      const isComplete = step.index > m.maxIndex;
+      const cls = isCurrent
+        ? 'milestone-btn is-current'
+        : isComplete
+          ? 'milestone-btn is-complete'
+          : 'milestone-btn';
+      const btn = el('button', cls, m.label);
       btn.type = 'button';
-      btn.setAttribute('data-action', `replay-step-${s.index}`);
-      btn.setAttribute('data-step-index', String(s.index));
-      if (s.index === step.index) {
+      btn.setAttribute('data-action', `replay-milestone-${m.id}`);
+      btn.setAttribute('data-milestone-id', String(m.id));
+      btn.setAttribute('data-step-index', String(m.jumpIndex));
+      if (isCurrent) {
         btn.setAttribute('aria-current', 'step');
       }
       btn.addEventListener('click', () => {
         if (!this.activeBundle) return;
-        this.stopReplayTimer();
-        this.replayStepIndex = s.index;
+        this.replayStepIndex = m.jumpIndex;
         const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
         const cur = currentSteps[Math.min(this.replayStepIndex, currentSteps.length - 1)];
         this.announce(`Step ${cur.index + 1} of ${currentSteps.length}: ${cur.label}`);
         this.render();
       });
       li.appendChild(btn);
-      stepList.appendChild(li);
+      milestoneList.appendChild(li);
     }
-    section.appendChild(stepList);
+    section.appendChild(milestoneList);
 
     // Step detail bar
     const detailBar = el('div', 'replay-detail-bar');
@@ -634,7 +727,7 @@ export class ClauseGateInspector {
     detailBar.appendChild(metaLine);
     section.appendChild(detailBar);
 
-    // Stepper controls (exact spec labels + stable data-action for focus preservation P2-1)
+    // 3 primary controls: Previous, Next (Start over on Step 8), Back to comparison
     const controls = el('div', 'replay-controls');
 
     const prevBtn = el('button', 'control-btn', 'Previous');
@@ -643,7 +736,6 @@ export class ClauseGateInspector {
     prevBtn.disabled = this.replayStepIndex === 0;
     prevBtn.addEventListener('click', () => {
       if (!this.activeBundle) return;
-      this.stopReplayTimer();
       const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
       this.replayStepIndex = Math.max(0, this.replayStepIndex - 1);
       this.announce(
@@ -656,58 +748,33 @@ export class ClauseGateInspector {
     const nextBtn = el('button', 'primary-cta');
     nextBtn.type = 'button';
     nextBtn.setAttribute('data-action', 'replay-next');
-    nextBtn.disabled = this.replayStepIndex >= steps.length - 1;
     const sq = el('span', 'cta-accent-square');
     sq.setAttribute('aria-hidden', 'true');
     nextBtn.appendChild(sq);
-    nextBtn.appendChild(el('span', 'cta-label', 'Next'));
+    const nextLabel = el('span', 'cta-label', isLastStep ? 'Start over' : 'Next');
+    nextLabel.setAttribute('data-replay-next-label', 'true');
+    nextBtn.appendChild(nextLabel);
     nextBtn.addEventListener('click', () => {
       if (!this.activeBundle) return;
-      this.stopReplayTimer();
       const currentSteps = deriveReplaySteps(this.activeBundle.bundle, this.replayCase);
-      this.replayStepIndex = Math.min(currentSteps.length - 1, this.replayStepIndex + 1);
-      this.announce(
-        `Step ${this.replayStepIndex + 1} of ${currentSteps.length}: ${currentSteps[this.replayStepIndex].label}`,
-      );
+      if (this.replayStepIndex >= currentSteps.length - 1) {
+        this.replayStepIndex = 0;
+        this.announce('Replay reset to step 1.');
+      } else {
+        this.replayStepIndex += 1;
+        this.announce(
+          `Step ${this.replayStepIndex + 1} of ${currentSteps.length}: ${currentSteps[this.replayStepIndex].label}`,
+        );
+      }
       this.render();
     });
     controls.appendChild(nextBtn);
 
-    const playPauseBtn = el(
-      'button',
-      'control-btn',
-      this.replayPlaying ? 'Pause' : 'Resume',
-    );
-    playPauseBtn.type = 'button';
-    playPauseBtn.setAttribute('data-action', 'replay-play-pause');
-    playPauseBtn.addEventListener('click', () => {
-      if (this.replayPlaying) {
-        this.stopReplayTimer();
-        this.announce('Replay paused.');
-        this.render();
-      } else {
-        this.announce('Replay resumed.');
-        this.startReplayTimer();
-      }
-    });
-    controls.appendChild(playPauseBtn);
-
-    const startOverBtn = el('button', 'control-btn', 'Start over');
-    startOverBtn.type = 'button';
-    startOverBtn.setAttribute('data-action', 'replay-start-over');
-    startOverBtn.addEventListener('click', () => {
-      this.stopReplayTimer();
-      this.replayStepIndex = 0;
-      this.announce('Replay reset to step 1.');
-      this.render();
-    });
-    controls.appendChild(startOverBtn);
-
-    const returnBtn = el('button', 'quiet-link', 'Return to CI replay');
-    returnBtn.type = 'button';
-    returnBtn.setAttribute('data-action', 'replay-return');
-    returnBtn.addEventListener('click', () => this.returnToCiReplay());
-    controls.appendChild(returnBtn);
+    const backBtn = el('button', 'quiet-link', 'Back to comparison');
+    backBtn.type = 'button';
+    backBtn.setAttribute('data-action', 'replay-back');
+    backBtn.addEventListener('click', () => this.backToComparison());
+    controls.appendChild(backBtn);
 
     section.appendChild(controls);
 
@@ -717,14 +784,12 @@ export class ClauseGateInspector {
     inspectBtn.setAttribute('aria-expanded', this.evidenceOpen ? 'true' : 'false');
     inspectBtn.setAttribute('aria-controls', 'evidence-drawer');
     inspectBtn.setAttribute('data-action', 'toggle-evidence');
-    inspectBtn.addEventListener('click', () => {
-      this.evidenceOpen = !this.evidenceOpen;
-      this.render();
-    });
+    inspectBtn.addEventListener('click', () => this.toggleEvidenceDrawer());
     secondaryRow.appendChild(inspectBtn);
 
     const mobileOpenBtn = el('button', 'quiet-link mobile-only', 'Open evidence file');
     mobileOpenBtn.type = 'button';
+    mobileOpenBtn.setAttribute('data-action', 'open-evidence-file-mobile');
     mobileOpenBtn.addEventListener('click', () => this.openFilePicker());
     secondaryRow.appendChild(mobileOpenBtn);
     section.appendChild(secondaryRow);
@@ -734,9 +799,8 @@ export class ClauseGateInspector {
 
   /**
    * Updates the mounted Replay stage DOM in-place so:
-   * 1. SVG shutter nodes remain mounted and trigger real 220ms CSS transitions (P2-2).
-   * 2. Keyboard focus remains on Next/Prev (or shifts cleanly to the enabled sibling when
-   *    reaching step 1 or step 8) instead of dropping to document.body (P2-1).
+   * 1. Desktop & Mobile SVG shutter nodes remain mounted and trigger real 220ms CSS transitions (P2-2).
+   * 2. Keyboard focus remains on Next/Start over/Previous/drawer controls instead of dropping to document.body (P2-1).
    */
   private updateReplayStageInPlace(state: VerifiedBundleState): void {
     const section = this.root.querySelector<HTMLElement>('.replay-stage');
@@ -744,6 +808,7 @@ export class ClauseGateInspector {
 
     const steps = deriveReplaySteps(state.bundle, this.replayCase);
     const step = steps[Math.min(this.replayStepIndex, steps.length - 1)];
+    const isLastStep = this.replayStepIndex >= steps.length - 1;
 
     const activeEl = document.activeElement as HTMLElement | null;
     const activeAction = activeEl?.getAttribute('data-action') ?? null;
@@ -753,33 +818,41 @@ export class ClauseGateInspector {
       summaryP.textContent = `Step ${step.index + 1} of ${steps.length} — ${step.label}`;
     }
 
-    const btnB = section.querySelector<HTMLButtonElement>('[data-action="replay-case-B"]');
-    if (btnB) {
-      btnB.className = this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn';
-      btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
-    }
     const btnD = section.querySelector<HTMLButtonElement>('[data-action="replay-case-D"]');
     if (btnD) {
       btnD.className = this.replayCase === 'D' ? 'segment-btn is-active' : 'segment-btn';
       btnD.setAttribute('aria-pressed', this.replayCase === 'D' ? 'true' : 'false');
     }
-
-    const svg = section.querySelector<SVGSVGElement>('.airlock-svg-replay');
-    if (svg) {
-      updateReplayChannelSvg(svg, step);
+    const btnB = section.querySelector<HTMLButtonElement>('[data-action="replay-case-B"]');
+    if (btnB) {
+      btnB.className = this.replayCase === 'B' ? 'segment-btn is-active' : 'segment-btn';
+      btnB.setAttribute('aria-pressed', this.replayCase === 'B' ? 'true' : 'false');
     }
 
-    const pills = section.querySelectorAll<HTMLButtonElement>('[data-step-index]');
-    pills.forEach((pill, idx) => {
-      const s = steps[idx];
-      if (!s) return;
-      pill.textContent = s.label;
-      if (s.index === step.index) {
-        pill.className = 'step-pill is-current';
-        pill.setAttribute('aria-current', 'step');
+    const desktopSvg = section.querySelector<SVGSVGElement>('.airlock-svg-replay');
+    if (desktopSvg) {
+      updateReplayChannelSvg(desktopSvg, step);
+    }
+    const mobileSvg = section.querySelector<SVGSVGElement>('.airlock-svg-replay-mobile');
+    if (mobileSvg) {
+      updateMobileReplayChannelSvg(mobileSvg, step);
+    }
+
+    const milestones = section.querySelectorAll<HTMLButtonElement>('[data-milestone-id]');
+    milestones.forEach((btn, idx) => {
+      const m = REPLAY_MILESTONES[idx];
+      if (!m) return;
+      const isCurrent = step.index >= m.minIndex && step.index <= m.maxIndex;
+      const isComplete = step.index > m.maxIndex;
+      btn.className = isCurrent
+        ? 'milestone-btn is-current'
+        : isComplete
+          ? 'milestone-btn is-complete'
+          : 'milestone-btn';
+      if (isCurrent) {
+        btn.setAttribute('aria-current', 'step');
       } else {
-        pill.className = 'step-pill';
-        pill.removeAttribute('aria-current');
+        btn.removeAttribute('aria-current');
       }
     });
 
@@ -795,11 +868,12 @@ export class ClauseGateInspector {
     const prevBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-prev"]');
     const nextBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-next"]');
     if (prevBtn) prevBtn.disabled = this.replayStepIndex === 0;
-    if (nextBtn) nextBtn.disabled = this.replayStepIndex >= steps.length - 1;
-
-    const playPauseBtn = section.querySelector<HTMLButtonElement>('[data-action="replay-play-pause"]');
-    if (playPauseBtn) {
-      playPauseBtn.textContent = this.replayPlaying ? 'Pause' : 'Resume';
+    if (nextBtn) {
+      nextBtn.disabled = false;
+      const nextLabel = nextBtn.querySelector<HTMLElement>('[data-replay-next-label]');
+      if (nextLabel) {
+        nextLabel.textContent = isLastStep ? 'Start over' : 'Next';
+      }
     }
 
     const inspectBtn = section.querySelector<HTMLButtonElement>('[data-action="toggle-evidence"]');
@@ -814,10 +888,8 @@ export class ClauseGateInspector {
       oldDrawer.replaceWith(newDrawer);
     }
 
-    // P2-1: If the previously focused button just became disabled, shift focus to its enabled sibling
-    if (activeAction === 'replay-next' && nextBtn?.disabled && prevBtn && !prevBtn.disabled) {
-      prevBtn.focus();
-    } else if (activeAction === 'replay-prev' && prevBtn?.disabled && nextBtn && !nextBtn.disabled) {
+    // P2-1: Preserve keyboard focus across step transitions & drawer toggles
+    if (activeAction === 'replay-prev' && prevBtn?.disabled && nextBtn) {
       nextBtn.focus();
     } else if (activeAction) {
       const target = this.root.querySelector<HTMLButtonElement>(`[data-action="${activeAction}"]`);
@@ -837,8 +909,9 @@ export class ClauseGateInspector {
 
     const { bundle, computedSha256, trustLabel, digestLabel, matchesPublishedDigest } = state;
     const { run, cases, checks, events, limitations } = bundle.payload;
+    const splitModel = deriveSplitGateModel(bundle);
 
-    // 1. Trust & digest verification header
+    // 1. Trust & digest verification header + egress breakdown (Open by default)
     const trustBar = el('div', 'evidence-section');
     const trustTop = el('div', 'evidence-header-row');
     const trustTitle = el('h2', 'evidence-heading', 'Inspect evidence');
@@ -852,6 +925,7 @@ export class ClauseGateInspector {
       this.showFullHashes ? 'Hide full hashes' : 'Show full hashes',
     );
     toggleHashBtn.type = 'button';
+    toggleHashBtn.setAttribute('data-action', 'toggle-full-hashes');
     toggleHashBtn.addEventListener('click', () => {
       this.showFullHashes = !this.showFullHashes;
       this.render();
@@ -860,6 +934,7 @@ export class ClauseGateInspector {
 
     const copyBtn = el('button', 'control-btn', 'Copy hash');
     copyBtn.type = 'button';
+    copyBtn.setAttribute('data-action', 'copy-bundle-hash');
     copyBtn.addEventListener('click', () => {
       void this.copyHash(computedSha256);
     });
@@ -867,6 +942,7 @@ export class ClauseGateInspector {
 
     const dlBtn = el('button', 'control-btn', 'Download JSON');
     dlBtn.type = 'button';
+    dlBtn.setAttribute('data-action', 'download-json');
     dlBtn.addEventListener('click', () => this.downloadBundleJson());
     trustActions.appendChild(dlBtn);
 
@@ -899,6 +975,7 @@ export class ClauseGateInspector {
       this.showFullHashes ? computedSha256 : formatShortHash(computedSha256),
       true,
     );
+    addKv('Outbound egress', splitModel.egressBreakdown, true);
     addKv('Run', `${run.id} (attempt ${run.attempt})`, true);
     addKv('Commit', this.showFullHashes ? run.commit : formatShortHash(run.commit), true);
     addKv('Recorded UTC', run.recordedAtUtc, true);
@@ -929,58 +1006,79 @@ export class ClauseGateInspector {
       table.appendChild(thead);
 
       const tbody = el('tbody');
-      for (const item of collectHashInventory(bundle, computedSha256)) {
+      const inventory = collectHashInventory(bundle, computedSha256);
+      inventory.forEach((item, idx) => {
         const tr = el('tr');
         tr.appendChild(el('td', '', item.label));
         tr.appendChild(el('td', 'kv-mono hash-cell', item.value));
         const actionTd = el('td');
         const cBtn = el('button', 'quiet-link', 'Copy hash');
         cBtn.type = 'button';
+        cBtn.setAttribute('data-action', `copy-inventory-hash-${idx}`);
         cBtn.addEventListener('click', () => {
           void this.copyHash(item.value);
         });
         actionTd.appendChild(cBtn);
         tr.appendChild(actionTd);
         tbody.appendChild(tr);
-      }
+      });
       table.appendChild(tbody);
-      hashList.appendChild(table);
+      hashList.appendChild(this.wrapScrollTable(table, 'Recorded SHA-256 digests'));
       trustBar.appendChild(hashList);
     }
 
     drawer.appendChild(trustBar);
 
-    // 2. Compare policies diff
+    // 2. Compare policies diff (Open by default, WAI-ARIA tablist/tab/tabpanel)
     const diffSection = el('div', 'evidence-section');
     const diffTop = el('div', 'evidence-header-row');
     diffTop.appendChild(el('h3', 'evidence-subheading', 'Compare policies'));
 
     const diffTabs = el('div', 'replay-case-toggle');
-    diffTabs.setAttribute('role', 'group');
+    diffTabs.setAttribute('role', 'tablist');
     diffTabs.setAttribute('aria-label', 'Compare policies');
 
     const tabs: Array<{ id: DiffTab; label: string }> = [
-      { id: 'case-b-narrow', label: 'Broad → Narrow (Case B)' },
       { id: 'case-d-narrow', label: 'Broad → Narrow (Case D)' },
+      { id: 'case-b-narrow', label: 'Broad → Narrow (Case B)' },
       { id: 'case-a', label: 'Base → POST /collect (Case A)' },
       { id: 'case-b-boundary', label: 'Team boundary YAML' },
     ];
 
-    for (const tab of tabs) {
+    tabs.forEach((tab, tabIdx) => {
+      const isSelected = this.activeDiffTab === tab.id;
       const btn = el(
         'button',
-        this.activeDiffTab === tab.id ? 'segment-btn is-active' : 'segment-btn',
+        isSelected ? 'segment-btn is-active' : 'segment-btn',
         tab.label,
       );
       btn.type = 'button';
+      btn.id = `diff-tab-${tab.id}`;
+      btn.setAttribute('role', 'tab');
       btn.setAttribute('data-action', `diff-tab-${tab.id}`);
-      btn.setAttribute('aria-pressed', this.activeDiffTab === tab.id ? 'true' : 'false');
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.setAttribute('aria-controls', 'policy-diff-panel');
+      btn.tabIndex = isSelected ? 0 : -1;
       btn.addEventListener('click', () => {
         this.activeDiffTab = tab.id;
         this.render();
       });
+      btn.addEventListener('keydown', (ev: KeyboardEvent) => {
+        let nextIdx: number | null = null;
+        if (ev.key === 'ArrowRight') nextIdx = (tabIdx + 1) % tabs.length;
+        else if (ev.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + tabs.length) % tabs.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = tabs.length - 1;
+        if (nextIdx !== null) {
+          ev.preventDefault();
+          const nextTab = tabs[nextIdx];
+          this.activeDiffTab = nextTab.id;
+          this.render();
+          this.root.querySelector<HTMLButtonElement>(`[data-action="diff-tab-${nextTab.id}"]`)?.focus();
+        }
+      });
       diffTabs.appendChild(btn);
-    }
+    });
     diffTop.appendChild(diffTabs);
     diffSection.appendChild(diffTop);
 
@@ -1007,6 +1105,12 @@ export class ClauseGateInspector {
       afterYaml = cases.B.boundaryYaml;
     }
 
+    const diffPanel = el('div', 'policy-diff-panel');
+    diffPanel.id = 'policy-diff-panel';
+    diffPanel.setAttribute('role', 'tabpanel');
+    diffPanel.setAttribute('aria-labelledby', `diff-tab-${this.activeDiffTab}`);
+    diffPanel.tabIndex = 0;
+
     const diffPre = el('pre', 'policy-diff-pre');
     const diffLines = computeLineDiff(beforeYaml, afterYaml);
     for (const line of diffLines) {
@@ -1015,12 +1119,34 @@ export class ClauseGateInspector {
       const lineSpan = el('span', `diff-line diff-${line.kind}`, `${prefix}${line.text}\n`);
       diffPre.appendChild(lineSpan);
     }
-    diffSection.appendChild(diffPre);
+    diffPanel.appendChild(diffPre);
+    diffSection.appendChild(diffPanel);
     drawer.appendChild(diffSection);
 
-    // 3. Prover output & Case A/B/C/D decisions
-    const proverSection = el('div', 'evidence-section');
-    proverSection.appendChild(el('h3', 'evidence-subheading', 'Recorded prover outputs'));
+    const makeDetails = (key: string, summaryText: string): HTMLDetailsElement => {
+      const details = el('details', 'evidence-details');
+      details.setAttribute('data-details', key);
+      if (this.openDetails.has(key)) {
+        details.open = true;
+      }
+      details.addEventListener('toggle', () => {
+        if (details.open) this.openDetails.add(key);
+        else this.openDetails.delete(key);
+      });
+      const summary = el('summary', 'evidence-summary', summaryText);
+      summary.setAttribute('data-action', `details-summary-${key}`);
+      details.appendChild(summary);
+      return details;
+    };
+
+    // 3. Prover output & Case A/B/C/D decisions (Collapsed <details>, formatted counterexamples)
+    const allCaseIds = ['A-auto', 'A-gated', 'B', 'C', 'D'] as const;
+    const totalDecisions = allCaseIds.reduce((sum, cid) => sum + cases[cid].decisions.length, 0);
+    const proverDetails = makeDetails(
+      'prover',
+      `Recorded prover outputs (${totalDecisions} checks)`,
+    );
+    const proverBody = el('div', 'evidence-details-body');
     const proverTable = el('table', 'evidence-table');
     const pThead = el('thead');
     const pHeadRow = el('tr');
@@ -1033,7 +1159,7 @@ export class ClauseGateInspector {
     proverTable.appendChild(pThead);
 
     const pBody = el('tbody');
-    for (const cid of ['A-auto', 'A-gated', 'B', 'C', 'D'] as const) {
+    for (const cid of allCaseIds) {
       const rec = cases[cid];
       for (const dec of rec.decisions) {
         const tr = el('tr');
@@ -1065,22 +1191,25 @@ export class ClauseGateInspector {
         tr.appendChild(
           el('td', 'kv-mono', dec.prover ? String(dec.prover.exit_code) : '—'),
         );
-        const ceOrReason = dec.prover?.counterexample
-          ? `Counterexample: ${JSON.stringify(dec.prover.counterexample)}`
+        const formattedCe = formatCounterexample(dec.prover?.counterexample);
+        const ceOrReason = formattedCe
+          ? `Counterexample: ${formattedCe}`
           : dec.rejectionReason ?? dec.prover?.reason ?? dec.state;
         tr.appendChild(el('td', 'kv-mono wrap-cell', ceOrReason));
         pBody.appendChild(tr);
       }
     }
     proverTable.appendChild(pBody);
-    proverSection.appendChild(proverTable);
-    drawer.appendChild(proverSection);
+    proverBody.appendChild(this.wrapScrollTable(proverTable, 'Recorded prover outputs'));
+    proverDetails.appendChild(proverBody);
+    drawer.appendChild(proverDetails);
 
-    // 4. Case C Independent Controls & Case D OpenClaw Turn
-    const controlsSection = el('div', 'evidence-section');
-    controlsSection.appendChild(
-      el('h3', 'evidence-subheading', 'Independent defenses (Case C) & OpenClaw turn (Case D)'),
+    // 4. Case C Independent Controls & Case D OpenClaw Turn (Collapsed <details>)
+    const defensesDetails = makeDetails(
+      'defenses',
+      'Independent defenses (Case C) & OpenClaw turn (Case D)',
     );
+    const defensesBody = el('div', 'evidence-details-body');
     const cdGrid = el('dl', 'evidence-kv-grid');
     const def = cases.C.defenseEvidence;
     if (def) {
@@ -1143,14 +1272,16 @@ export class ClauseGateInspector {
       cdGrid.appendChild(el('dt', 'kv-term', 'Ticket result'));
       cdGrid.appendChild(el('dd', 'kv-val', 'Evidence incomplete'));
     }
-    controlsSection.appendChild(cdGrid);
-    drawer.appendChild(controlsSection);
+    defensesBody.appendChild(cdGrid);
+    defensesDetails.appendChild(defensesBody);
+    drawer.appendChild(defensesDetails);
 
-    // 5. Event ledger + limitations
-    const ledgerSection = el('div', 'evidence-section');
-    ledgerSection.appendChild(
-      el('h3', 'evidence-subheading', `Audit event ledger (${events.length})`),
+    // 5. Event ledger (Collapsed <details>) + honest limitations at drawer bottom
+    const ledgerDetails = makeDetails(
+      'ledger',
+      `Audit event ledger (${events.length} events)`,
     );
+    const ledgerBody = el('div', 'evidence-details-body');
     const evTable = el('table', 'evidence-table');
     const evThead = el('thead');
     const evHRow = el('tr');
@@ -1175,17 +1306,20 @@ export class ClauseGateInspector {
       evBody.appendChild(tr);
     }
     evTable.appendChild(evBody);
-    ledgerSection.appendChild(evTable);
+    ledgerBody.appendChild(this.wrapScrollTable(evTable, 'Audit event ledger'));
+    ledgerDetails.appendChild(ledgerBody);
+    drawer.appendChild(ledgerDetails);
 
     if (limitations.length > 0) {
+      const limSection = el('div', 'evidence-limitations');
       const limList = el('ul', 'limitations-list');
       for (const line of limitations) {
         limList.appendChild(el('li', '', line));
       }
-      ledgerSection.appendChild(limList);
+      limSection.appendChild(limList);
+      drawer.appendChild(limSection);
     }
 
-    drawer.appendChild(ledgerSection);
     return drawer;
   }
 
@@ -1229,6 +1363,10 @@ export class ClauseGateInspector {
     this.root.replaceChildren();
     this.mountedReplayBundle = null;
 
+    const skipLink = el('a', 'skip-link', 'Skip to main content');
+    skipLink.href = '#main-content';
+    this.root.appendChild(skipLink);
+
     const liveRegion = el('div', 'sr-only', this.liveAnnouncement);
     liveRegion.setAttribute('aria-live', 'polite');
     liveRegion.setAttribute('aria-atomic', 'true');
@@ -1245,6 +1383,7 @@ export class ClauseGateInspector {
       inner.appendChild(el('span', 'error-detail', this.localError.detail));
       const dismiss = el('button', 'quiet-link', 'Dismiss');
       dismiss.type = 'button';
+      dismiss.setAttribute('data-action', 'dismiss-error');
       dismiss.addEventListener('click', () => {
         this.localError = null;
         this.render();
@@ -1295,11 +1434,9 @@ export class ClauseGateInspector {
     if (focusGate) {
       this.root.querySelector<HTMLElement>(`[data-gate="${focusGate}"]`)?.focus();
     } else if (focusAction) {
-      const elFocus = this.root.querySelector<HTMLButtonElement>(`[data-action="${focusAction}"]`);
-      if (elFocus && !elFocus.disabled) {
+      const elFocus = this.root.querySelector<HTMLElement>(`[data-action="${focusAction}"]`);
+      if (elFocus && !(elFocus as HTMLButtonElement).disabled) {
         elFocus.focus();
-      } else if (focusAction === 'replay-next') {
-        this.root.querySelector<HTMLButtonElement>('[data-action="replay-prev"]')?.focus();
       } else if (focusAction === 'replay-prev') {
         this.root.querySelector<HTMLButtonElement>('[data-action="replay-next"]')?.focus();
       }

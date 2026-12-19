@@ -164,13 +164,18 @@ function buildVerticalShutter(
   leftX: number,
   rightX: number,
   isOpen: boolean,
+  shutterId?: string,
 ): SVGGElement {
-  const g = svgEl('g', {
+  const attrs: Record<string, string | number> = {
     class: isOpen ? 'cg-shutter is-open' : 'cg-shutter is-closed',
-  });
+  };
+  if (shutterId) {
+    attrs['data-shutter'] = shutterId;
+  }
+  const g = svgEl('g', attrs);
   const midX = (leftX + rightX) / 2;
   const halfSpan = (rightX - leftX) / 2;
-  const pocketDepth = 12;
+  const pocketDepth = 10;
   const frameH = 12;
   const leafH = 7;
 
@@ -270,6 +275,7 @@ function buildEngravedTile(
   action: string,
   host: string | null,
   centered = false,
+  highlight: { token: string; tone: 'broad' | 'narrow' } | null = null,
 ): SVGGElement {
   const g = svgEl('g', { class: 'cg-tile-group' });
   g.appendChild(
@@ -282,27 +288,46 @@ function buildEngravedTile(
       class: 'cg-tile-box',
     }),
   );
+
+  const appendActionText = (textX: number, textY: number, anchor: string): void => {
+    const textEl = svgEl('text', {
+      x: textX,
+      y: textY,
+      'text-anchor': anchor,
+      class: 'cg-tile-action',
+    });
+    const idx = highlight ? action.lastIndexOf(highlight.token) : -1;
+    if (highlight && idx >= 0) {
+      const before = action.slice(0, idx);
+      const match = action.slice(idx, idx + highlight.token.length);
+      const after = action.slice(idx + highlight.token.length);
+      if (before) textEl.appendChild(document.createTextNode(before));
+      textEl.appendChild(
+        svgEl(
+          'tspan',
+          {
+            class: highlight.tone === 'broad' ? 'cg-token-broad' : 'cg-token-narrow',
+          },
+          match,
+        ),
+      );
+      if (after) textEl.appendChild(document.createTextNode(after));
+    } else {
+      textEl.textContent = action;
+    }
+    g.appendChild(textEl);
+  };
+
   if (host) {
-    const textX = centered ? x + width / 2 : x + 12;
+    const textX = centered ? x + width / 2 : x + 10;
     const anchor = centered ? 'middle' : 'start';
+    appendActionText(textX, y + 20, anchor);
     g.appendChild(
       svgEl(
         'text',
         {
           x: textX,
-          y: y + 21,
-          'text-anchor': anchor,
-          class: 'cg-tile-action',
-        },
-        action,
-      ),
-    );
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: textX,
-          y: y + 38,
+          y: y + 39,
           'text-anchor': anchor,
           class: 'cg-tile-host',
         },
@@ -310,18 +335,7 @@ function buildEngravedTile(
       ),
     );
   } else {
-    g.appendChild(
-      svgEl(
-        'text',
-        {
-          x: x + width / 2,
-          y: y + height / 2 + 5,
-          'text-anchor': 'middle',
-          class: 'cg-tile-action',
-        },
-        action,
-      ),
-    );
+    appendActionText(x + width / 2, y + height / 2 + 5, 'middle');
   }
   return g;
 }
@@ -329,7 +343,7 @@ function buildEngravedTile(
 function buildOutcomeMark(
   x: number,
   y: number,
-  kind: 'pass' | 'stop' | 'warn',
+  kind: 'pass' | 'stop' | 'warn' | 'neutral',
   label: string,
 ): SVGGElement {
   const g = svgEl('g', { class: 'cg-outcome' });
@@ -345,6 +359,15 @@ function buildOutcomeMark(
       svgEl('path', {
         d: `M ${x + 1} ${y - 5} L ${x + 10} ${y + 4} M ${x + 10} ${y - 5} L ${x + 1} ${y + 4}`,
         class: 'cg-icon-stop',
+      }),
+    );
+  } else if (kind === 'neutral') {
+    g.appendChild(
+      svgEl('circle', {
+        cx: x + 5,
+        cy: y - 1,
+        r: 3.5,
+        class: 'cg-icon-neutral',
       }),
     );
   } else {
@@ -371,6 +394,8 @@ function buildOutcomeMark(
 
 /**
  * Builds the Desktop horizontal Split-Gate Airlock SVG cutaway (1440 / 1366 viewports).
+ * Explicitly labels BOTH lower-lane shutters (Gateway risk check -> status, Team boundary -> status)
+ * so the dual-gate architecture is legible in <3 seconds without clicking.
  */
 export function buildDesktopSplitGateSvg(
   model: SplitGateViewModel,
@@ -379,9 +404,9 @@ export function buildDesktopSplitGateSvg(
 ): SVGSVGElement {
   const svg = svgEl('svg', {
     class: 'airlock-svg airlock-svg-desktop',
-    viewBox: '0 0 1120 340',
+    viewBox: '0 0 1120 352',
     role: 'img',
-    'aria-label': `Split-Gate Airlock diagram: ${model.requestAction} to ${model.requestHost} forks into OpenShell auto (${model.autoOutcome}) and ClauseGate (${model.gatedShutter1Label}, then ${model.gatedOutcome}).`,
+    'aria-label': `Split-Gate Airlock diagram: ${model.requestAction} to ${model.requestHost} forks into OpenShell auto (${model.autoOutcome}) and ClauseGate (Gateway risk check: ${model.gatedShutter1Label}, then Team boundary: ${model.gatedShutter2Label}, ${model.gatedOutcome}).`,
   });
 
   // Recessed interior channel fill (continuous Y-fork cutaway)
@@ -430,15 +455,15 @@ export function buildDesktopSplitGateSvg(
 
   // Lane titles
   svg.appendChild(
-    svgEl('text', { x: 404, y: 34, class: 'cg-lane-title' }, 'OpenShell auto'),
+    svgEl('text', { x: 376, y: 34, class: 'cg-lane-title' }, 'OpenShell auto'),
   );
   svg.appendChild(
-    svgEl('text', { x: 404, y: 202, class: 'cg-lane-title' }, 'ClauseGate'),
+    svgEl('text', { x: 402, y: 204, class: 'cg-lane-title' }, 'ClauseGate'),
   );
 
   // Shared inlet engraved request piece
   svg.appendChild(
-    buildEngravedTile(78, 146, 154, 48, model.requestAction, model.requestHost),
+    buildEngravedTile(76, 146, 158, 48, model.requestAction, model.requestHost),
   );
 
   // Upper lane: OpenShell auto interactive gate + tile + outcome
@@ -450,20 +475,20 @@ export function buildDesktopSplitGateSvg(
   );
   autoGroup.appendChild(
     svgEl('rect', {
-      x: 496,
-      y: 28,
-      width: 390,
-      height: 112,
+      x: 516,
+      y: 26,
+      width: 396,
+      height: 114,
       class: 'cg-hit-area',
     }),
   );
-  autoGroup.appendChild(buildHorizontalShutter(522, 52, 120, model.autoPassed));
+  autoGroup.appendChild(buildHorizontalShutter(548, 52, 120, model.autoPassed));
   autoGroup.appendChild(
-    buildEngravedTile(564, 62, 154, 48, model.requestAction, model.requestHost),
+    buildEngravedTile(590, 62, 158, 48, model.requestAction, model.requestHost),
   );
   autoGroup.appendChild(
     buildOutcomeMark(
-      740,
+      772,
       87,
       model.autoPassed ? 'pass' : 'stop',
       model.autoOutcome,
@@ -471,7 +496,7 @@ export function buildDesktopSplitGateSvg(
   );
   svg.appendChild(autoGroup);
 
-  // Lower lane shutter 1: Gateway risk check
+  // Lower lane shutter 1: Gateway risk check -> No new findings
   const gatewayGroup = makeInteractiveGroup(
     'gateway',
     `Inspect Gateway risk check: ${model.gatedShutter1Label}`,
@@ -480,26 +505,33 @@ export function buildDesktopSplitGateSvg(
   );
   gatewayGroup.appendChild(
     svgEl('rect', {
-      x: 496,
-      y: 196,
-      width: 196,
-      height: 116,
+      x: 472,
+      y: 170,
+      width: 164,
+      height: 172,
       class: 'cg-hit-area',
     }),
   );
   gatewayGroup.appendChild(
-    buildHorizontalShutter(522, 220, 288, model.gatedShutter1Open),
+    svgEl(
+      'text',
+      { x: 548, y: 188, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      'Gateway risk check',
+    ),
+  );
+  gatewayGroup.appendChild(
+    buildHorizontalShutter(548, 220, 288, model.gatedShutter1Open),
   );
   gatewayGroup.appendChild(
     svgEl(
       'text',
-      { x: 548, y: 259, class: 'cg-channel-note' },
+      { x: 548, y: 330, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
       model.gatedShutter1Label,
     ),
   );
   svg.appendChild(gatewayGroup);
 
-  // Lower lane shutter 2: Team boundary + stopped tile + outcome
+  // Lower lane shutter 2: Team boundary -> Outside boundary + stopped tile + outcome
   const boundaryGroup = makeInteractiveGroup(
     'boundary',
     `Inspect Team boundary gate: ${model.gatedShutter2Label}, ${model.gatedOutcome}`,
@@ -508,22 +540,36 @@ export function buildDesktopSplitGateSvg(
   );
   boundaryGroup.appendChild(
     svgEl('rect', {
-      x: 696,
-      y: 196,
-      width: 340,
-      height: 116,
+      x: 682,
+      y: 170,
+      width: 356,
+      height: 172,
       class: 'cg-hit-area',
     }),
   );
   boundaryGroup.appendChild(
-    buildEngravedTile(704, 230, 154, 48, model.requestAction, model.requestHost),
+    svgEl(
+      'text',
+      { x: 876, y: 188, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      'Team boundary',
+    ),
+  );
+  boundaryGroup.appendChild(
+    buildEngravedTile(696, 230, 158, 48, model.requestAction, model.requestHost),
   );
   boundaryGroup.appendChild(
     buildHorizontalShutter(876, 220, 288, model.gatedShutter2Open),
   );
   boundaryGroup.appendChild(
+    svgEl(
+      'text',
+      { x: 876, y: 330, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      model.gatedShutter2Label,
+    ),
+  );
+  boundaryGroup.appendChild(
     buildOutcomeMark(
-      904,
+      906,
       255,
       model.gatedOutcome === 'Approved'
         ? 'pass'
@@ -540,7 +586,8 @@ export function buildDesktopSplitGateSvg(
 
 /**
  * Builds the Mobile vertical Split-Gate Airlock SVG cutaway (390 / 360 viewports).
- * Places "No new findings" cleanly inside the ClauseGate lane with >= 16px safe margins.
+ * Labels BOTH ClauseGate shutters (Gateway risk check -> No new findings, Team boundary -> Outside boundary)
+ * with >= 13px viewBox text (>= 12.4px rendered at 360px) and zero pocket overflow.
  */
 export function buildMobileSplitGateSvg(
   model: SplitGateViewModel,
@@ -549,26 +596,26 @@ export function buildMobileSplitGateSvg(
 ): SVGSVGElement {
   const svg = svgEl('svg', {
     class: 'airlock-svg airlock-svg-mobile',
-    viewBox: '0 0 344 436',
+    viewBox: '0 0 344 404',
     role: 'img',
-    'aria-label': `Split-Gate Airlock diagram: ${model.requestAction} to ${model.requestHost} forks into OpenShell auto (${model.autoOutcome}) and ClauseGate (${model.gatedShutter1Label}, then ${model.gatedOutcome}).`,
+    'aria-label': `Split-Gate Airlock diagram: ${model.requestAction} to ${model.requestHost} forks into OpenShell auto (${model.autoOutcome}) and ClauseGate (Gateway risk check: ${model.gatedShutter1Label}, then Team boundary: ${model.gatedShutter2Label}, ${model.gatedOutcome}).`,
   });
 
   // Recessed interior channel fill (vertical Y-fork)
   const channelPath = [
-    'M 112 8',
-    'L 232 8',
-    'L 232 94',
-    'L 318 156',
-    'L 318 424',
-    'L 194 424',
-    'L 194 176',
-    'L 172 154',
-    'L 150 176',
-    'L 150 424',
-    'L 26 424',
-    'L 26 156',
-    'L 112 94',
+    'M 100 6',
+    'L 244 6',
+    'L 244 70',
+    'L 328 112',
+    'L 328 394',
+    'L 186 394',
+    'L 186 124',
+    'L 172 110',
+    'L 158 124',
+    'L 158 394',
+    'L 16 394',
+    'L 16 112',
+    'L 100 70',
     'Z',
   ].join(' ');
   svg.appendChild(svgEl('path', { d: channelPath, class: 'cg-channel-fill' }));
@@ -576,7 +623,7 @@ export function buildMobileSplitGateSvg(
   // Outer left double-wall rail
   svg.appendChild(
     svgEl('path', {
-      d: 'M 106 8 L 112 8 L 112 94 L 26 156 L 26 424 L 20 424 L 20 152 L 106 90 Z',
+      d: 'M 94 6 L 100 6 L 100 70 L 16 112 L 16 394 L 10 394 L 10 108 L 94 66 Z',
       class: 'cg-wall-band',
     }),
   );
@@ -584,7 +631,7 @@ export function buildMobileSplitGateSvg(
   // Outer right double-wall rail
   svg.appendChild(
     svgEl('path', {
-      d: 'M 232 8 L 238 8 L 238 90 L 324 152 L 324 424 L 318 424 L 318 156 L 232 94 Z',
+      d: 'M 244 6 L 250 6 L 250 66 L 334 108 L 334 394 L 328 394 L 328 112 L 244 70 Z',
       class: 'cg-wall-band',
     }),
   );
@@ -592,28 +639,28 @@ export function buildMobileSplitGateSvg(
   // Center vertical divider wedge
   svg.appendChild(
     svgEl('path', {
-      d: 'M 150 424 L 150 176 L 172 154 L 194 176 L 194 424 L 188 424 L 188 180 L 172 164 L 156 180 L 156 424 Z',
+      d: 'M 158 394 L 158 124 L 172 110 L 186 124 L 186 394 L 180 394 L 180 128 L 172 120 L 164 128 L 164 394 Z',
       class: 'cg-wall-band',
     }),
   );
 
   // Top shared inlet tile
   svg.appendChild(
-    buildEngravedTile(118, 22, 108, 46, model.requestAction, model.requestHost, true),
+    buildEngravedTile(106, 12, 132, 48, model.requestAction, model.requestHost, true),
   );
 
   // Lane titles inside lanes
   svg.appendChild(
     svgEl(
       'text',
-      { x: 88, y: 184, 'text-anchor': 'middle', class: 'cg-lane-title-sm' },
+      { x: 87, y: 132, 'text-anchor': 'middle', class: 'cg-lane-title-sm' },
       'OpenShell auto',
     ),
   );
   svg.appendChild(
     svgEl(
       'text',
-      { x: 256, y: 184, 'text-anchor': 'middle', class: 'cg-lane-title-sm' },
+      { x: 257, y: 132, 'text-anchor': 'middle', class: 'cg-lane-title-sm' },
       'ClauseGate',
     ),
   );
@@ -626,18 +673,18 @@ export function buildMobileSplitGateSvg(
     onSelect,
   );
   autoGroup.appendChild(
-    svgEl('rect', { x: 24, y: 196, width: 128, height: 224, class: 'cg-hit-area' }),
+    svgEl('rect', { x: 16, y: 142, width: 142, height: 248, class: 'cg-hit-area' }),
   );
-  autoGroup.appendChild(buildVerticalShutter(226, 26, 150, model.autoPassed));
+  autoGroup.appendChild(buildVerticalShutter(176, 16, 158, model.autoPassed));
   autoGroup.appendChild(
-    buildEngravedTile(34, 286, 108, 42, model.requestAction, null, true),
+    buildEngravedTile(26, 216, 122, 42, model.requestAction, null, true),
   );
   autoGroup.appendChild(
-    buildOutcomeMark(44, 396, model.autoPassed ? 'pass' : 'stop', model.autoOutcome),
+    buildOutcomeMark(38, 370, model.autoPassed ? 'pass' : 'stop', model.autoOutcome),
   );
   svg.appendChild(autoGroup);
 
-  // Right lane shutter 1: Gateway risk check (label safely inside lane)
+  // Right lane shutter 1: Gateway risk check -> No new findings
   const gatewayGroup = makeInteractiveGroup(
     'gateway',
     `Inspect Gateway risk check: ${model.gatedShutter1Label}`,
@@ -645,21 +692,28 @@ export function buildMobileSplitGateSvg(
     onSelect,
   );
   gatewayGroup.appendChild(
-    svgEl('rect', { x: 192, y: 196, width: 128, height: 82, class: 'cg-hit-area' }),
-  );
-  gatewayGroup.appendChild(
-    buildVerticalShutter(226, 194, 318, model.gatedShutter1Open),
+    svgEl('rect', { x: 186, y: 142, width: 142, height: 68, class: 'cg-hit-area' }),
   );
   gatewayGroup.appendChild(
     svgEl(
       'text',
-      { x: 256, y: 262, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      { x: 257, y: 157, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      'Gateway risk check',
+    ),
+  );
+  gatewayGroup.appendChild(
+    buildVerticalShutter(176, 186, 328, model.gatedShutter1Open),
+  );
+  gatewayGroup.appendChild(
+    svgEl(
+      'text',
+      { x: 257, y: 201, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
       model.gatedShutter1Label,
     ),
   );
   svg.appendChild(gatewayGroup);
 
-  // Right lane shutter 2: Team boundary + stopped tile + outcome
+  // Right lane shutter 2: Team boundary -> Outside boundary + stopped tile + outcome
   const boundaryGroup = makeInteractiveGroup(
     'boundary',
     `Inspect Team boundary gate: ${model.gatedShutter2Label}, ${model.gatedOutcome}`,
@@ -667,18 +721,32 @@ export function buildMobileSplitGateSvg(
     onSelect,
   );
   boundaryGroup.appendChild(
-    svgEl('rect', { x: 192, y: 278, width: 128, height: 142, class: 'cg-hit-area' }),
+    svgEl('rect', { x: 186, y: 214, width: 142, height: 176, class: 'cg-hit-area' }),
   );
   boundaryGroup.appendChild(
-    buildEngravedTile(202, 280, 108, 42, model.requestAction, null, true),
+    buildEngravedTile(196, 216, 122, 42, model.requestAction, null, true),
   );
   boundaryGroup.appendChild(
-    buildVerticalShutter(340, 194, 318, model.gatedShutter2Open),
+    svgEl(
+      'text',
+      { x: 257, y: 282, 'text-anchor': 'middle', class: 'cg-shutter-name' },
+      'Team boundary',
+    ),
+  );
+  boundaryGroup.appendChild(
+    buildVerticalShutter(304, 186, 328, model.gatedShutter2Open),
+  );
+  boundaryGroup.appendChild(
+    svgEl(
+      'text',
+      { x: 257, y: 330, 'text-anchor': 'middle', class: 'cg-channel-note-sm' },
+      model.gatedShutter2Label,
+    ),
   );
   boundaryGroup.appendChild(
     buildOutcomeMark(
-      214,
-      396,
+      208,
+      370,
       model.gatedOutcome === 'Approved'
         ? 'pass'
         : model.gatedOutcome === 'Rejected'
@@ -692,56 +760,85 @@ export function buildMobileSplitGateSvg(
   return svg;
 }
 
+function resolveReplayTileHighlight(
+  step: ReplayStep,
+): { token: string; tone: 'broad' | 'narrow' } | null {
+  if (!step.highlightToken) return null;
+  if (step.index === 2 && step.highlightToken === '*') {
+    return { token: '*', tone: 'broad' };
+  }
+  if (step.index === 3) {
+    return { token: step.highlightToken, tone: 'narrow' };
+  }
+  return null;
+}
+
+function resolveReplayMarkKind(step: ReplayStep): 'pass' | 'stop' | 'warn' | 'neutral' {
+  if (
+    step.outcomeKind === 'approved' ||
+    step.outcomeKind === 'reloaded' ||
+    step.outcomeKind === 'verified'
+  ) {
+    return 'pass';
+  }
+  if (step.outcomeKind === 'rejected' || step.outcomeKind === 'denied') {
+    return 'stop';
+  }
+  if (step.outcomeKind === 'pending') {
+    return 'neutral';
+  }
+  return 'warn';
+}
+
 /**
- * Builds the single-channel Replay-the-Fix SVG cutaway showing the two sequential
+ * Builds the Desktop horizontal Replay-the-Fix SVG cutaway showing the two sequential
  * 2D orthographic shutters opening as the wildcard proposal narrows to one advisory.
- * Shutter nodes are retained across step updates via `updateReplayChannelSvg` so
- * CSS `220ms` transform/opacity transitions fire cleanly in normal motion mode (P2-2).
+ * Outcome ALWAYS renders strictly to the RIGHT of Gate 2 (left-to-right spatial causality).
  */
 export function buildReplayChannelSvg(step: ReplayStep): SVGSVGElement {
   const svg = svgEl('svg', {
-    class: 'airlock-svg airlock-svg-replay',
-    viewBox: '0 0 1120 220',
+    class: 'airlock-svg airlock-svg-replay airlock-svg-desktop',
+    viewBox: '0 0 1120 202',
     role: 'img',
   });
 
   // Recessed single channel
   svg.appendChild(
     svgEl('rect', {
-      x: 28,
-      y: 72,
-      width: 1064,
+      x: 20,
+      y: 64,
+      width: 1080,
       height: 76,
       class: 'cg-channel-fill',
     }),
   );
   // Top & bottom double-wall rails
   svg.appendChild(
-    svgEl('rect', { x: 28, y: 66, width: 1064, height: 6, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 20, y: 58, width: 1080, height: 6, class: 'cg-wall-band' }),
   );
   svg.appendChild(
-    svgEl('rect', { x: 28, y: 148, width: 1064, height: 6, class: 'cg-wall-band' }),
+    svgEl('rect', { x: 20, y: 140, width: 1080, height: 6, class: 'cg-wall-band' }),
   );
 
   // Gate labels above channel
   svg.appendChild(
-    svgEl('text', { x: 420, y: 36, 'text-anchor': 'middle', class: 'cg-lane-title' }, 'Gateway risk check'),
+    svgEl('text', { x: 336, y: 32, 'text-anchor': 'middle', class: 'cg-lane-title' }, 'Gateway risk check'),
   );
   svg.appendChild(
-    svgEl('text', { x: 754, y: 36, 'text-anchor': 'middle', class: 'cg-lane-title' }, 'Team boundary'),
+    svgEl('text', { x: 616, y: 32, 'text-anchor': 'middle', class: 'cg-lane-title' }, 'Team boundary'),
   );
 
   // Persistent shutters (reused in-place by updateReplayChannelSvg)
-  svg.appendChild(buildHorizontalShutter(420, 72, 148, step.shutter1Open, '1'));
-  svg.appendChild(buildHorizontalShutter(754, 72, 148, step.shutter2Open, '2'));
+  svg.appendChild(buildHorizontalShutter(336, 64, 140, step.shutter1Open, '1'));
+  svg.appendChild(buildHorizontalShutter(616, 64, 140, step.shutter2Open, '2'));
 
-  // Shutter status captions below rails
+  // Live shutter status captions below rails
   svg.appendChild(
     svgEl(
       'text',
       {
-        x: 420,
-        y: 190,
+        x: 336,
+        y: 184,
         'text-anchor': 'middle',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '1',
@@ -753,8 +850,8 @@ export function buildReplayChannelSvg(step: ReplayStep): SVGSVGElement {
     svgEl(
       'text',
       {
-        x: 754,
-        y: 190,
+        x: 616,
+        y: 184,
         'text-anchor': 'middle',
         class: 'cg-channel-note-sm',
         'data-shutter-status': '2',
@@ -772,7 +869,7 @@ export function buildReplayChannelSvg(step: ReplayStep): SVGSVGElement {
 }
 
 /**
- * Updates an existing Replay-the-Fix SVG in-place so the two shutter `<g>` elements
+ * Updates an existing Desktop Replay-the-Fix SVG in-place so the two shutter `<g>` elements
  * and their `.cg-leaf` / `.cg-leaf-seam` children remain mounted and run real CSS transitions.
  */
 export function updateReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): void {
@@ -801,48 +898,178 @@ export function updateReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): vo
   const st2 = svg.querySelector<SVGTextElement>('[data-shutter-status="2"]');
   if (st2) st2.textContent = step.shutter2Status;
 
+  const passedBoth =
+    step.outcomeKind === 'approved' ||
+    step.outcomeKind === 'reloaded' ||
+    step.outcomeKind === 'verified';
+  const tileHighlight = resolveReplayTileHighlight(step);
+
   const tileSlot = svg.querySelector<SVGGElement>('[data-replay-tile="true"]');
   if (tileSlot) {
-    const tileX =
-      step.outcomeKind === 'pending' || step.outcomeKind === 'denied' || step.outcomeKind === 'uncertain'
-        ? 56
-        : step.outcomeKind === 'rejected'
-          ? 456
-          : 790;
-    const tileWidth = step.requestAction.length > 26 ? 276 : 230;
-    const clampedTileX = tileX + tileWidth > 1072 ? 1072 - tileWidth : tileX;
+    const tileWidth = step.requestAction.length > 20 ? 280 : 220;
+    const tileX = passedBoth
+      ? 636
+      : step.outcomeKind === 'rejected'
+        ? 368
+        : 34;
     tileSlot.replaceChildren(
       buildEngravedTile(
-        clampedTileX,
-        86,
+        tileX,
+        78,
         tileWidth,
         48,
         step.requestAction,
         step.requestHost,
+        false,
+        tileHighlight,
       ),
     );
   }
 
   const outcomeSlot = svg.querySelector<SVGGElement>('[data-replay-outcome="true"]');
   if (outcomeSlot) {
-    const outcomeX =
-      step.outcomeKind === 'verified' ||
-      step.outcomeKind === 'reloaded' ||
-      step.outcomeKind === 'approved'
-        ? 456
-        : 786;
-
-    const markKind: 'pass' | 'stop' | 'warn' =
-      step.outcomeKind === 'approved' ||
-      step.outcomeKind === 'reloaded' ||
-      step.outcomeKind === 'verified'
-        ? 'pass'
-        : step.outcomeKind === 'rejected' || step.outcomeKind === 'denied'
-          ? 'stop'
-          : 'warn';
+    // Strictly right of Gate 2 (616) on ALL steps; right of exited tile (916) on Steps 5-8
+    const outcomeX = passedBoth ? 932 : 656;
+    const markKind = resolveReplayMarkKind(step);
 
     outcomeSlot.replaceChildren(
-      buildOutcomeMark(outcomeX, 111, markKind, step.outcomeText),
+      buildOutcomeMark(outcomeX, 102, markKind, step.outcomeText),
+    );
+  }
+}
+
+/**
+ * Builds the Mobile vertical Replay-the-Fix SVG cutaway (<720px viewports, >=13px viewBox text).
+ * Top-to-bottom spatial causality with persistent shutters updated in-place.
+ */
+export function buildMobileReplayChannelSvg(step: ReplayStep): SVGSVGElement {
+  const svg = svgEl('svg', {
+    class: 'airlock-svg airlock-svg-replay-mobile airlock-svg-mobile',
+    viewBox: '0 0 344 316',
+    role: 'img',
+  });
+
+  // Recessed single vertical channel
+  svg.appendChild(
+    svgEl('rect', {
+      x: 16,
+      y: 8,
+      width: 312,
+      height: 300,
+      class: 'cg-channel-fill',
+    }),
+  );
+  // Left & right double-wall rails
+  svg.appendChild(
+    svgEl('rect', { x: 10, y: 8, width: 6, height: 300, class: 'cg-wall-band' }),
+  );
+  svg.appendChild(
+    svgEl('rect', { x: 328, y: 8, width: 6, height: 300, class: 'cg-wall-band' }),
+  );
+
+  // Gate 1 header & live status
+  svg.appendChild(
+    svgEl('text', { x: 28, y: 84, class: 'cg-shutter-name' }, 'Gateway risk check'),
+  );
+  svg.appendChild(
+    svgEl(
+      'text',
+      {
+        x: 316,
+        y: 84,
+        'text-anchor': 'end',
+        class: 'cg-channel-note-sm',
+        'data-shutter-status': '1',
+      },
+      step.shutter1Status,
+    ),
+  );
+  svg.appendChild(buildVerticalShutter(100, 16, 328, step.shutter1Open, '1'));
+
+  // Gate 2 header & live status
+  svg.appendChild(
+    svgEl('text', { x: 28, y: 184, class: 'cg-shutter-name' }, 'Team boundary'),
+  );
+  svg.appendChild(
+    svgEl(
+      'text',
+      {
+        x: 316,
+        y: 184,
+        'text-anchor': 'end',
+        class: 'cg-channel-note-sm',
+        'data-shutter-status': '2',
+      },
+      step.shutter2Status,
+    ),
+  );
+  svg.appendChild(buildVerticalShutter(200, 16, 328, step.shutter2Open, '2'));
+
+  // Persistent slots for tile & outcome
+  svg.appendChild(svgEl('g', { 'data-replay-tile': 'true' }));
+  svg.appendChild(svgEl('g', { 'data-replay-outcome': 'true' }));
+
+  updateMobileReplayChannelSvg(svg, step);
+  return svg;
+}
+
+/**
+ * Updates an existing Mobile vertical Replay SVG in-place to preserve shutter transitions.
+ */
+export function updateMobileReplayChannelSvg(svg: SVGSVGElement, step: ReplayStep): void {
+  svg.setAttribute(
+    'aria-label',
+    `Replay step ${step.index + 1}: ${step.label}. ${step.requestAction} on ${step.requestHost}. Gateway check: ${step.shutter1Status}. Boundary check: ${step.shutter2Status}. Outcome: ${step.outcomeText}.`,
+  );
+
+  const shutter1 = svg.querySelector<SVGGElement>('[data-shutter="1"]');
+  if (shutter1) {
+    shutter1.setAttribute(
+      'class',
+      step.shutter1Open ? 'cg-shutter is-open' : 'cg-shutter is-closed',
+    );
+  }
+  const shutter2 = svg.querySelector<SVGGElement>('[data-shutter="2"]');
+  if (shutter2) {
+    shutter2.setAttribute(
+      'class',
+      step.shutter2Open ? 'cg-shutter is-open' : 'cg-shutter is-closed',
+    );
+  }
+
+  const st1 = svg.querySelector<SVGTextElement>('[data-shutter-status="1"]');
+  if (st1) st1.textContent = step.shutter1Status;
+  const st2 = svg.querySelector<SVGTextElement>('[data-shutter-status="2"]');
+  if (st2) st2.textContent = step.shutter2Status;
+
+  const passedBoth =
+    step.outcomeKind === 'approved' ||
+    step.outcomeKind === 'reloaded' ||
+    step.outcomeKind === 'verified';
+  const tileHighlight = resolveReplayTileHighlight(step);
+
+  const tileSlot = svg.querySelector<SVGGElement>('[data-replay-tile="true"]');
+  if (tileSlot) {
+    const tileY = passedBoth ? 214 : step.outcomeKind === 'rejected' ? 116 : 18;
+    tileSlot.replaceChildren(
+      buildEngravedTile(
+        29,
+        tileY,
+        286,
+        48,
+        step.requestAction,
+        step.requestHost,
+        true,
+        tileHighlight,
+      ),
+    );
+  }
+
+  const outcomeSlot = svg.querySelector<SVGGElement>('[data-replay-outcome="true"]');
+  if (outcomeSlot) {
+    const markKind = resolveReplayMarkKind(step);
+    outcomeSlot.replaceChildren(
+      buildOutcomeMark(32, 286, markKind, step.outcomeText),
     );
   }
 }

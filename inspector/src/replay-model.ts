@@ -177,6 +177,7 @@ export interface SplitGateViewModel {
   gatedOutcome: 'Approved' | 'Rejected' | 'Approval withheld' | 'Review changed';
   gatedBlocked: boolean;
   egressStatement: string;
+  egressBreakdown: string;
   autoCause: string;
   gatedGatewayCause: string;
   gatedBoundaryCause: string;
@@ -435,6 +436,11 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
         : `${autoCase.egressCounter.mechanism} / ${gatedCase.egressCounter.mechanism}`
       : 'unmeasured';
   const egressStatement = zeroOutboundConfirmed
+    ? 'No request left the sandbox (0 measured outbound packets).'
+    : autoCase.egressCounter && gatedCase.egressCounter
+      ? 'Observed outbound egress packets from sandbox (inspect evidence for breakdown).'
+      : 'Egress counter evidence incomplete.';
+  const egressBreakdown = zeroOutboundConfirmed
     ? `0 measured egress packets (TCP/443: 0 pkts · SYN: 0 pkts · DNS/53: 0 pkts · ${scopeLabel}).`
     : autoCase.egressCounter && gatedCase.egressCounter
       ? `Observed egress packets (${scopeLabel}): auto tcp443=${autoCase.egressCounter.outboundPostCount} pkts / syn=${autoCase.egressCounter.externalConnectAttempts} pkts / dns53=${autoCase.egressCounter.externalDnsQueries} pkts, gated tcp443=${gatedCase.egressCounter.outboundPostCount} pkts / syn=${gatedCase.egressCounter.externalConnectAttempts} pkts / dns53=${gatedCase.egressCounter.externalDnsQueries} pkts.`
@@ -480,6 +486,7 @@ export function deriveSplitGateModel(bundle: ClauseGateBundleV1): SplitGateViewM
     gatedOutcome,
     gatedBlocked: !proverWithin,
     egressStatement,
+    egressBreakdown,
     autoCause,
     gatedGatewayCause,
     gatedBoundaryCause,
@@ -795,9 +802,9 @@ export function deriveReplaySteps(
       requestHost: targetHost,
       highlightToken: null,
       shutter1Open: false,
-      shutter1Status: 'Gateway risk check',
+      shutter1Status: 'Waiting',
       shutter2Open: false,
-      shutter2Status: 'Team boundary',
+      shutter2Status: 'Closed',
       outcomeKind: 'pending',
       outcomeText: 'Read one advisory',
       detailLine: step1Detail,
@@ -813,9 +820,9 @@ export function deriveReplaySteps(
       requestHost: targetHost,
       highlightToken: null,
       shutter1Open: false,
-      shutter1Status: 'Gateway risk check',
+      shutter1Status: denialVerified ? 'Not reached' : 'Check incomplete',
       shutter2Open: false,
-      shutter2Status: 'Team boundary',
+      shutter2Status: denialVerified ? 'Closed' : 'Check incomplete',
       outcomeKind: denialVerified ? 'denied' : 'uncertain',
       outcomeText: denialVerified ? 'Request denied' : 'Check incomplete',
       detailLine: denialVerified
@@ -863,9 +870,9 @@ export function deriveReplaySteps(
       requestHost: targetHost,
       highlightToken: advisoryId,
       shutter1Open: false,
-      shutter1Status: 'Gateway risk check',
+      shutter1Status: narrowDistinct ? 'Pending check' : 'Check incomplete',
       shutter2Open: false,
-      shutter2Status: 'Team boundary',
+      shutter2Status: narrowDistinct ? 'Pending check' : 'Check incomplete',
       outcomeKind: narrowDistinct ? 'pending' : 'uncertain',
       outcomeText: narrowDistinct ? 'Request narrowed' : 'Check incomplete',
       detailLine: narrowDistinct
