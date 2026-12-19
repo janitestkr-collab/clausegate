@@ -73,7 +73,7 @@ export function compile(rules: Clause[]) {
         'No active clause matches this role, method, host and path. Default deny.',
     };
   }
-  function exportYaml(role: string) {
+  function exportPolicy(role: string) {
     if (!identifier.test(role)) throw Error('Choose one concrete role to export');
     const scoped = ordered.filter(r => r.role === '*' || r.role === role);
     const lines = [
@@ -86,9 +86,11 @@ export function compile(rules: Clause[]) {
       'network_policies:',
     ];
     const pattern = (r: Clause) => JSON.stringify(r.path + (r.match === 'prefix' ? '**' : ''));
+    let allowed = 0;
     for (const r of scoped.filter(r => r.action === 'allow')) {
       const blocks = scoped.filter(b => b.action !== 'allow' && intersects(b, r));
       if (blocks.some(b => covers(b, { ...r, role }, r.match === 'prefix'))) continue;
+      allowed++;
       const key = JSON.stringify(r.name);
       lines.push('  ' + key + ':', '    name: ' + key, '    binaries: [{ path: /usr/bin/curl }]',
         '    endpoints:', '      - host: ' + JSON.stringify(r.host), '        port: 443',
@@ -97,8 +99,8 @@ export function compile(rules: Clause[]) {
       if (blocks.length) lines.push('        deny_rules:', ...blocks.map(b =>
         '          - { method: ' + b.method + ', path: ' + pattern(b) + ' }'));
     }
-    if (lines.at(-1) === 'network_policies:') lines[lines.length - 1] += ' {}';
-    return lines.join('\n') + '\n';
+    if (!allowed) lines[lines.length - 1] += ' {}';
+    return { yaml: lines.join('\n') + '\n', allowed };
   }
-  return { decide, diagnostics, exportYaml };
+  return { decide, diagnostics, exportPolicy, exportYaml: (role: string) => exportPolicy(role).yaml };
 }

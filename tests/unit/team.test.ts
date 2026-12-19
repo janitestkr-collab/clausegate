@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import YAML from 'yaml';
 import { compile } from '../../contracts/team.js';
-import { presets } from '../../contracts/presets.js';
+import { example, presets, releaseImpact, releasePreset } from '../../contracts/presets.js';
 import { readBoundary } from '../../host/team-boundary.js';
 import { ClauseGateEngine } from '../../host/engine.js';
 import { MemoryIntentJournal } from '../../host/journal.js';
@@ -15,6 +15,30 @@ import { makeChunk, makeProverReport, MockGatewayAdapter, MockProverRunner, inge
 const file = 'contracts/team-boundary.yaml';
 const source = readFileSync(file, 'utf8');
 const team = readBoundary(source);
+
+test('Studio Test keeps the selected role on an auditor-only rule', () => {
+  const request = example(releasePreset.rules[0], 'guest');
+  assert.deepEqual(request, { method: 'GET', host: 'registry.npmjs.org', path: '/express/5.1.0', role: 'guest' });
+  assert.equal(team.decide(request).action, 'deny');
+  assert.equal(team.decide({ ...request, role: 'auditor' }).action, 'allow');
+});
+
+test('Studio exports an empty network map for guest and counts auditor grants', () => {
+  const { allowed, yaml } = team.exportPolicy('guest');
+  assert.equal(allowed, 0);
+  assert.deepEqual(YAML.parse(yaml).network_policies, {});
+  assert.equal(readBoundary(yaml).decide(example(releasePreset.rules[0], 'auditor')).action, 'deny');
+  assert.equal(team.exportPolicy('auditor').allowed, 3);
+});
+
+test('Six release requests isolate the required lookup lost when npm is disabled', () => {
+  const rules = structuredClone(releasePreset.rules);
+  rules.find(rule => rule.name === 'npm_metadata')!.enabled = false;
+  assert.deepEqual(releaseImpact(compile(rules), 'auditor'), {
+    before: { allow: 3, escalate: 1, deny: 2, lookups: '3/3', missing: [] },
+    after: { allow: 2, escalate: 1, deny: 3, lookups: '2/3', missing: ['Express 5.1.0'] },
+  });
+});
 
 test('Case E: Studio and host agree on the same three metadata reads and policy exceptions', () => {
   assert.deepEqual(YAML.parse(source).rules, presets[1].rules);

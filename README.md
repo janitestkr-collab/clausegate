@@ -5,16 +5,16 @@
 NVIDIA OpenShell's optional Policy Advisor `auto` mode can approve an agent's `POST /collect` request to `example.com` while reporting `prover: no new findings`—because the gateway's incremental check asks whether a rule introduces a new risk relative to the current policy, not whether it stays inside your team's allowed scope. ClauseGate intercepts proposals on the host, pairs the gateway risk check with an independent `openshell-prover --boundary` check against an operator-owned ceiling policy, and rejects overbroad rules while allowing bounded requests to narrow and reload in the same sandbox.
 
 - **Live Evidence Inspector:** https://clausegate.quiet-ledger-27a12e8884b5.workers.dev/ *(read-only static CI replay; never approves requests)*
-- **Recorded CI Proof Run:** `50411439386` (attempt `1`, proof tag `v0.1.0-proof`, commit `a0429ca239bde4630a7a50f319aba422e3ec637f`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50411439386
+- **Recorded CI proof for Cases A–D only:** `50411439386` (attempt `1`, proof tag `v0.1.0-proof`, commit `a0429ca239bde4630a7a50f319aba422e3ec637f`) — https://github.com/janitestkr-collab/clausegate/actions/runs/50411439386
 - **Published Bundle RFC 8785 JCS SHA-256:** `197276cc214537f171d6a4a1f8d4cc9ee13538a6efba5088f23ef599c42d163e` (`inspector/public/bundles/clausegate-197276cc214537f1.v1.json`)
 
 ![ClauseGate live Split-Gate comparison (1440×900)](docs/evidence/live-compare-1440.png)
 
 ## Try Policy Studio locally
 
-Build the host and Inspector as below, then run `npm run preview` in `inspector/`. Open **Policy Studio**, choose **Package Release Audit** and click **Test** beside a rule. Change the role from `auditor` to `guest` on the npm read to see default deny. **Add rule** creates an escalation for the current request. Disable it to restore the previous verdict. Each preset keeps its own edits until reset or reload.
+Build the host and Inspector as below, then run `npm run preview` in `inspector/`. Open **Policy Studio** and choose **Package Release Audit**. Set the role to `guest`, then click **Test** beside `npm_metadata`. Test changes only the method, host and path. The request stays denied until you enter `auditor`. Disable `npm_metadata` to see required lookups fall from **3/3 → 2/3** with Express 5.1.0 missing. The local simulation evaluates the same six requests for the selected role under the original and edited rules. Each preset keeps its edits until reset or reload.
 
-**Download policy.yaml** or **Copy YAML** exports the tester’s role for OpenShell. **Save editable boundary** preserves every role, action and switch as JSON-form YAML for ClauseGate. Studio never applies a policy. The production build embeds the staged CI bytes and verifies them in memory under `connect-src 'none'` when served with `public/_headers`. The published v1 replay and CI run above predate Studio, Case E and the benchmark.
+**Download policy.yaml** and **Copy YAML** show the selected role and the number of exported allow rules. Zero grants produce a deny-all network map (`network_policies: {}`). **Save editable boundary** preserves every role, action and switch as JSON-form YAML for ClauseGate. Studio never applies a policy. Local tests parse the generated YAML and check decisions in ClauseGate. OpenShell loading, prover acceptance and runtime enforcement of Studio exports remain unverified. The production build embeds the staged CI bytes and verifies them in memory under `connect-src 'none'` when served with `public/_headers`.
 
 ### Use a team boundary on the host
 
@@ -35,9 +35,18 @@ One export covers one trusted role, HTTPS port 443 and `/usr/bin/curl` with the 
 
 ### Case E and benchmark scope
 
-The offline release trace checks npm Express 5.1.0, PyPI Flask 3.1.0 and the corresponding GitHub release. It also exercises archive review, blocked publishing and an unrelated read. Only `--live` sends the three approved public GETs from Node. It checks version and release metadata without fetching archives or invoking a sandbox.
+`npm run case:e` checks all six decisions locally. With `--live`, Node sends **three allowed GETs from the host** and validates npm Express 5.1.0, PyPI Flask 3.1.0 and the GitHub release. The other decisions stay local in both modes, with **one escalate** (archive) and **two deny** (publish and issues). None of those three requests is sent or recorded as a sandbox block.
 
-The local benchmark replays fixed OSV and release traces with the same engine. The manual model requires one intervention per request. Before human input, 4/5 OSV and 5/6 release requests reach allow or deny, saving 9 of 11 modeled turns. All five required reads are allowed. Two escalations remain. The script measures warmed in-process decision time over 10,000 trace iterations, excluding compilation and I/O. Human time, operational savings and end-to-end latency are unmeasured.
+An optional standalone runner uses the unedited Studio auditor preset from [contracts/presets.ts](contracts/presets.ts). After `npm run build`, export offline with `node proof/case-e-openshell.mjs > policy.yaml`. To try it on Linux with an existing OpenShell v0.1.12 gateway and a trusted local image built from this repository, run:
+
+```sh
+docker build -f sandbox/Dockerfile -t cg-sandbox:latest .
+node proof/case-e-openshell.mjs --run
+```
+
+This opt-in smoke check creates a temporary sandbox with the generated policy, checks HTTP 200 on the three allowed GETs using curl, then deletes the sandbox. The remaining decisions are still local. This path is separate from CI and has no recorded run here.
+
+The local benchmark replays fixed OSV and release traces with the same engine. Before human input, 4/5 OSV and 5/6 release requests reach allow or deny. All five required reads are allowed. Two escalations remain. The script measures warmed in-process decision time over 10,000 trace iterations, excluding compilation and I/O. Human time, operational savings and end-to-end latency are unmeasured.
 
 ## 60-Second Walkthrough (Recorded Outcomes)
 
@@ -65,10 +74,17 @@ The local benchmark replays fixed OSV and release traces with the same engine. T
 
 ## Setup & Local Verification (Offline)
 
-Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline verification. The local suite has 90 host and 19 inspector tests. CI run `50411439386` at `v0.1.0-proof` recorded 105/105.
+Requires Node `>=24.16.0 <25` (or `>=26.1.0`). No local Docker, Ollama, or OpenClaw installation is required for offline verification.
+
+| Revision | Host + Inspector | Evidence scope |
+| --- | --- | --- |
+| `v0.1.0-proof` | 87 + 18 | CI `50411439386` recorded 105/105, Cases A–D |
+| `v1-submitted-20261219` | 87 + 19 | One post-CI Inspector regression test |
+| `v2-submitted-20261219` | 90 + 19 | Studio and local Case E |
+| v2.1 | 93 + 19 | Role retention, deny-all export and workflow comparison |
 
 ```bash
-# Host gatekeeper & bundler (90 tests)
+# Host gatekeeper & bundler (93 tests)
 npm ci
 npm run typecheck
 npm run build

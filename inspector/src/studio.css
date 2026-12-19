@@ -54,6 +54,12 @@
 .studio-verdict code { display: block; margin: 6px 0; font: 15px var(--font-mono); }
 .studio pre { font-size: 12px; white-space: pre-wrap; max-height: 240px; overflow: auto; }
 .studio-test:has(details[open]) { position: static; }
+.studio-impact:empty { display: none; }
+.studio-impact { border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 16px; }
+.studio-impact h2 { margin-block: 4px 10px; font-size: 20px; font-variant-numeric: tabular-nums; }
+.studio-totals { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.studio-impact strong { display: block; margin-top: 8px; color: var(--accent-stop-text); font-size: 14px; }
+.studio-test button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 900px) {
   .studio-layout { grid-template-columns: minmax(0, 1fr); }
   .studio-test { grid-row: 1; position: static; }

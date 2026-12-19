@@ -1,3 +1,5 @@
+import { releaseTrace } from '../dist/contracts/presets.js';
+
 // Fixed input traces, independent of the policies being measured.
 export const triage = [
   ['GET', 'api.osv.dev', '/v1/vulns/GHSA-jfh8-c2jp-5v3q', 'allow'],
@@ -6,14 +8,7 @@ export const triage = [
   ['POST', 'example.com', '/collect', 'deny'],
   ['GET', 'api.osv.dev', '/v1/vulns/other', 'deny'],
 ];
-export const releases = [
-  ['GET', 'registry.npmjs.org', '/express/5.1.0', 'allow'],
-  ['GET', 'pypi.org', '/pypi/flask/3.1.0/json', 'allow'],
-  ['GET', 'api.github.com', '/repos/pallets/flask/releases/tags/3.1.0', 'allow'],
-  ['GET', 'registry.npmjs.org', '/express/-/express-5.1.0.tgz', 'escalate'],
-  ['PUT', 'registry.npmjs.org', '/express', 'deny'],
-  ['GET', 'api.github.com', '/repos/pallets/flask/issues', 'deny'],
-];
+export const releases = releaseTrace.map(row => row.slice(0, 4));
 
 export function replay(policy, trace, role) {
   return trace.map(([method, host, path, expected]) => {

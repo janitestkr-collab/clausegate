@@ -1,5 +1,5 @@
 import { actions, compile, methods, type Clause, type RequestScope } from '../../contracts/team.js';
-import { example, presets } from '../../contracts/presets.js';
+import { example, presets, releaseImpact, releasePreset, releaseTrace } from '../../contracts/presets.js';
 import './studio.css';
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = '') {
@@ -76,6 +76,8 @@ export function createStudio() {
     problems, list);
 
   const panel = node('section', 'studio-test');
+  const impact = node('section', 'studio-impact');
+  impact.setAttribute('role', 'status');
   const verdict = node('div', 'studio-verdict');
   verdict.setAttribute('role', 'status');
   const testFields = node('div', 'studio-fields');
@@ -100,7 +102,7 @@ export function createStudio() {
   const controls = node('div', 'studio-tools');
   controls.append(save, copy);
   const scope = node('p');
-  panel.append(node('h2', '', 'Request tester'), testFields, verdict, controls, scope, details, team, status);
+  panel.append(impact, node('h2', '', 'Request tester'), testFields, verdict, controls, scope, details, team, status);
   layout.append(editor, panel);
   studio.append(title, layout);
 
@@ -110,6 +112,10 @@ export function createStudio() {
     status.textContent = '';
     problems.replaceChildren();
     preview.textContent = '';
+    impact.replaceChildren();
+    save.textContent = 'Download policy.yaml';
+    copy.textContent = 'Copy YAML';
+    team.textContent = 'Save editable boundary';
     save.disabled = copy.disabled = team.disabled = true;
     scope.textContent = '';
     list.querySelectorAll('.is-match').forEach(row => row.classList.remove('is-match'));
@@ -117,9 +123,27 @@ export function createStudio() {
       const policy = compile(draft.rules);
       for (const note of policy.diagnostics) problems.append(node('div', '', note));
       const result = policy.decide(request);
-      preview.textContent = policy.exportYaml(request.role);
+      const { yaml, allowed } = policy.exportPolicy(request.role);
+      preview.textContent = yaml;
+      const suffix = ' · ' + request.role + ' (' + allowed + ' allowed)';
+      save.textContent += suffix;
+      copy.textContent += suffix;
+      team.textContent += suffix;
       save.disabled = copy.disabled = team.disabled = false;
-      scope.textContent = 'OpenShell · ' + request.role + ' · curl on 443. Denied and escalated paths stay blocked.';
+      scope.textContent = (allowed ? 'OpenShell · curl on 443.' : 'Deny all · No network access.') +
+        ' The editable boundary keeps all roles.';
+      if (presets[drafts.indexOf(draft)] === releasePreset) {
+        const { before, after } = releaseImpact(policy, request.role);
+        impact.append(node('p', '', 'Local simulation · ' + releaseTrace.length + ' requests · ' + request.role),
+          node('h2', '', 'Required lookups ' + before.lookups + ' → ' + after.lookups),
+          node('p', '', 'Preset → edited rules'));
+        const totals = node('div', 'studio-totals');
+        for (const action of ['allow', 'escalate', 'deny'] as const) {
+          totals.append(node('span', '', action + ' ' + before[action] + ' → ' + after[action]));
+        }
+        impact.append(totals);
+        if (after.missing.length) impact.append(node('strong', '', 'Missing · ' + after.missing.join(', ')));
+      }
       verdict.dataset.state = result.action;
       verdict.replaceChildren(node('strong', '', result.action), node('code', '', result.clause ?? 'Default'),
         node('p', '', result.reason));
