@@ -1069,8 +1069,9 @@ describe('ClauseGate Inspector Offline Suite (T51-T60)', () => {
     assert.ok(htmlSrc.includes('class="skip-link"'));
     assert.equal(/font-size:\s*1[01]px/.test(cssSrc), false, 'No <12px font-size allowed in CSS');
 
-    // No internal _private-research default path in public e2e script
-    assert.equal(e2eSrc.includes('_private-research'), false, 'e2e-cdp.mjs must not reference _private-research');
+    // No internal workspace default path in public e2e script
+    const internalDirToken = ['_private', 'research'].join('-');
+    assert.equal(e2eSrc.includes(internalDirToken), false, 'e2e-cdp.mjs must not reference an internal scratch directory');
     assert.ok(e2eSrc.includes("path.join(os.tmpdir(), 'clausegate-ui-qa-shots')"));
   });
 });
